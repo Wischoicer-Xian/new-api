@@ -22,11 +22,12 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getSystemOptions } from '../api'
 
-export function useSystemOptions() {
+export function useSystemOptions(enabled = true) {
   return useQuery({
     queryKey: ['system-options'],
     queryFn: async () => requireServerSuccess(await getSystemOptions()),
     staleTime: 5 * 60 * 1000,
+    enabled,
   })
 }
 
@@ -104,7 +105,7 @@ function parseOptionValueSafe<T>(
 export function getOptionValue<
   T extends Record<string, string | number | boolean | unknown[]>,
 >(options: Array<{ key: string; value: string }> | undefined, defaults: T): T {
-  if (!options) return defaults
+  if (!Array.isArray(options)) return defaults
 
   const result = { ...defaults }
   const errors: Array<{ key: string; error: string }> = []
