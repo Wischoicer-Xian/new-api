@@ -21,6 +21,14 @@ import (
 func routes() *gin.Engine {
 	r := gin.New()
 	r.Use(gin.RecoveryWithWriter(nil))
+	r.GET("/healthz", func(c *gin.Context) {
+		var id int
+		if err := model.DB.WithContext(c.Request.Context()).Raw("SELECT id FROM users LIMIT 1").Scan(&id).Error; err != nil {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
 	api := r.Group("/api/internal/wischoicer/fees/:id", middleware.WischoicerFeeReadAuth(), func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		id, err := strconv.Atoi(c.Param("id"))
