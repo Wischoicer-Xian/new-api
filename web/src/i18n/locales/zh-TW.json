@@ -7860,6 +7860,8 @@
     "By clicking sign in, you agree to our": "點擊登入即表示您同意我們的",
     "By creating an account, you agree to our": "建立帳戶即表示您同意我們的",
     "Plugin routes": "外掛路由",
-    "{{on}} of {{total}} on": "已開啟 {{on}}/{{total}}"
+    "{{on}} of {{total}} on": "已開啟 {{on}}/{{total}}",
+    "List available models": "列出可用模型",
+    "Read upstream resource": "讀取上游資源"
   }
 }
