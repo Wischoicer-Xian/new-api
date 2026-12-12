@@ -23,6 +23,10 @@ func TestReadOnlyMappedBalance(t *testing.T) {
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "example", Status: common.UserStatusEnabled, Quota: 42}).Error)
 	common.WischoicerFeeReadToken = "test-reader"
 	r := routes()
+	health := httptest.NewRecorder()
+	r.ServeHTTP(health, httptest.NewRequest("GET", "/healthz", nil))
+	require.Equal(t, 200, health.Code)
+	assert.Empty(t, health.Body.String())
 	for _, tc := range []struct {
 		method, path, credential string
 		want                     int
