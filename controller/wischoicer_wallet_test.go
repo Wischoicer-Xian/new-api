@@ -417,6 +417,7 @@ func TestWalletRechargeConfig_ReturnsRateOrFailsClosed(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	body := decodeWalletBody(t, w)
 	data := body["data"].(map[string]any)
+	assert.Equal(t, float64(42), data["userId"], "the caller learns which account its token belongs to")
 	assert.Equal(t, "CNY", data["currency"])
 	assert.Equal(t, float64(500000), data["quotaPerCny"])
 	assert.Equal(t, []any{float64(1000), float64(2000), float64(5000), float64(10000), float64(20000), float64(50000)},

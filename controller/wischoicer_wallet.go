@@ -271,6 +271,9 @@ func walletMachineBillingError(c *gin.Context, err error) {
 }
 
 type walletRechargeConfigView struct {
+	// UserId 是访问令牌所属的母账号。调用方在下单、恢复在途订单、划拨之前拿它核对自己记录的母账号，
+	// 换过令牌时能在此之前就停手，不必靠「开通一把令牌再发现归属不对」来发现。
+	UserId             int     `json:"userId"`
 	Currency           string  `json:"currency"`
 	QuotaPerCny        int64   `json:"quotaPerCny"`
 	AllowedAmountCents []int64 `json:"allowedAmountCents"`
@@ -278,7 +281,7 @@ type walletRechargeConfigView struct {
 
 // GetWischoicerWalletRechargeConfig — GET /api/wallet/recharges/config
 //
-// 给机器调用方的折算口径与档位。quotaPerCny 必须仍是 billing 的在用汇率：
+// 给机器调用方的折算口径、档位与母账号标识。quotaPerCny 必须仍是 billing 的在用汇率：
 // 每次读取都用最近一笔已入账凭据复核，对不上就拒绝，不让调用方按错的汇率折算。
 func GetWischoicerWalletRechargeConfig(c *gin.Context) {
 	userID := c.GetInt("id")
@@ -304,6 +307,7 @@ func GetWischoicerWalletRechargeConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": walletRechargeConfigView{
+			UserId:             userID,
 			Currency:           "CNY",
 			QuotaPerCny:        quotaPerCny,
 			AllowedAmountCents: append([]int64(nil), common.WischoicerRechargeAllowedAmountCents...),
