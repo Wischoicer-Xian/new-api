@@ -376,7 +376,7 @@ func callWalletMachineContext(t *testing.T, caller walletMachineCaller, method, 
 func decodeWalletBody(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	var body map[string]any
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), w.Body.String())
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body), w.Body.String())
 	return body
 }
 
@@ -478,10 +478,16 @@ func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.
 		status int
 		code   string
 	}{
-		"order owned by someone else": {&service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}, http.StatusNotFound, "ORDER_NOT_FOUND"},
-		"billing unreachable":         {&service.BillingRechargeError{HTTPStatus: 0, Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
-		"billing rejected its token":  {&service.BillingRechargeError{HTTPStatus: http.StatusUnauthorized, Code: service.BillingErrUnauthorized}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
-		"conflicting order":           {&service.BillingRechargeError{HTTPStatus: http.StatusConflict, Code: service.BillingErrOrderConflict}, http.StatusConflict, "ORDER_CONFLICT"},
+		"order owned by someone else":  {&service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}, http.StatusNotFound, "ORDER_NOT_FOUND"},
+		"billing unreachable":          {&service.BillingRechargeError{HTTPStatus: 0, Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing rejected its token":   {&service.BillingRechargeError{HTTPStatus: http.StatusUnauthorized, Code: service.BillingErrUnauthorized}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"conflicting order":            {&service.BillingRechargeError{HTTPStatus: http.StatusConflict, Code: service.BillingErrOrderConflict}, http.StatusConflict, "ORDER_CONFLICT"},
+		"invalid order number":         {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: service.BillingErrInvalidArgument}, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"account unavailable upstream": {&service.BillingRechargeError{HTTPStatus: http.StatusForbidden, Code: service.BillingErrCreditUserUnavailable}, http.StatusForbidden, "CREDIT_USER_UNAVAILABLE"},
+		// billing client 对重定向与无法解码的成功包络给出的就是空错误码，不能原样透传成空 code。
+		"billing redirected":                    {&service.BillingRechargeError{HTTPStatus: http.StatusFound}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing returned an undecodable body":  {&service.BillingRechargeError{HTTPStatus: http.StatusOK}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing returned an unregistered code": {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: "SOME_NEW_CODE"}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
 	} {
 		mock.err = billingErr.err
 		w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
@@ -661,6 +667,7 @@ func TestEnsureTokenAndQuotaAdjust_AuditParamsNeverContainKey(t *testing.T) {
 	assert.Equal(t, true, params["created"])
 	for name, value := range params {
 		assert.NotContains(t, fmt.Sprint(value), key, "audit param %q must not carry the key", name)
+		assert.NotContains(t, fmt.Sprint(value), strings.TrimPrefix(key, "sk-"), "audit param %q must not carry the raw key", name)
 	}
 	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyTokenAuditSucceeded))
 

@@ -30,7 +30,7 @@ import (
 	"time"
 
 	"fmt"
-	"strings"
+	"net/url"
 
 	"github.com/QuantumNous/new-api/common"
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -78,6 +78,7 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 	}
 	var (
 		dialector    gorm.Dialector
+		db           *gorm.DB
 		databaseType common.DatabaseType
 		terminate    func(context.Context) error
 	)
@@ -88,7 +89,7 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 	case string(common.DatabaseTypeMySQL):
 		databaseType = common.DatabaseTypeMySQL
 		if dsn := os.Getenv("WIS_INTEGRATION_MYSQL_DSN"); dsn != "" {
-			dialector, terminate = openExternalMySQLWischoicerIntegrationDB(t, dsn)
+			db = openExternalMySQLWischoicerIntegrationDB(t, dsn)
 			break
 		}
 		container, err := tcmysql.Run(startCtx, wisIntegrationMySQLImage, tcmysql.WithDatabase("newapi_test"))
@@ -104,7 +105,7 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 	case string(common.DatabaseTypePostgreSQL):
 		databaseType = common.DatabaseTypePostgreSQL
 		if dsn := os.Getenv("WIS_INTEGRATION_POSTGRES_DSN"); dsn != "" {
-			dialector, terminate = openExternalPostgresWischoicerIntegrationDB(t, dsn)
+			db = openExternalPostgresWischoicerIntegrationDB(t, dsn)
 			break
 		}
 		container, err := tcpostgres.Run(startCtx, wisIntegrationPostgresImage,
@@ -131,11 +132,12 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		t.Fatalf("unsupported WIS_INTEGRATION_DATABASE=%q; want mysql or postgres", database)
 	}
 
-	db, err := gorm.Open(dialector, &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open %s gorm: %v", database, err)
+	if db == nil {
+		opened, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		if err != nil {
+			t.Fatalf("open %s gorm: %v", database, err)
+		}
+		db = opened
 	}
 
 	// Migrate only the tables the wischoicer capacity/credit/Epay paths touch.
@@ -167,57 +169,83 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 	})
 }
 
+func openGormSilently(dialector gorm.Dialector) (*gorm.DB, error) {
+	return gorm.Open(dialector, &gorm.Config{Logger: logger.Discard})
+}
+
 // openExternalMySQLWischoicerIntegrationDB 在 DSN 所指的 MySQL 实例上新建一个一次性测试库，
-// 返回指向它的方言与「删库」清理函数。账号需要建库权限，拿不到就判失败。
-func openExternalMySQLWischoicerIntegrationDB(t *testing.T, dsn string) (gorm.Dialector, func(context.Context) error) {
+// 返回指向它的连接。账号需要建库权限，拿不到就判失败。建库成功后立刻登记清理，之后的任何
+// 失败都会把这个库删掉。
+func openExternalMySQLWischoicerIntegrationDB(t *testing.T, dsn string) *gorm.DB {
 	t.Helper()
 	cfg, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
 		t.Fatalf("parse WIS_INTEGRATION_MYSQL_DSN: %v", err)
 	}
-	silent := &gorm.Config{Logger: logger.Discard}
 	cfg.DBName = ""
-	admin, err := gorm.Open(gormmysql.Open(cfg.FormatDSN()), silent)
+	admin, err := openGormSilently(gormmysql.Open(cfg.FormatDSN()))
 	if err != nil {
 		t.Fatalf("connect to the MySQL instance given by WIS_INTEGRATION_MYSQL_DSN: %v", err)
 	}
+	t.Cleanup(func() { closeSilently(admin) })
 	name := fmt.Sprintf("wis_it_%d", time.Now().UnixNano())
 	if err := admin.Exec("CREATE DATABASE `" + name + "`").Error; err != nil {
-		closeSilently(admin)
 		t.Fatalf("create an isolated test database on the MySQL instance (the account needs CREATE): %v", err)
 	}
+	t.Cleanup(func() {
+		if err := admin.Exec("DROP DATABASE `" + name + "`").Error; err != nil {
+			t.Errorf("drop the isolated test database %s: %v", name, err)
+		}
+	})
 	cfg.DBName = name
-	terminate := func(context.Context) error {
-		dropped := admin.Exec("DROP DATABASE `" + name + "`")
-		closeSilently(admin)
-		return dropped.Error
+	db, err := openGormSilently(gormmysql.Open(cfg.FormatDSN()))
+	if err != nil {
+		t.Fatalf("open the isolated test database on MySQL: %v", err)
 	}
-	return gormmysql.Open(cfg.FormatDSN()), terminate
+	return db
 }
 
 // openExternalPostgresWischoicerIntegrationDB 在 DSN 所指的 PostgreSQL 库里新建一个一次性
 // schema，并让测试连接的 search_path 只指向它。账号需要在该库建 schema 的权限。
-func openExternalPostgresWischoicerIntegrationDB(t *testing.T, dsn string) (gorm.Dialector, func(context.Context) error) {
+// 只接受 URL 形式的 DSN：search_path 是在解析后的 URL 上整体替换的，DSN 里原有的
+// search_path 不会盖过它（pgx 对重复参数取第一个值，直接往字符串后面接是错的）。
+func openExternalPostgresWischoicerIntegrationDB(t *testing.T, dsn string) *gorm.DB {
 	t.Helper()
-	admin, err := gorm.Open(gormpostgres.Open(dsn), &gorm.Config{Logger: logger.Discard})
+	parsed, err := url.Parse(dsn)
+	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
+		t.Fatalf("WIS_INTEGRATION_POSTGRES_DSN must be a postgres:// or postgresql:// URL; "+
+			"keyword/value DSNs are not supported for external integration runs (parse error: %v)", err)
+	}
+	admin, err := openGormSilently(gormpostgres.Open(dsn))
 	if err != nil {
 		t.Fatalf("connect to the PostgreSQL instance given by WIS_INTEGRATION_POSTGRES_DSN: %v", err)
 	}
+	t.Cleanup(func() { closeSilently(admin) })
 	name := fmt.Sprintf("wis_it_%d", time.Now().UnixNano())
 	if err := admin.Exec("CREATE SCHEMA " + name).Error; err != nil {
-		closeSilently(admin)
 		t.Fatalf("create an isolated test schema on the PostgreSQL database (the account needs CREATE): %v", err)
 	}
-	separator := "?"
-	if strings.Contains(dsn, "?") {
-		separator = "&"
+	t.Cleanup(func() {
+		if err := admin.Exec("DROP SCHEMA " + name + " CASCADE").Error; err != nil {
+			t.Errorf("drop the isolated test schema %s: %v", name, err)
+		}
+	})
+	query := parsed.Query()
+	query.Set("search_path", name)
+	parsed.RawQuery = query.Encode()
+	db, err := openGormSilently(gormpostgres.Open(parsed.String()))
+	if err != nil {
+		t.Fatalf("open the isolated test schema on PostgreSQL: %v", err)
 	}
-	terminate := func(context.Context) error {
-		dropped := admin.Exec("DROP SCHEMA " + name + " CASCADE")
-		closeSilently(admin)
-		return dropped.Error
+	// 在碰任何表之前先确认连接确实落在刚建的 schema 里，否则宁可判失败也不往原 schema 里写。
+	var current string
+	if err := db.Raw("SELECT current_schema()").Scan(&current).Error; err != nil {
+		t.Fatalf("resolve current_schema() on the isolated PostgreSQL connection: %v", err)
 	}
-	return gormpostgres.Open(dsn + separator + "search_path=" + name), terminate
+	if current != name {
+		t.Fatalf("the isolated PostgreSQL connection resolved to schema %q, want %q", current, name)
+	}
+	return db
 }
 
 func closeSilently(db *gorm.DB) {

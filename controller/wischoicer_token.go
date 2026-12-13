@@ -146,6 +146,9 @@ type adjustTokenQuotaResponse struct {
 // 同键同参重放返回 duplicate=true 且不再加额；同键换令牌或换金额返回 409 QUOTA_ADJUSTMENT_CONFLICT，
 // 调用方据此判断这笔额度是否已经划到了别的令牌上，不要换键重试；令牌被禁用或已过期
 // 返回 409 TOKEN_UNAVAILABLE，被管理员隐藏或已删除返回 404 TOKEN_NOT_FOUND。
+// 令牌状态的判断先于幂等流水：一笔已经提交的调额如果事后令牌被禁用、隐藏或删除，
+// 重试得到的是上面三种错误而不是 duplicate=true，所以这些错误只说明「本次没有加额」，
+// 调用方转人工处理时要先核对流水，不要自动重新划拨。
 func AdjustTokenQuota(c *gin.Context) {
 	userID := c.GetInt("id")
 	if userID <= 0 {
