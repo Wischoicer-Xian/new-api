@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -1391,4 +1393,339 @@ func TestSetUserQuota_RejectsInvalidArgument(t *testing.T) {
 
 	require.ErrorIs(t, SetUserQuota(50112, -1), ErrWischoicerInvalidArgument)
 	assert.Equal(t, 0, reloadUserQuota(t, 50112))
+}
+
+// ---------------------------------------------------------------------------
+// 令牌通用原语：EnsureToken / AdjustTokenQuota / 兑付视图 / 汇率复核
+// ---------------------------------------------------------------------------
+
+func prepareTokenQuotaTables(t *testing.T) {
+	t.Helper()
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaAdjustment{}, &WischoicerRechargeCredit{}))
+	t.Cleanup(func() {
+		DB.Exec("DELETE FROM token_quota_adjustments")
+		DB.Exec("DELETE FROM tokens")
+		DB.Exec("DELETE FROM wischoicer_recharge_credits")
+		DB.Exec("DELETE FROM users")
+	})
+}
+
+func seedManagedToken(t *testing.T, userID int, name, key string, status, remain int, mutate ...func(*Token)) *Token {
+	t.Helper()
+	token := &Token{
+		UserId: userID, Name: name, Key: key, Status: status, RemainQuota: remain,
+		CreatedTime: 1700000000, AccessedTime: 1700000000, ExpiredTime: -1,
+	}
+	for _, apply := range mutate {
+		apply(token)
+	}
+	require.NoError(t, DB.Create(token).Error)
+	return token
+}
+
+func reloadToken(t *testing.T, id int) Token {
+	t.Helper()
+	var token Token
+	require.NoError(t, DB.Where("id = ?", id).First(&token).Error)
+	return token
+}
+
+func countTokenQuotaAdjustments(t *testing.T, userID int, key string) int64 {
+	t.Helper()
+	var count int64
+	require.NoError(t, DB.Model(&TokenQuotaAdjustment{}).
+		Where("user_id = ? AND idempotency_key = ?", userID, key).Count(&count).Error)
+	return count
+}
+
+var managedTokenEnsure = EnsureTokenRequest{
+	UserID: 70001, Name: "studio-a1b2c3d4-u-1", ModelLimitsEnabled: true, ModelLimits: "deepseek-v4-flash-0731",
+}
+
+// 首次创建一把 0 额度、永不过期、锁定模型、不可查账号额度的令牌；再次调用返回同一把。
+func TestEnsureToken_CreatesThenReturnsSameToken(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+
+	first, err := EnsureToken(managedTokenEnsure)
+	require.NoError(t, err)
+	require.True(t, first.Created)
+	assert.Equal(t, 48, len(first.Token.Key))
+	assert.Equal(t, common.TokenStatusEnabled, first.Token.Status)
+	assert.Equal(t, int64(-1), first.Token.ExpiredTime)
+	assert.Equal(t, 0, first.Token.RemainQuota)
+	assert.False(t, first.Token.UnlimitedQuota)
+	assert.False(t, first.Token.AllowUserQuotaQuery)
+	assert.True(t, first.Token.ModelLimitsEnabled)
+	assert.Equal(t, "deepseek-v4-flash-0731", first.Token.ModelLimits)
+
+	second, err := EnsureToken(managedTokenEnsure)
+	require.NoError(t, err)
+	assert.False(t, second.Created)
+	assert.Equal(t, first.Token.Id, second.Token.Id)
+	assert.Equal(t, first.Token.Key, second.Token.Key)
+	var count int64
+	require.NoError(t, DB.Model(&Token{}).Where("user_id = ?", 70001).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+
+	// 同名令牌按用户隔离：另一个用户拿到的是自己的另一把。
+	seedWischoicerUser(t, 70002, 0)
+	other, err := EnsureToken(EnsureTokenRequest{UserID: 70002, Name: managedTokenEnsure.Name, ModelLimitsEnabled: true, ModelLimits: "m"})
+	require.NoError(t, err)
+	assert.True(t, other.Created)
+	assert.NotEqual(t, first.Token.Id, other.Token.Id)
+}
+
+// 同名令牌的关键属性与要求不一致时拒绝，绝不把一把被人工改过的令牌交出去。
+func TestEnsureToken_RejectsConflictingAttributes(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+
+	seedManagedToken(t, 70001, managedTokenEnsure.Name, "unlimited-key-0000000000000000000000001", common.TokenStatusEnabled, 0,
+		func(token *Token) { token.UnlimitedQuota = true })
+	_, err := EnsureToken(managedTokenEnsure)
+	require.ErrorIs(t, err, ErrTokenEnsureConflict)
+
+	require.NoError(t, DB.Where("user_id = ?", 70001).Delete(&Token{}).Error)
+	seedManagedToken(t, 70001, managedTokenEnsure.Name, "other-model-key-00000000000000000000002", common.TokenStatusEnabled, 0,
+		func(token *Token) { token.ModelLimitsEnabled, token.ModelLimits = true, "gpt-5" })
+	_, err = EnsureToken(managedTokenEnsure)
+	require.ErrorIs(t, err, ErrTokenEnsureConflict)
+
+	// 已软删除的同名令牌不算存在。
+	require.NoError(t, DB.Where("user_id = ?", 70001).Delete(&Token{}).Error)
+	created, err := EnsureToken(managedTokenEnsure)
+	require.NoError(t, err)
+	assert.True(t, created.Created)
+}
+
+// 令牌数量上限、非法名称与不存在的用户都要被拒。
+func TestEnsureToken_RespectsLimitsAndValidation(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	tokenSetting := operation_setting.GetTokenSetting()
+	originalMax := tokenSetting.MaxUserTokens
+	t.Cleanup(func() { tokenSetting.MaxUserTokens = originalMax })
+	tokenSetting.MaxUserTokens = 1
+
+	first, err := EnsureToken(managedTokenEnsure)
+	require.NoError(t, err)
+	_, err = EnsureToken(EnsureTokenRequest{UserID: 70001, Name: "studio-a1b2c3d4-u-1-second", ModelLimitsEnabled: true, ModelLimits: "m"})
+	require.ErrorIs(t, err, ErrTokenEnsureLimitReached)
+
+	// 已存在的同名令牌不受数量上限影响，仍可取回。
+	again, err := EnsureToken(managedTokenEnsure)
+	require.NoError(t, err)
+	assert.Equal(t, first.Token.Id, again.Token.Id)
+
+	_, err = EnsureToken(EnsureTokenRequest{UserID: 70001, Name: "", ModelLimitsEnabled: true, ModelLimits: "m"})
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid)
+	_, err = EnsureToken(EnsureTokenRequest{UserID: 70001, Name: strings.Repeat("n", 51), ModelLimitsEnabled: true, ModelLimits: "m"})
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid)
+	_, err = EnsureToken(EnsureTokenRequest{UserID: 79999, Name: "studio-a1b2c3d4-u-9", ModelLimitsEnabled: true, ModelLimits: "m"})
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+// 同一幂等键只加一次额度；已耗尽的令牌随之恢复可用；流水记录调整前后余额。
+func TestAdjustTokenQuota_AddsOnceAndRestoresExhausted(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, managedTokenEnsure.Name, "quota-key-00000000000000000000000001",
+		common.TokenStatusExhausted, 0)
+	req := AdjustTokenQuotaRequest{UserID: 70001, TokenID: token.Id, Delta: 5_000_000, IdempotencyKey: "recharge:ORD-1"}
+
+	result, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.False(t, result.Duplicate)
+	assert.Equal(t, 5_000_000, result.RemainQuota)
+	assert.Equal(t, common.TokenStatusEnabled, result.Status)
+	reloaded := reloadToken(t, token.Id)
+	assert.Equal(t, 5_000_000, reloaded.RemainQuota)
+	assert.Equal(t, common.TokenStatusEnabled, reloaded.Status)
+	var adjustment TokenQuotaAdjustment
+	require.NoError(t, DB.Where("user_id = ? AND idempotency_key = ?", 70001, req.IdempotencyKey).First(&adjustment).Error)
+	assert.Equal(t, 0, adjustment.RemainBefore)
+	assert.Equal(t, 5_000_000, adjustment.RemainAfter)
+	assert.Equal(t, token.Id, adjustment.TokenId)
+
+	replay, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.True(t, replay.Duplicate)
+	assert.Equal(t, 5_000_000, reloadToken(t, token.Id).RemainQuota, "replay must not add quota again")
+
+	_, err = AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: token.Id, Delta: 1, IdempotencyKey: req.IdempotencyKey,
+	})
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentConflict)
+	other := seedManagedToken(t, 70001, "studio-a1b2c3d4-u-1-b", "quota-key-00000000000000000000000002", common.TokenStatusEnabled, 0)
+	_, err = AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: other.Id, Delta: 5_000_000, IdempotencyKey: req.IdempotencyKey,
+	})
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentConflict)
+	assert.Equal(t, 0, reloadToken(t, other.Id).RemainQuota)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 70001, req.IdempotencyKey))
+
+	// 不同的幂等键继续累加。
+	second, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: token.Id, Delta: 2_000_000, IdempotencyKey: "recharge:ORD-2",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 7_000_000, second.RemainQuota)
+}
+
+// 他人的、已删除的、无限额的令牌与非法参数都调不了额，也不留下流水。
+func TestAdjustTokenQuota_RejectsForeignDeletedUnlimitedAndInvalid(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	seedWischoicerUser(t, 70002, 0)
+	own := seedManagedToken(t, 70001, "studio-a1b2c3d4-u-1", "quota-key-00000000000000000000000011", common.TokenStatusEnabled, 0)
+	foreign := seedManagedToken(t, 70002, "studio-a1b2c3d4-u-2", "quota-key-00000000000000000000000012", common.TokenStatusEnabled, 0)
+	unlimited := seedManagedToken(t, 70001, "studio-a1b2c3d4-u-1-x", "quota-key-00000000000000000000000013", common.TokenStatusEnabled, 0,
+		func(token *Token) { token.UnlimitedQuota = true })
+	deleted := seedManagedToken(t, 70001, "studio-a1b2c3d4-u-1-y", "quota-key-00000000000000000000000014", common.TokenStatusEnabled, 0)
+	require.NoError(t, DB.Delete(deleted).Error)
+
+	base := AdjustTokenQuotaRequest{UserID: 70001, TokenID: own.Id, Delta: 100, IdempotencyKey: "recharge:ORD-X"}
+	cases := map[string]struct {
+		mutate func(*AdjustTokenQuotaRequest)
+		want   error
+	}{
+		"foreign token":       {func(r *AdjustTokenQuotaRequest) { r.TokenID = foreign.Id }, ErrTokenQuotaAdjustmentNotFound},
+		"deleted token":       {func(r *AdjustTokenQuotaRequest) { r.TokenID = deleted.Id }, ErrTokenQuotaAdjustmentNotFound},
+		"unknown token":       {func(r *AdjustTokenQuotaRequest) { r.TokenID = 999999 }, ErrTokenQuotaAdjustmentNotFound},
+		"unlimited token":     {func(r *AdjustTokenQuotaRequest) { r.TokenID = unlimited.Id }, ErrTokenQuotaAdjustmentInvalid},
+		"zero delta":          {func(r *AdjustTokenQuotaRequest) { r.Delta = 0 }, ErrTokenQuotaAdjustmentInvalid},
+		"negative delta":      {func(r *AdjustTokenQuotaRequest) { r.Delta = -5 }, ErrTokenQuotaAdjustmentInvalid},
+		"empty key":           {func(r *AdjustTokenQuotaRequest) { r.IdempotencyKey = "" }, ErrTokenQuotaAdjustmentInvalid},
+		"key with whitespace": {func(r *AdjustTokenQuotaRequest) { r.IdempotencyKey = "recharge ORD" }, ErrTokenQuotaAdjustmentInvalid},
+		"key too long":        {func(r *AdjustTokenQuotaRequest) { r.IdempotencyKey = strings.Repeat("k", 129) }, ErrTokenQuotaAdjustmentInvalid},
+		"delta above max":     {func(r *AdjustTokenQuotaRequest) { r.MaxRemainQuota = 50 }, ErrTokenQuotaAdjustmentInvalid},
+	}
+	for name, tc := range cases {
+		req := base
+		tc.mutate(&req)
+		_, err := AdjustTokenQuota(req)
+		assert.ErrorIs(t, err, tc.want, name)
+	}
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, base.IdempotencyKey))
+	for _, id := range []int{own.Id, foreign.Id, unlimited.Id} {
+		assert.Equal(t, 0, reloadToken(t, id).RemainQuota)
+	}
+
+	// 调整后余额不得超过上限；恰好到上限可以。
+	limited := AdjustTokenQuotaRequest{UserID: 70001, TokenID: own.Id, Delta: 100, IdempotencyKey: "recharge:ORD-L", MaxRemainQuota: 50}
+	_, err := AdjustTokenQuota(limited)
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid, "balance above the cap must be rejected")
+	limited.MaxRemainQuota = 100
+	result, err := AdjustTokenQuota(limited)
+	require.NoError(t, err)
+	assert.Equal(t, 100, result.RemainQuota)
+}
+
+// 同一幂等键并发调用只加一次额度、只落一条流水。
+func TestAdjustTokenQuota_ConcurrentSameKeyAddsOnce(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, managedTokenEnsure.Name, "quota-key-00000000000000000000000021", common.TokenStatusEnabled, 0)
+
+	const callers = 8
+	outcomes := make([]bool, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
+				UserID: 70001, TokenID: token.Id, Delta: 1_000_000, IdempotencyKey: "recharge:ORD-C",
+			})
+			outcomes[i] = err == nil && !result.Duplicate
+		}()
+	}
+	wg.Wait()
+
+	applied := 0
+	for _, appliedOnce := range outcomes {
+		if appliedOnce {
+			applied++
+		}
+	}
+	assert.Equal(t, 1, applied, "exactly one caller applies the adjustment")
+	assert.Equal(t, 1_000_000, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 70001, "recharge:ORD-C"))
+}
+
+// 兑付视图：账号余额、有限额令牌的正余额合计与负余额数量；无限额与他人令牌不计入。
+func TestGetTokenQuotaSolvency_SumsOwnLimitedTokens(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 100)
+	seedWischoicerUser(t, 70002, 0)
+	seedManagedToken(t, 70001, "a", "solvency-key-0000000000000000000000031", common.TokenStatusEnabled, 30)
+	seedManagedToken(t, 70001, "b", "solvency-key-0000000000000000000000032", common.TokenStatusEnabled, -5)
+	seedManagedToken(t, 70001, "c", "solvency-key-0000000000000000000000033", common.TokenStatusEnabled, 0)
+	seedManagedToken(t, 70001, "d", "solvency-key-0000000000000000000000034", common.TokenStatusEnabled, 999,
+		func(token *Token) { token.UnlimitedQuota = true })
+	seedManagedToken(t, 70001, "e", "solvency-key-0000000000000000000000035", common.TokenStatusEnabled, 777)
+	require.NoError(t, DB.Where("name = ?", "e").Delete(&Token{}).Error)
+	seedManagedToken(t, 70002, "f", "solvency-key-0000000000000000000000036", common.TokenStatusEnabled, 700)
+
+	solvency, err := GetTokenQuotaSolvency(70001)
+	require.NoError(t, err)
+	assert.Equal(t, 100, solvency.UserQuota)
+	assert.Equal(t, 30, solvency.PositiveTokenQuotaSum)
+	assert.Equal(t, int64(1), solvency.NegativeTokenCount)
+
+	_, err = GetTokenQuotaSolvency(0)
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid)
+}
+
+// 汇率复核用最近一笔已入账凭据按 billing 公式核对；没有凭据时视为一致。
+func TestWischoicerRechargePricingConsistent_MatchesBillingFormula(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+
+	consistent, err := WischoicerRechargePricingConsistent(500000)
+	require.NoError(t, err)
+	assert.True(t, consistent, "nothing to compare against yet")
+
+	seedWischoicerReservedCredit(t, &WischoicerRechargeCredit{
+		OrderNo: "PRICING_RELEASED", NewAPIUserId: 70001, Quota: 999, AmountCents: 1000, Currency: "CNY",
+		PaymentProvider: "wischoicer_wechat", Status: WischoicerCreditStatusReleased,
+	})
+	seedWischoicerReservedCredit(t, &WischoicerRechargeCredit{
+		OrderNo: "PRICING_OLD", NewAPIUserId: 70001, Quota: 123, AmountCents: 1000, Currency: "CNY",
+		PaymentProvider: "wischoicer_wechat", Status: WischoicerCreditStatusSuccess,
+	})
+	seedWischoicerReservedCredit(t, &WischoicerRechargeCredit{
+		OrderNo: "PRICING_LATEST", NewAPIUserId: 70001, Quota: 5_000_000, AmountCents: 1000, Currency: "CNY",
+		PaymentProvider: "wischoicer_wechat", Status: WischoicerCreditStatusSuccess,
+	})
+
+	consistent, err = WischoicerRechargePricingConsistent(500000)
+	require.NoError(t, err)
+	assert.True(t, consistent, "latest credited order matches (1000 × 500000 + 50) / 100")
+	consistent, err = WischoicerRechargePricingConsistent(400000)
+	require.NoError(t, err)
+	assert.False(t, consistent, "a stale rate must be reported as out of sync")
+	consistent, err = WischoicerRechargePricingConsistent(0)
+	require.NoError(t, err)
+	assert.False(t, consistent)
+}
+
+// 从上一版结构升级：已有令牌与流水数据在重复迁移后保持不变。
+func TestTokenQuotaAdjustment_MigrateIsIdempotentAndKeepsData(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, managedTokenEnsure.Name, "quota-key-00000000000000000000000041", common.TokenStatusEnabled, 10)
+	_, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: token.Id, Delta: 90, IdempotencyKey: "recharge:ORD-M",
+	})
+	require.NoError(t, err)
+
+	for range 2 {
+		require.NoError(t, DB.AutoMigrate(&Token{}, &TokenQuotaAdjustment{}))
+	}
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 70001, "recharge:ORD-M"))
+	assert.True(t, DB.Migrator().HasIndex(&TokenQuotaAdjustment{}, "uk_token_adj_user_idem"))
+	assert.True(t, DB.Migrator().HasIndex(&TokenQuotaAdjustment{}, "idx_token_adj_token_created"))
 }

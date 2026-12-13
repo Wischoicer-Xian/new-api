@@ -3,18 +3,25 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // mockBillingClient 记录 façade 下发的请求，返回预设订单/错误，用于隔离 billing（E2E 依赖 S3）。
@@ -121,6 +128,7 @@ func TestWalletCreate_NewApiUserIDOnlyFromContext_BodyForgedIDIgnored(t *testing
 func TestWalletCreate_ProjectsOnlySafeFields(t *testing.T) {
 	mock := &mockBillingClient{order: &service.BillingRechargeOrder{
 		OrderNo: "ORD1", AmountCents: 5000, Currency: "CNY", Status: "PENDING", CodeURL: "weixin://x", ExpireTime: 1700000000, PaidTime: 1700000500,
+		PayAmountCents: 4500, DiscountBasisPoints: 9000,
 	}}
 	injectMockBillingClient(t, mock)
 
@@ -130,13 +138,15 @@ func TestWalletCreate_ProjectsOnlySafeFields(t *testing.T) {
 	var resp struct {
 		Success bool `json:"success"`
 		Data    struct {
-			OrderNo     string `json:"orderNo"`
-			AmountCents int64  `json:"amountCents"`
-			Currency    string `json:"currency"`
-			Status      string `json:"status"`
-			CodeURL     string `json:"codeUrl"`
-			ExpireTime  int64  `json:"expireTime"`
-			PaidTime    int64  `json:"paidTime"`
+			OrderNo             string `json:"orderNo"`
+			AmountCents         int64  `json:"amountCents"`
+			Currency            string `json:"currency"`
+			Status              string `json:"status"`
+			CodeURL             string `json:"codeUrl"`
+			ExpireTime          int64  `json:"expireTime"`
+			PaidTime            int64  `json:"paidTime"`
+			PayAmountCents      uint64 `json:"payAmountCents"`
+			DiscountBasisPoints uint32 `json:"discountBasisPoints"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
@@ -146,6 +156,9 @@ func TestWalletCreate_ProjectsOnlySafeFields(t *testing.T) {
 	assert.Equal(t, "weixin://x", resp.Data.CodeURL)
 	// paidTime 按契约 §1 透传给浏览器（支付时间）。
 	assert.Equal(t, int64(1700000500), resp.Data.PaidTime)
+	// 实付金额与折扣基点仍是人民币口径，随订单视图一起投影。
+	assert.Equal(t, uint64(4500), resp.Data.PayAmountCents)
+	assert.Equal(t, uint32(9000), resp.Data.DiscountBasisPoints)
 
 	// 绝不出现 quota / token / 服务名 / 内部错误码。
 	lower := strings.ToLower(w.Body.String())
@@ -154,19 +167,19 @@ func TestWalletCreate_ProjectsOnlySafeFields(t *testing.T) {
 	assert.NotContains(t, lower, "billing")
 }
 
-// 金额档位服务端门禁：¥50/100/200/500 对普通用户开放；越界金额（¥30/¥500000）被拒。
+// 金额档位服务端门禁：¥10/20/50/100/200/500 对普通用户开放；越界金额（¥30/¥500000）被拒。
 func TestWalletCreate_AmountTierEnforced_NormalUser(t *testing.T) {
 	mock := &mockBillingClient{order: &service.BillingRechargeOrder{OrderNo: "ORD", AmountCents: 0, Currency: "CNY", Status: "PENDING"}}
 	injectMockBillingClient(t, mock)
 	// 默认无测试白名单。
 
-	allowed := []int64{5000, 10000, 20000, 50000}
+	allowed := []int64{1000, 2000, 5000, 10000, 20000, 50000}
 	for _, amt := range allowed {
 		w := callCreate(t, 42, `{"amountCents":`+strconv.FormatInt(amt, 10)+`}`)
 		assert.Equal(t, 200, w.Code, "amount %d should be allowed", amt)
 	}
 
-	rejected := []int64{100, 3000, 4999, 50001, 1000, 500000}
+	rejected := []int64{100, 3000, 4999, 50001, 2001, 500000}
 	for _, amt := range rejected {
 		mock.lastCreateReq = nil
 		w := callCreate(t, 42, `{"amountCents":`+strconv.FormatInt(amt, 10)+`}`)
@@ -288,4 +301,327 @@ func TestWalletList_PassesOwnerAndLimit(t *testing.T) {
 	require.Len(t, resp.Data.Items, 1)
 	// 列表项同样只投影安全字段。
 	assert.NotContains(t, strings.ToLower(w.Body.String()), "quota")
+}
+
+// ---------------------------------------------------------------------------
+// 机器调用方端点：config / solvency / credit（钱包）与 ensure / :id/quota（令牌）
+// ---------------------------------------------------------------------------
+
+// setupWalletMachineTestDB 立文件 SQLite（users + tokens + 调额流水 + 充值凭据）与用户 42 / 43，
+// 并把主库类型切到 SQLite，cleanup 恢复。
+func setupWalletMachineTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	prevDB := model.DB
+	prevMainType, prevLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	prevRedis := common.RedisEnabled
+	dbFile := filepath.Join(t.TempDir(), "wallet-machine.db")
+	db, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.WischoicerRechargeCredit{}))
+	db.Exec("PRAGMA busy_timeout = 5000")
+	model.DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.RedisEnabled = false
+	for _, id := range []int{42, 43} {
+		require.NoError(t, db.Create(&model.User{
+			Id: id, Username: "machine-user-" + strconv.Itoa(id), Role: common.RoleCommonUser,
+			Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: 100, AffCode: "AFF" + strconv.Itoa(id),
+		}).Error)
+	}
+	t.Cleanup(func() {
+		model.DB = prevDB
+		common.SetDatabaseTypes(prevMainType, prevLogType)
+		common.RedisEnabled = prevRedis
+	})
+	return db
+}
+
+type walletMachineCaller struct {
+	userID int
+	// pat 为 false 模拟浏览器会话；为 true 模拟持 scopes 的 Scoped PAT。
+	pat    bool
+	scopes []string
+	params map[string]string
+}
+
+func callWalletMachine(t *testing.T, caller walletMachineCaller, method, target, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+	t.Helper()
+	w, _ := callWalletMachineContext(t, caller, method, target, body, handler)
+	return w
+}
+
+func callWalletMachineContext(t *testing.T, caller walletMachineCaller, method, target, body string, handler gin.HandlerFunc) (*httptest.ResponseRecorder, *gin.Context) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(method, target, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	for key, value := range caller.params {
+		c.Params = append(c.Params, gin.Param{Key: key, Value: value})
+	}
+	c.Set("id", caller.userID)
+	if caller.pat {
+		c.Set("use_access_token", true)
+		scopes := caller.scopes
+		if scopes == nil {
+			scopes = []string{}
+		}
+		c.Set("access_token_scopes", scopes)
+	}
+	handler(c)
+	return w, c
+}
+
+func decodeWalletBody(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), w.Body.String())
+	return body
+}
+
+var machineCaller = walletMachineCaller{userID: 42, pat: true, params: map[string]string{"orderNo": "ORD-42", "id": "1"}}
+
+// 返回 quota 的钱包端点只面向访问令牌：浏览器会话一律 403，且不回显任何额度。
+func TestWalletMachineEndpoints_RejectBrowserSession(t *testing.T) {
+	setupWalletMachineTestDB(t)
+	injectMockBillingClient(t, &mockBillingClient{})
+
+	session := machineCaller
+	session.pat = false
+	for name, call := range map[string]struct {
+		method, target string
+		handler        gin.HandlerFunc
+	}{
+		"config":   {"GET", "/api/wallet/recharges/config", GetWischoicerWalletRechargeConfig},
+		"solvency": {"GET", "/api/wallet/recharges/solvency", GetWischoicerWalletSolvency},
+		"credit":   {"GET", "/api/wallet/recharges/ORD-42/credit", GetWischoicerWalletRechargeCredit},
+	} {
+		w := callWalletMachine(t, session, call.method, call.target, "", call.handler)
+		require.Equal(t, http.StatusForbidden, w.Code, "%s: %s", name, w.Body.String())
+		body := decodeWalletBody(t, w)
+		assert.Equal(t, false, body["success"], name)
+		assert.Equal(t, "ACCESS_TOKEN_REQUIRED", body["code"], name)
+		assert.NotContains(t, body, "data", name)
+	}
+}
+
+// 折算口径：没有任何已入账凭据时按 QuotaPerUnit 给出；最近一笔凭据对不上就拒绝。
+func TestWalletRechargeConfig_ReturnsRateOrFailsClosed(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	quotaPerUnit, configured := common.QuotaPerUnit, common.WischoicerRechargeQuotaPerCny
+	t.Cleanup(func() { common.QuotaPerUnit, common.WischoicerRechargeQuotaPerCny = quotaPerUnit, configured })
+	common.QuotaPerUnit, common.WischoicerRechargeQuotaPerCny = 500000, 0
+
+	w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/config", "", GetWischoicerWalletRechargeConfig)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	body := decodeWalletBody(t, w)
+	data := body["data"].(map[string]any)
+	assert.Equal(t, "CNY", data["currency"])
+	assert.Equal(t, float64(500000), data["quotaPerCny"])
+	assert.Equal(t, []any{float64(1000), float64(2000), float64(5000), float64(10000), float64(20000), float64(50000)},
+		data["allowedAmountCents"])
+
+	// billing 实际按 400000 入账：配置口径已经漂移，必须拒绝而不是按错的汇率折算。
+	require.NoError(t, db.Create(&model.WischoicerRechargeCredit{
+		OrderNo: "ORD-DRIFT", NewAPIUserId: 43, Quota: 4_000_000, AmountCents: 1000, Currency: "CNY",
+		PaymentProvider: "wischoicer_wechat", Status: model.WischoicerCreditStatusSuccess,
+	}).Error)
+	w = callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/config", "", GetWischoicerWalletRechargeConfig)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	body = decodeWalletBody(t, w)
+	assert.Equal(t, "RECHARGE_PRICING_UNAVAILABLE", body["code"])
+	assert.NotContains(t, body, "data")
+}
+
+// 入账事实：归属先过 billing 查单；creditedQuota 取自凭据，未入账为 0。
+func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	mock := &mockBillingClient{order: &service.BillingRechargeOrder{OrderNo: "ORD-42", AmountCents: 1000, Currency: "CNY", Status: "SUCCESS"}}
+	injectMockBillingClient(t, mock)
+
+	// 订单存在但还没有凭据（或仍在预留）：PENDING / 0。
+	w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data := decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, "PENDING", data["status"])
+	assert.Equal(t, float64(0), data["creditedQuota"])
+	assert.Equal(t, 42, mock.lastGetUser, "ownership is checked against the caller")
+
+	require.NoError(t, db.Create(&model.WischoicerRechargeCredit{
+		OrderNo: "ORD-42", NewAPIUserId: 42, Quota: 5_000_000, AmountCents: 1000, Currency: "CNY",
+		PaymentProvider: "wischoicer_wechat", Status: model.WischoicerCreditStatusSuccess, PaidTime: 1700000500,
+	}).Error)
+	w = callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data = decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, "SUCCESS", data["status"])
+	assert.Equal(t, float64(5_000_000), data["creditedQuota"])
+	assert.Equal(t, float64(1000), data["amountCents"])
+	assert.Equal(t, float64(1700000500), data["paidTime"])
+
+	// billing 判定订单不属于调用方：404，不泄露凭据是否存在。
+	mock.err = &service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}
+	mock.order = nil
+	w = callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.NotContains(t, strings.ToLower(w.Body.String()), "quota")
+}
+
+// 兑付视图：账号余额、有限额令牌正余额合计与负余额数量。
+func TestWalletSolvency_ReturnsAccountView(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	for _, token := range []model.Token{
+		{UserId: 42, Name: "a", Key: "solvency-a-0000000000000000000000001", Status: common.TokenStatusEnabled, RemainQuota: 30},
+		{UserId: 42, Name: "b", Key: "solvency-b-0000000000000000000000002", Status: common.TokenStatusEnabled, RemainQuota: -5},
+		{UserId: 42, Name: "c", Key: "solvency-c-0000000000000000000000003", Status: common.TokenStatusEnabled, RemainQuota: 999, UnlimitedQuota: true},
+		{UserId: 43, Name: "d", Key: "solvency-d-0000000000000000000000004", Status: common.TokenStatusEnabled, RemainQuota: 700},
+	} {
+		require.NoError(t, db.Create(&token).Error)
+	}
+
+	w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/solvency", "", GetWischoicerWalletSolvency)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data := decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, float64(100), data["userQuota"])
+	assert.Equal(t, float64(30), data["positiveTokenQuotaSum"])
+	assert.Equal(t, float64(1), data["negativeTokenCount"])
+}
+
+// 原子建 Key：Scoped PAT 除了路由声明的 api_key:write 还必须持有 api_key:reveal；
+// 响应带明文 key，重复调用返回同一把。
+func TestEnsureToken_ReturnsKeyOnlyWithRevealScope(t *testing.T) {
+	setupWalletMachineTestDB(t)
+
+	withoutReveal := machineCaller
+	withoutReveal.scopes = []string{"api_key:write"}
+	body := `{"name":"studio-a1b2c3d4-u-42","modelLimitsEnabled":true,"modelLimits":"deepseek-v4-flash-0731"}`
+	w := callWalletMachine(t, withoutReveal, "POST", "/api/token/ensure", body, EnsureToken)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	assert.Equal(t, "ACCESS_TOKEN_SCOPE_DENIED", decodeWalletBody(t, w)["code"])
+
+	withReveal := machineCaller
+	withReveal.scopes = []string{"api_key:write", "api_key:reveal"}
+	w = callWalletMachine(t, withReveal, "POST", "/api/token/ensure", body, EnsureToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data := decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, true, data["created"])
+	assert.Equal(t, float64(42), data["userId"])
+	assert.Equal(t, "studio-a1b2c3d4-u-42", data["name"])
+	key := data["key"].(string)
+	assert.Len(t, key, 48)
+	assert.Equal(t, float64(0), data["remainQuota"])
+	assert.NotContains(t, w.Body.String(), "remain_quota", "machine endpoints speak camelCase")
+
+	w = callWalletMachine(t, withReveal, "POST", "/api/token/ensure", body, EnsureToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data = decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, false, data["created"])
+	assert.Equal(t, key, data["key"])
+
+	for name, bad := range map[string]string{
+		"unlimited":        `{"name":"x","unlimitedQuota":true}`,
+		"quota query":      `{"name":"x","allowUserQuotaQuery":true}`,
+		"missing name":     `{"modelLimitsEnabled":true}`,
+		"not an object":    `[]`,
+		"conflicting name": `{"name":"studio-a1b2c3d4-u-42","modelLimitsEnabled":true,"modelLimits":"other-model"}`,
+	} {
+		w := callWalletMachine(t, withReveal, "POST", "/api/token/ensure", bad, EnsureToken)
+		assert.NotEqual(t, http.StatusOK, w.Code, name)
+		assert.Equal(t, false, decodeWalletBody(t, w)["success"], name)
+	}
+	// 浏览器会话不受 scope 限制，可以照常建自己的令牌。
+	session := machineCaller
+	session.pat = false
+	w = callWalletMachine(t, session, "POST", "/api/token/ensure", `{"name":"from-session","modelLimitsEnabled":true,"modelLimits":"m"}`, EnsureToken)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// 幂等调额端点：成功、重放、不存在、同键异参与非法参数的状态码和稳定 code。
+func TestAdjustTokenQuotaEndpoint_MapsStableCodes(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	var own, other model.Token
+	for _, token := range []*model.Token{
+		{UserId: 42, Name: "own", Key: "adjust-own-00000000000000000000000001", Status: common.TokenStatusExhausted, RemainQuota: 0},
+		{UserId: 43, Name: "other", Key: "adjust-other-000000000000000000000002", Status: common.TokenStatusEnabled, RemainQuota: 0},
+	} {
+		require.NoError(t, db.Create(token).Error)
+	}
+	require.NoError(t, db.Where("name = ?", "own").First(&own).Error)
+	require.NoError(t, db.Where("name = ?", "other").First(&other).Error)
+	caller := machineCaller
+	caller.params = map[string]string{"id": strconv.Itoa(own.Id)}
+	cases := []struct {
+		name   string
+		params map[string]string
+		body   string
+		status int
+		code   string
+	}{
+		{"bad token id", map[string]string{"id": "abc"}, `{"delta":1,"idempotencyKey":"k"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		{"foreign token", map[string]string{"id": strconv.Itoa(other.Id)}, `{"delta":1,"idempotencyKey":"k:1"}`, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		{"unknown token", map[string]string{"id": "999999"}, `{"delta":1,"idempotencyKey":"k:2"}`, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		{"zero delta", nil, `{"delta":0,"idempotencyKey":"k:3"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		{"bad key", nil, `{"delta":1,"idempotencyKey":"has space"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+	}
+	for _, tc := range cases {
+		current := caller
+		if tc.params != nil {
+			current.params = tc.params
+		}
+		w := callWalletMachine(t, current, "POST", "/api/token/"+current.params["id"]+"/quota", tc.body, AdjustTokenQuota)
+		require.Equal(t, tc.status, w.Code, "%s: %s", tc.name, w.Body.String())
+		assert.Equal(t, tc.code, decodeWalletBody(t, w)["code"], tc.name)
+	}
+
+	adjust := `{"delta":5000000,"idempotencyKey":"recharge:ORD-1"}`
+	w := callWalletMachine(t, caller, "POST", "/api/token/"+strconv.Itoa(own.Id)+"/quota", adjust, AdjustTokenQuota)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data := decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, false, data["duplicate"])
+	assert.Equal(t, float64(5_000_000), data["remainQuota"])
+	assert.Equal(t, float64(common.TokenStatusEnabled), data["status"])
+
+	w = callWalletMachine(t, caller, "POST", "/api/token/"+strconv.Itoa(own.Id)+"/quota", adjust, AdjustTokenQuota)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, true, decodeWalletBody(t, w)["data"].(map[string]any)["duplicate"])
+
+	w = callWalletMachine(t, caller, "POST", "/api/token/"+strconv.Itoa(own.Id)+"/quota", `{"delta":1,"idempotencyKey":"recharge:ORD-1"}`, AdjustTokenQuota)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, "QUOTA_ADJUSTMENT_CONFLICT", decodeWalletBody(t, w)["code"])
+
+	var stored model.Token
+	require.NoError(t, db.Where("name = ?", "own").First(&stored).Error)
+	assert.Equal(t, 5_000_000, stored.RemainQuota)
+}
+
+// 审计参数只记令牌 id、名称与结果，绝不出现明文 key（ASVS 5.0.0 16.2.5）。
+func TestEnsureTokenAndQuotaAdjust_AuditParamsNeverContainKey(t *testing.T) {
+	setupWalletMachineTestDB(t)
+	reveal := machineCaller
+	reveal.scopes = []string{"api_key:write", "api_key:reveal"}
+	ensureBody := `{"name":"audited","modelLimitsEnabled":true,"modelLimits":"m"}`
+	w, c := callWalletMachineContext(t, reveal, "POST", "/api/token/ensure", ensureBody, EnsureToken)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data := decodeWalletBody(t, w)["data"].(map[string]any)
+	key := data["key"].(string)
+	params, ok := common.GetContextKeyType[model.AuditFields](c, constant.ContextKeyTokenAuditParams)
+	require.True(t, ok, "token operations must leave audit params")
+	assert.Equal(t, 1, params["id"])
+	assert.Equal(t, "audited", params["name"])
+	assert.Equal(t, true, params["created"])
+	for name, value := range params {
+		assert.NotContains(t, fmt.Sprint(value), key, "audit param %q must not carry the key", name)
+	}
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyTokenAuditSucceeded))
+
+	caller := machineCaller
+	caller.params = map[string]string{"id": "1"}
+	_, c = callWalletMachineContext(t, caller, "POST", "/api/token/1/quota", `{"delta":5,"idempotencyKey":"recharge:ORD-A"}`, AdjustTokenQuota)
+	params, ok = common.GetContextKeyType[model.AuditFields](c, constant.ContextKeyTokenAuditParams)
+	require.True(t, ok)
+	assert.Equal(t, 5, params["delta"])
+	assert.Equal(t, "recharge:ORD-A", params["idempotency_key"])
+	assert.Equal(t, false, params["duplicate"])
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyTokenAuditSucceeded))
 }

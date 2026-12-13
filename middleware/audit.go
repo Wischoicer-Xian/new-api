@@ -226,6 +226,11 @@ func TokenOperationAudit() gin.HandlerFunc {
 			action, content = "token.key_view", "API token key access"
 		case "POST /api/token/batch/keys":
 			action, content = "token.key_view_batch", "API token batch key access"
+		case "POST /api/token/ensure":
+			// 响应带明文 key，按密钥查看级别留痕。
+			action, content = "token.ensure", "API token ensure (create or get with key)"
+		case "POST /api/token/:id/quota":
+			action, content = "token.quota_adjust", "API token quota adjustment"
 		default:
 			c.Next()
 			return

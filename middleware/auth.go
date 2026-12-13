@@ -176,6 +176,18 @@ func GetSessionAuthIdentity(c *gin.Context) (service.AuthIdentity, bool) {
 	return identity, true
 }
 
+// AccessTokenHasScope reports whether the request's access token was granted
+// scope. Browser sessions and legacy access tokens are not scope-limited and
+// always qualify; a scoped token that was not granted the scope does not.
+func AccessTokenHasScope(c *gin.Context, scope string) bool {
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	granted, _ := c.Get("access_token_scopes")
+	scopes, _ := granted.([]string)
+	return service.AccessTokenScopeGranted(scopes, scope)
+}
+
 // GetStepUpIdentity returns the identity that may request and consume
 // security verification proofs: a browser session, or a scoped access token
 // bound to its own pat:<id> session. Legacy access tokens have neither.

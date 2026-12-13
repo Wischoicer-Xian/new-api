@@ -143,6 +143,7 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		// subscription_first path queries user_subscriptions, so the integration
 		// DB must migrate these for the concurrency matrix.
 		&Token{},
+		&TokenQuotaAdjustment{},
 		&UserSubscription{},
 		&SubscriptionPlan{},
 	); err != nil {

@@ -492,3 +492,165 @@ func TestEpayMoneyMismatchAnomaly_DatabaseIdempotentObligation(t *testing.T) {
 	assert.EqualValues(t, callbacks, anomalies[0].OccurrenceCount)
 	assert.Equal(t, EpayAnomalyStatusOpen, anomalies[0].Status)
 }
+
+// ---------------------------------------------------------------------------
+// 令牌原语（EnsureToken / AdjustTokenQuota）：真实行锁与唯一索引下的并发语义
+// ---------------------------------------------------------------------------
+
+// 并发对同一 (user, name) 调 EnsureToken：用户行锁让后来者在拿到锁时看到已建的令牌，
+// 全部调用方拿到同一把，库里只有一条。
+func TestEnsureToken_DatabaseConcurrentSameNameOnlyOneToken(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	seedWischoicerUser(t, 60021, 0)
+	req := EnsureTokenRequest{
+		UserID: 60021, Name: "studio-it-u-1", ModelLimitsEnabled: true, ModelLimits: "deepseek-v4-flash-0731",
+	}
+	const callers = 12
+	results := make([]*EnsureTokenResult, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = EnsureToken(req)
+		}()
+	}
+	wg.Wait()
+
+	created := 0
+	for i := range callers {
+		require.NoError(t, errs[i])
+		if results[i].Created {
+			created++
+		}
+		assert.Equal(t, results[0].Token.Id, results[i].Token.Id)
+		assert.Equal(t, results[0].Token.Key, results[i].Token.Key)
+	}
+	assert.Equal(t, 1, created)
+	var count int64
+	require.NoError(t, DB.Model(&Token{}).Where("user_id = ? AND name = ?", 60021, req.Name).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+// 并发对同一 (user, idempotencyKey) 调 AdjustTokenQuota：令牌行锁 + 流水唯一索引，
+// 额度只加一次，其余调用方拿到 duplicate。
+func TestAdjustTokenQuota_DatabaseConcurrentSameKeyOnlyOneAdjustment(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	seedWischoicerUser(t, 60022, 0)
+	token := seedManagedToken(t, 60022, "studio-it-u-2", "it-quota-key-00000000000000000000000022",
+		common.TokenStatusExhausted, 0)
+	req := AdjustTokenQuotaRequest{UserID: 60022, TokenID: token.Id, Delta: 1_000_000, IdempotencyKey: "recharge:IT-1"}
+
+	const callers = 12
+	results := make([]*AdjustTokenQuotaResult, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = AdjustTokenQuota(req)
+		}()
+	}
+	wg.Wait()
+
+	applied := 0
+	for i := range callers {
+		require.NoError(t, errs[i])
+		if !results[i].Duplicate {
+			applied++
+		}
+		assert.Equal(t, results[0].RemainQuota, results[i].RemainQuota)
+	}
+	assert.Equal(t, 1, applied)
+	var stored Token
+	require.NoError(t, DB.Where("id = ?", token.Id).First(&stored).Error)
+	assert.Equal(t, 1_000_000, stored.RemainQuota)
+	assert.Equal(t, common.TokenStatusEnabled, stored.Status)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 60022, req.IdempotencyKey))
+}
+
+// 同一幂等键并发打到两把令牌：只有一把令牌拿到额度，其余返回冲突，总额度不翻倍。
+func TestAdjustTokenQuota_DatabaseSameKeyAcrossTokensOnlyOneWins(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	seedWischoicerUser(t, 60023, 0)
+	first := seedManagedToken(t, 60023, "studio-it-u-3", "it-quota-key-00000000000000000000000023", common.TokenStatusEnabled, 0)
+	second := seedManagedToken(t, 60023, "studio-it-u-3-b", "it-quota-key-00000000000000000000000024", common.TokenStatusEnabled, 0)
+
+	const callers = 12
+	results := make([]*AdjustTokenQuotaResult, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tokenID := first.Id
+			if i%2 == 1 {
+				tokenID = second.Id
+			}
+			results[i], errs[i] = AdjustTokenQuota(AdjustTokenQuotaRequest{
+				UserID: 60023, TokenID: tokenID, Delta: 500_000, IdempotencyKey: "recharge:IT-2",
+			})
+		}()
+	}
+	wg.Wait()
+
+	applied, conflicts := 0, 0
+	for i, err := range errs {
+		if err != nil {
+			assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentConflict, "call %d", i)
+			conflicts++
+			continue
+		}
+		if !results[i].Duplicate {
+			applied++
+		}
+	}
+	assert.Equal(t, 1, applied)
+	assert.Equal(t, callers/2, conflicts, "every call on the other token must conflict")
+	var a, b Token
+	require.NoError(t, DB.Where("id = ?", first.Id).First(&a).Error)
+	require.NoError(t, DB.Where("id = ?", second.Id).First(&b).Error)
+	assert.Equal(t, 500_000, a.RemainQuota+b.RemainQuota)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 60023, "recharge:IT-2"))
+}
+
+// 从上一版结构（没有 token_quota_adjustments）升级：迁移可重复执行，既有令牌数据不变。
+func TestTokenQuotaAdjustment_DatabaseUpgradeFromReleasedSchema(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	seedWischoicerUser(t, 60024, 0)
+	token := seedManagedToken(t, 60024, "studio-it-u-4", "it-quota-key-00000000000000000000000025", common.TokenStatusEnabled, 7)
+	require.NoError(t, DB.Migrator().DropTable(&TokenQuotaAdjustment{}))
+	require.False(t, DB.Migrator().HasTable(&TokenQuotaAdjustment{}))
+	// 首次迁移只走建表路径，三种数据库都可行。
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaAdjustment{}))
+
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		// 已知阻塞（基线即如此，与本次改动无关）：当前 gorm postgres v1.5.2 + pgx v5.9.2 下，
+		// 对已存在的表做 AutoMigrate 会在 ColumnTypes 报 insufficient arguments（Token / User 同样）。
+		// 这里只验证本次新增索引的创建幂等；二次 AutoMigrate 在 SQLite 与 MySQL 上验证。
+		t.Log("known blocker: AutoMigrate on an existing table fails in ColumnTypes under the current PostgreSQL driver set")
+		for range 2 {
+			require.NoError(t, DB.Migrator().CreateIndex(&TokenQuotaAdjustment{}, "uk_token_adj_user_idem"))
+			require.NoError(t, DB.Migrator().CreateIndex(&TokenQuotaAdjustment{}, "idx_token_adj_token_created"))
+		}
+	} else {
+		// 只重迁本次新增的表：夹具用的是裸驱动，重迁 tokens / users 会撞上驱动对旧 uni_ 约束名的既有处理，
+		// 那部分在生产的迁移方言与 token_migration.go 里，不在本次改动范围。
+		for range 2 {
+			require.NoError(t, DB.AutoMigrate(&TokenQuotaAdjustment{}))
+		}
+	}
+	assert.True(t, DB.Migrator().HasTable(&TokenQuotaAdjustment{}))
+	assert.True(t, DB.Migrator().HasIndex(&TokenQuotaAdjustment{}, "uk_token_adj_user_idem"))
+	assert.True(t, DB.Migrator().HasIndex(&TokenQuotaAdjustment{}, "idx_token_adj_token_created"))
+	assert.Equal(t, 7, reloadToken(t, token.Id).RemainQuota, "existing token rows survive the upgrade")
+
+	result, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 60024, TokenID: token.Id, Delta: 3, IdempotencyKey: "recharge:IT-UPGRADE",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 10, result.RemainQuota)
+}

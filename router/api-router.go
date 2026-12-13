@@ -99,13 +99,18 @@ func SetApiRouter(router *gin.Engine) {
 		// Wischoicer 钱包 UserAuth façade（WIS-545 S2）：浏览器 ↔ new-api 钱包。
 		// 仅在 Token A + billing 基址配置齐全时挂载（fail-closed）；UserAuth 保护，
 		// numeric user ID 只从登录上下文派生；金额档位服务端门禁。浏览器永远拿不到
-		// billing 地址/token/quota/内部错误码（详见 controller/wischoicer_wallet.go）。
+		// billing 地址/token/内部错误码（详见 controller/wischoicer_wallet.go）。
+		// config / solvency / credit 会返回 quota，只面向持访问令牌的机器调用方
+		// （controller 内校验），Scoped PAT 经 middleware/access_token_routes.go 放行。
 		if common.WischoicerWalletRechargeEnabled {
 			walletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			{
+				walletRoute.GET("/recharges/config", middleware.DisableCache(), controller.GetWischoicerWalletRechargeConfig)
+				walletRoute.GET("/recharges/solvency", middleware.DisableCache(), controller.GetWischoicerWalletSolvency)
 				walletRoute.POST("/recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletRecharge)
 				walletRoute.GET("/recharges", controller.ListWischoicerWalletRecharges)
 				walletRoute.GET("/recharges/:orderNo", controller.GetWischoicerWalletRecharge)
+				walletRoute.GET("/recharges/:orderNo/credit", middleware.DisableCache(), controller.GetWischoicerWalletRechargeCredit)
 			}
 		}
 
@@ -341,6 +346,9 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
 			tokenRoute.GET("/:id", controller.GetToken)
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
+			// 机器调用方（Scoped PAT）用的两个原语：原子建 Key（响应含明文 key）、幂等增量调额。
+			tokenRoute.POST("/ensure", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.EnsureToken)
+			tokenRoute.POST("/:id/quota", middleware.DisableCache(), controller.AdjustTokenQuota)
 			tokenRoute.POST("/", controller.AddToken)
 			tokenRoute.PUT("/", controller.UpdateToken)
 			tokenRoute.DELETE("/:id", controller.DeleteToken)
