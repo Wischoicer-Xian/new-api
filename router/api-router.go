@@ -24,6 +24,16 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	ssoRouter.Use(middleware.BodyStorageCleanup())
 	ssoRouter.Use(middleware.AnonymousRequestBodyLimit())
+	fees := ssoRouter.Group("/internal/wischoicer/fees/:id", middleware.WischoicerFeeReadAuth(), controller.ManagedFeeOwner)
+	fees.GET("/balance", controller.ManagedBalance)
+	fees.GET("/summary", controller.GetFeatureUsageSummary)
+	fees.GET("/tasks", controller.GetFeatureUsageTasks)
+	fees.GET("/details", controller.GetFeatureUsageDetails)
+	fees.GET("/analytics", controller.GetFeatureUsageAnalytics)
+	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
+	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
+	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
+	ssoRouter.POST("/internal/wischoicer/identity", middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
 	ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
 	// RFC v4 §2 N1: SSO v2 浏览器入口。仅在 WischoicerSsoEnabled=true（boot 已校验 origin/
 	// authorize-url 合法）时挂载；SsoRateLimit 先于 handler（429 不建 flow，不写 auth_flows）。

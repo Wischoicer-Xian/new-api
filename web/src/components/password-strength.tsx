@@ -75,6 +75,7 @@ type PasswordStrengthProps = {
   value: string
   className?: string
   id?: string
+  signup?: boolean
   quietWhenEmpty?: boolean
 }
 
@@ -126,7 +127,10 @@ export function PasswordStrength(props: PasswordStrengthProps) {
   const { t } = useTranslation()
   const shouldReduceMotion = useReducedMotion()
   const value = props.value
-  const strength = useMemo(() => evaluatePasswordStrength(value), [value])
+  const strength = useMemo(
+    () => evaluatePasswordStrength(value, props.signup),
+    [value, props.signup]
+  )
   const [settledAnnouncement, setSettledAnnouncement] = useState('')
   const tone = METER_TONES[strength.score]
   const isEmpty = strength.lengthState === 'empty'
@@ -142,12 +146,15 @@ export function PasswordStrength(props: PasswordStrengthProps) {
         .map((rule) => t(RULE_LABELS[rule.id])),
     [suggestionRules, t]
   )
-  let requirementLabel = t(RULE_LABELS.length)
+  const lengthLabel = props.signup
+    ? t('8–64 characters, up to 72 UTF-8 bytes')
+    : t(RULE_LABELS.length)
+  let requirementLabel = lengthLabel
   if (strength.lengthState === 'too-short') {
     requirementLabel = t('Characters needed: {{count}}', {
       count: ACCOUNT_PASSWORD_MIN_LENGTH - strength.characterCount,
     })
-  } else if (strength.lengthState === 'too-long') {
+  } else if (!props.signup && strength.lengthState === 'too-long') {
     requirementLabel = t('Characters over limit: {{count}}', {
       count: strength.characterCount - ACCOUNT_PASSWORD_MAX_LENGTH,
     })
@@ -155,7 +162,7 @@ export function PasswordStrength(props: PasswordStrengthProps) {
   let requirementStatusLabel = t('Password requirements not met')
   let requirementStatusTone = 'text-destructive'
   if (isEmpty) {
-    requirementStatusLabel = t(RULE_LABELS.length)
+    requirementStatusLabel = lengthLabel
     requirementStatusTone = 'text-muted-foreground'
   } else if (strength.meetsRequirements) {
     requirementStatusLabel = t('Password requirements met')

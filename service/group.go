@@ -12,6 +12,9 @@ import (
 )
 
 func GetUserUsableGroups(userGroup string) map[string]string {
+	if userGroup == model.ManagedGroup {
+		return map[string]string{model.ManagedGroup: "User group"}
+	}
 	groupsCopy := setting.GetUserUsableGroupsCopy()
 	if userGroup != "" {
 		specialSettings, b := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.Get(userGroup)
@@ -38,6 +41,7 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 			groupsCopy[userGroup] = "User group"
 		}
 	}
+	delete(groupsCopy, model.ManagedGroup)
 	return groupsCopy
 }
 

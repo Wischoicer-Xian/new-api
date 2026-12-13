@@ -382,6 +382,7 @@ func migrateDB() error {
 		&AuthzRole{},
 		&WischoicerRechargeCredit{},
 		&TokenQuotaAdjustment{},
+		&WischoicerIdentity{},
 		&EpayPaymentAnomaly{},
 		&ImageTaskExecution{},
 		&TaskBillingLedger{},

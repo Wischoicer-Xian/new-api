@@ -231,7 +231,7 @@ func Register(c *gin.Context) {
 	}
 	user.Username = strings.TrimSpace(user.Username)
 	user.Email = model.NormalizeEmail(user.Email)
-	if user.Username == "" {
+	if !model.ValidSignup(user.Username, user.Password) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}

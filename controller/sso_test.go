@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -29,12 +30,20 @@ func setupSsoTestDB(t *testing.T) (*gorm.DB, *model.User, string) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Option{}))
 	model.DB = db
+	previousDeadline := model.LegacyAccessTokenRetireAt()
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 	common.RedisEnabled = false
 	common.SessionSecret = "sso-login-test-secret"
 	t.Cleanup(func() {
-		model.DB = previousDB
+		defer func() { model.DB = previousDB }()
+		// 用独立测试库模拟历史过渡窗口，零值与已过期均为拒绝状态。
+		if previousDeadline == 0 {
+			previousDeadline = 1
+		}
+		require.NoError(t, db.Model(&model.Option{}).Where("key = ?", "LegacyAccessTokenRetireAt").Update("value", strconv.FormatInt(previousDeadline, 10)).Error)
+		require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 		common.RedisEnabled = previousRedis
 		common.SessionSecret = previousSecret
 	})
@@ -243,4 +252,12 @@ func TestSsoLogin_RefreshCookieBootstrapsAccessViaUserAuth(t *testing.T) {
 	require.NoError(t, common.Unmarshal(protectedRecorder.Body.Bytes(), &protectedBody))
 	assert.Equal(t, user.Id, protectedBody.ID, "UserAuth must resolve to the SSO user")
 	assert.Equal(t, user.Role, protectedBody.Role)
+}
+
+func TestSsoLogin_RetiredTokenCannotCreateSession(t *testing.T) {
+	db, user, pat := setupSsoTestDB(t)
+	require.NoError(t, db.Model(&model.Option{}).Where("key = ?", "LegacyAccessTokenRetireAt").Update("value", "1").Error)
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
+	require.Equal(t, http.StatusUnauthorized, callSsoLogin(pat, "/").Code)
+	require.Zero(t, countUserSessions(t, user.Id))
 }
