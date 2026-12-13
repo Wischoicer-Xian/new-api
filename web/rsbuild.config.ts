@@ -70,6 +70,9 @@ export default defineConfig(({ envMode }) => {
     },
     html: {
       template: './index.html',
+      // Versioned filename so browsers (notably Safari) fetch the icon fresh
+      // instead of reusing a cached native icon for the unversioned URL.
+      favicon: './public/favicon-v1.ico',
     },
     server: {
       host: '0.0.0.0',
