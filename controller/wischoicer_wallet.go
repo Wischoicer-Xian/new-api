@@ -7,9 +7,11 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // ---------------------------------------------------------------------------
@@ -66,6 +68,9 @@ type walletRechargeView struct {
 	// PaidTime 是订单支付时间（Unix 秒），billing 已支付订单才带；契约 §1 允许的安全
 	// 字段，供钱包前端展示「支付时间」。未支付为 0，omitempty 自动省略。
 	PaidTime int64 `json:"paidTime,omitempty"`
+	// PayAmountCents / DiscountBasisPoints 是含活动的实付金额与折扣基点，仍是人民币口径。
+	PayAmountCents      uint64 `json:"payAmountCents,omitempty"`
+	DiscountBasisPoints uint32 `json:"discountBasisPoints,omitempty"`
 }
 
 func projectWalletRechargeView(o *service.BillingRechargeOrder) walletRechargeView {
@@ -73,13 +78,15 @@ func projectWalletRechargeView(o *service.BillingRechargeOrder) walletRechargeVi
 		return walletRechargeView{}
 	}
 	return walletRechargeView{
-		OrderNo:     o.OrderNo,
-		AmountCents: o.AmountCents,
-		Currency:    o.Currency,
-		Status:      o.Status,
-		CodeURL:     o.CodeURL,
-		ExpireTime:  o.ExpireTime,
-		PaidTime:    o.PaidTime,
+		OrderNo:             o.OrderNo,
+		AmountCents:         o.AmountCents,
+		Currency:            o.Currency,
+		Status:              o.Status,
+		CodeURL:             o.CodeURL,
+		ExpireTime:          o.ExpireTime,
+		PaidTime:            o.PaidTime,
+		PayAmountCents:      o.PayAmountCents,
+		DiscountBasisPoints: o.DiscountBasisPoints,
 	}
 }
 
@@ -87,7 +94,7 @@ type createWalletRechargeRequest struct {
 	// ClientRequestID 是钱包侧幂等键（可选）。为空时由 façade 生成；浏览器重试必须复用
 	// 同一值，billing 按 (newApiUserId, clientRequestId) 返回原订单。它不是身份字段。
 	ClientRequestID string `json:"clientRequestId"`
-	// AmountCents 是人民币分。仅接受服务端档位（¥50/100/200/500），¥1 仅白名单测试用户。
+	// AmountCents 是人民币分。仅接受服务端档位（¥10/20/50/100/200/500），¥1 仅白名单测试用户。
 	AmountCents int64 `json:"amountCents"`
 	// 注意：故意不绑定 newApiUserId / user_id —— 用户归属只从 UserAuth context 派生。
 }
@@ -201,6 +208,202 @@ func ListWischoicerWalletRecharges(c *gin.Context) {
 		"data": gin.H{
 			"items":      items,
 			"nextCursor": result.NextCursor,
+		},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// 机器调用方端点（Scoped PAT）：返回 quota，浏览器会话一律 403
+// ---------------------------------------------------------------------------
+
+// walletRequireAccessToken 把返回 quota 的端点限定给访问令牌：钱包对浏览器的既有
+// 契约是只暴露人民币金额（契约 §1/§6），这里不开口子。
+func walletRequireAccessToken(c *gin.Context) bool {
+	if c.GetBool("use_access_token") {
+		return true
+	}
+	walletMachineError(c, http.StatusForbidden, "ACCESS_TOKEN_REQUIRED", "该接口仅接受访问令牌调用")
+	return false
+}
+
+// walletMachineError 输出机器调用方的错误包络。与既有浏览器钱包的错误体不同，
+// 这里带稳定 code：调用方按 code 分支，不解析 message。
+func walletMachineError(c *gin.Context, status int, code string, message string) {
+	c.JSON(status, gin.H{
+		"success": false,
+		"code":    code,
+		"message": message,
+	})
+}
+
+// walletMachineBillingError 把 billing 查单错误映射为带稳定 code 的响应。
+// 只透出登记过的 billing 业务错误码，状态码与文案和 walletRespondBillingError 一致；
+// 空错误码（重定向、响应无法解码）、未登记的错误码以及传输与鉴权故障一律归为
+// UPSTREAM_UNAVAILABLE。可重试的传输状态优先于响应体里可能带着的业务码：
+// 调用方对 503 只会原样重试，不会被一个与 HTTP 状态对不上的业务码带进终态分支。
+// billing 的 message 不透传。
+func walletMachineBillingError(c *gin.Context, err error) {
+	var berr *service.BillingRechargeError
+	if !errors.As(err, &berr) {
+		common.SysError("wischoicer wallet machine endpoint unexpected error: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
+		return
+	}
+	switch {
+	case berr.Retryable || berr.Code == "" || berr.Code == service.BillingErrUnauthorized:
+		common.SysError("wischoicer wallet billing unavailable: code=" + berr.Code +
+			" http=" + strconv.Itoa(berr.HTTPStatus) + " retryable=" + strconv.FormatBool(berr.Retryable) +
+			" user=" + strconv.Itoa(c.GetInt("id")))
+		walletMachineError(c, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "充值服务暂不可用，请稍后再试")
+	case berr.Code == service.BillingErrInvalidArgument,
+		berr.Code == service.BillingErrOrderNotFound,
+		berr.Code == service.BillingErrOrderConflict,
+		berr.Code == service.BillingErrQuotaCapacityExceeded,
+		berr.Code == service.BillingErrCreditUserUnavailable:
+		status, message := walletUserMessageForCode(berr.Code)
+		walletMachineError(c, status, berr.Code, message)
+	default:
+		common.SysError("wischoicer wallet billing unavailable: code=" + berr.Code +
+			" http=" + strconv.Itoa(berr.HTTPStatus) + " retryable=" + strconv.FormatBool(berr.Retryable) +
+			" user=" + strconv.Itoa(c.GetInt("id")))
+		walletMachineError(c, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "充值服务暂不可用，请稍后再试")
+	}
+}
+
+type walletRechargeConfigView struct {
+	Currency           string  `json:"currency"`
+	QuotaPerCny        int64   `json:"quotaPerCny"`
+	AllowedAmountCents []int64 `json:"allowedAmountCents"`
+}
+
+// GetWischoicerWalletRechargeConfig — GET /api/wallet/recharges/config
+//
+// 给机器调用方的折算口径与档位。quotaPerCny 必须仍是 billing 的在用汇率：
+// 每次读取都用最近一笔已入账凭据复核，对不上就拒绝，不让调用方按错的汇率折算。
+func GetWischoicerWalletRechargeConfig(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletMachineError(c, http.StatusUnauthorized, "UNAUTHORIZED", "请先登录")
+		return
+	}
+	if !walletRequireAccessToken(c) {
+		return
+	}
+	quotaPerCny := common.WischoicerRechargeQuotaPerCnyNow()
+	consistent, err := model.WischoicerRechargePricingConsistent(quotaPerCny)
+	if err != nil {
+		common.SysError("wischoicer wallet pricing check failed: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusServiceUnavailable, "RECHARGE_PRICING_UNAVAILABLE", "充值折算口径暂不可用，请稍后再试")
+		return
+	}
+	if quotaPerCny <= 0 || !consistent {
+		common.SysError(common.LogText("wischoicer recharge quota-per-cny is unavailable or out of sync: %d", quotaPerCny))
+		walletMachineError(c, http.StatusServiceUnavailable, "RECHARGE_PRICING_UNAVAILABLE", "充值折算口径暂不可用，请稍后再试")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": walletRechargeConfigView{
+			Currency:           "CNY",
+			QuotaPerCny:        quotaPerCny,
+			AllowedAmountCents: append([]int64(nil), common.WischoicerRechargeAllowedAmountCents...),
+		},
+	})
+}
+
+type walletRechargeCreditView struct {
+	OrderNo       string `json:"orderNo"`
+	Status        string `json:"status"` // PENDING | SUCCESS | RELEASED
+	CreditedQuota int    `json:"creditedQuota"`
+	AmountCents   int64  `json:"amountCents"`
+	PaidTime      int64  `json:"paidTime"`
+}
+
+// GetWischoicerWalletRechargeCredit — GET /api/wallet/recharges/:orderNo/credit
+//
+// 一笔订单在 new-api 侧的入账事实。归属先经 billing 查单校验（跨用户即
+// ORDER_NOT_FOUND，防枚举），再核对凭据归属。creditedQuota 直接取自
+// wischoicer_recharge_credits.quota；尚未入账返回 PENDING 与 0。
+func GetWischoicerWalletRechargeCredit(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletMachineError(c, http.StatusUnauthorized, "UNAUTHORIZED", "请先登录")
+		return
+	}
+	if !walletRequireAccessToken(c) {
+		return
+	}
+	orderNo := c.Param("orderNo")
+	if orderNo == "" {
+		walletMachineError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "订单参数有误")
+		return
+	}
+	// 只借用 billing 的归属过滤；订单状态由调用方另行查单。
+	if _, err := getWischoicerBillingClient().GetRechargeOrder(c.Request.Context(), orderNo, userID); err != nil {
+		walletMachineBillingError(c, err)
+		return
+	}
+	credit, err := model.GetWischoicerRechargeCredit(c.Request.Context(), orderNo)
+	if err != nil && !errors.Is(err, model.ErrWischoicerCreditNotFound) {
+		common.SysError("wischoicer wallet credit lookup failed: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
+		return
+	}
+	view := walletRechargeCreditView{OrderNo: orderNo, Status: "PENDING"}
+	if credit != nil {
+		if credit.NewAPIUserId != userID {
+			walletMachineError(c, http.StatusNotFound, "ORDER_NOT_FOUND", "订单不存在")
+			return
+		}
+		view.AmountCents = credit.AmountCents
+		switch credit.Status {
+		case model.WischoicerCreditStatusSuccess:
+			view.Status, view.CreditedQuota, view.PaidTime = "SUCCESS", credit.Quota, credit.PaidTime
+		case model.WischoicerCreditStatusReleased:
+			view.Status = "RELEASED"
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    view,
+	})
+}
+
+type walletSolvencyView struct {
+	UserQuota             int   `json:"userQuota"`
+	PositiveTokenQuotaSum int   `json:"positiveTokenQuotaSum"`
+	NegativeTokenCount    int64 `json:"negativeTokenCount"`
+}
+
+// GetWischoicerWalletSolvency — GET /api/wallet/recharges/solvency
+//
+// 当前账号的额度兑付视图：账号余额、有限额令牌的正余额合计、负余额令牌数。
+// 调用方据此与自己在途的未划拨订单一起判断准备金是否充足。
+func GetWischoicerWalletSolvency(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletMachineError(c, http.StatusUnauthorized, "UNAUTHORIZED", "请先登录")
+		return
+	}
+	if !walletRequireAccessToken(c) {
+		return
+	}
+	solvency, err := model.GetTokenQuotaSolvency(userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		walletMachineError(c, http.StatusNotFound, "USER_NOT_FOUND", "用户不存在")
+		return
+	}
+	if err != nil {
+		common.SysError("wischoicer wallet solvency failed: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": walletSolvencyView{
+			UserQuota:             solvency.UserQuota,
+			PositiveTokenQuotaSum: solvency.PositiveTokenQuotaSum,
+			NegativeTokenCount:    solvency.NegativeTokenCount,
 		},
 	})
 }

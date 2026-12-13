@@ -11,12 +11,40 @@ import (
 
 func TestIsWischoicerRechargeAmountAllowed_NormalTiers(t *testing.T) {
 	// 默认无测试白名单。
-	for _, amt := range []int64{5000, 10000, 20000, 50000} {
+	for _, amt := range []int64{1000, 2000, 5000, 10000, 20000, 50000} {
 		assert.True(t, IsWischoicerRechargeAmountAllowed(amt, 9999), "tier %d allowed", amt)
 	}
-	for _, amt := range []int64{100, 4999, 5001, 1000, 0, -1, 500000} {
+	for _, amt := range []int64{100, 999, 2001, 4999, 5001, 0, -1, 500000} {
 		assert.False(t, IsWischoicerRechargeAmountAllowed(amt, 9999), "non-tier %d rejected", amt)
 	}
+}
+
+func TestWischoicerRechargeQuotaPerCny_ExplicitConfigOrQuotaPerUnit(t *testing.T) {
+	save := snapshotWischoicerConfig(t)
+	t.Cleanup(save)
+	quotaPerUnit := QuotaPerUnit
+	t.Cleanup(func() { QuotaPerUnit = quotaPerUnit })
+
+	WischoicerRechargeQuotaPerCny, QuotaPerUnit = 0, 500000
+	assert.Equal(t, int64(500000), WischoicerRechargeQuotaPerCnyNow(), "unconfigured falls back to QuotaPerUnit")
+
+	WischoicerRechargeQuotaPerCny = 400000
+	assert.Equal(t, int64(400000), WischoicerRechargeQuotaPerCnyNow(), "explicit config wins")
+
+	WischoicerRechargeQuotaPerCny, QuotaPerUnit = 0, 500000.5
+	assert.Equal(t, int64(0), WischoicerRechargeQuotaPerCnyNow(), "a fractional rate cannot be converted")
+
+	t.Setenv(EnvWischoicerRechargeQuotaPerCny, "400000")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.Equal(t, int64(400000), WischoicerRechargeQuotaPerCny)
+
+	// 未配置时重新初始化必须回到 0，而不是沿用上一次解析出的值。
+	t.Setenv(EnvWischoicerRechargeQuotaPerCny, "")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.Equal(t, int64(0), WischoicerRechargeQuotaPerCny)
+
+	t.Setenv(EnvWischoicerRechargeQuotaPerCny, "0")
+	assert.Error(t, initWischoicerRechargeConfig(), "non-positive rate must fail closed")
 }
 
 func TestIsWischoicerRechargeAmountAllowed_TestAmountOnlyForWhitelist(t *testing.T) {
@@ -145,6 +173,7 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 	origBaseURL := WischoicerBillingBaseURL
 	origWallet := WischoicerWalletRechargeEnabled
 	origTest := WischoicerRechargeTestUserIDs
+	origQuotaPerCny := WischoicerRechargeQuotaPerCny
 	return func() {
 		WischoicerBillingInternalServiceToken = origTokenB
 		WischoicerBillingInternalServiceTokenNext = origTokenBNext
@@ -154,6 +183,7 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 		WischoicerBillingBaseURL = origBaseURL
 		WischoicerWalletRechargeEnabled = origWallet
 		WischoicerRechargeTestUserIDs = origTest
+		WischoicerRechargeQuotaPerCny = origQuotaPerCny
 	}
 }
 

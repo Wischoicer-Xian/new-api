@@ -222,6 +222,13 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// router/authz-router.go
 	"GET /api/authz/catalog": accessTokenScopeRule("user:read"),
 
+	// router/api-router.go: /api/wallet（Wischoicer 钱包 façade，机器调用方持 Scoped PAT）
+	"POST /api/wallet/recharges":                accessTokenScopeRule("wallet:write"),
+	"GET /api/wallet/recharges":                 accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharges/config":          accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharges/solvency":        accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharges/:orderNo":        accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharges/:orderNo/credit": accessTokenScopeRule("wallet:read"),
 	// router/api-router.go: /api/token
 	"GET /api/token/":            accessTokenScopeRule("api_key:read"),
 	"GET /api/token/search":      accessTokenScopeRule("api_key:read"),
@@ -229,6 +236,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/token/:id":         accessTokenScopeRule("api_key:read"),
 	"POST /api/token/:id/key":    accessTokenScopeRule("api_key:reveal"),
 	"POST /api/token/":           accessTokenScopeRule("api_key:write"),
+	"POST /api/token/ensure":     accessTokenScopeRule("api_key:write"),
+	"POST /api/token/:id/quota":  accessTokenScopeRule("api_key:write"),
 	"PUT /api/token/":            accessTokenScopeRule("api_key:write"),
 	"DELETE /api/token/:id":      accessTokenScopeRule("api_key:write"),
 	"POST /api/token/batch":      accessTokenScopeRule("api_key:write"),
