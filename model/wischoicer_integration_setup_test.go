@@ -202,6 +202,7 @@ func openExternalMySQLWischoicerIntegrationDB(t *testing.T, dsn string) *gorm.DB
 	if err != nil {
 		t.Fatalf("open the isolated test database on MySQL: %v", err)
 	}
+	t.Cleanup(func() { closeSilently(db) })
 	return db
 }
 
@@ -213,8 +214,9 @@ func openExternalPostgresWischoicerIntegrationDB(t *testing.T, dsn string) *gorm
 	t.Helper()
 	parsed, err := url.Parse(dsn)
 	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
-		t.Fatalf("WIS_INTEGRATION_POSTGRES_DSN must be a postgres:// or postgresql:// URL; "+
-			"keyword/value DSNs are not supported for external integration runs (parse error: %v)", err)
+		// 不回显解析错误：url.Parse 的错误文本可能带着原始连接串（含凭据）。
+		t.Fatalf("WIS_INTEGRATION_POSTGRES_DSN must be a postgres:// or postgresql:// URL; " +
+			"keyword/value DSNs are not supported for external integration runs and a malformed URL is not echoed")
 	}
 	admin, err := openGormSilently(gormpostgres.Open(dsn))
 	if err != nil {
@@ -237,6 +239,7 @@ func openExternalPostgresWischoicerIntegrationDB(t *testing.T, dsn string) *gorm
 	if err != nil {
 		t.Fatalf("open the isolated test schema on PostgreSQL: %v", err)
 	}
+	t.Cleanup(func() { closeSilently(db) })
 	// 在碰任何表之前先确认连接确实落在刚建的 schema 里，否则宁可判失败也不往原 schema 里写。
 	var current string
 	if err := db.Raw("SELECT current_schema()").Scan(&current).Error; err != nil {

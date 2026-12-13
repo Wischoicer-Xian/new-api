@@ -485,9 +485,11 @@ func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.
 		"invalid order number":         {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: service.BillingErrInvalidArgument}, http.StatusBadRequest, "INVALID_ARGUMENT"},
 		"account unavailable upstream": {&service.BillingRechargeError{HTTPStatus: http.StatusForbidden, Code: service.BillingErrCreditUserUnavailable}, http.StatusForbidden, "CREDIT_USER_UNAVAILABLE"},
 		// billing client 对重定向与无法解码的成功包络给出的就是空错误码，不能原样透传成空 code。
-		"billing redirected":                    {&service.BillingRechargeError{HTTPStatus: http.StatusFound}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
-		"billing returned an undecodable body":  {&service.BillingRechargeError{HTTPStatus: http.StatusOK}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
-		"billing returned an unregistered code": {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: "SOME_NEW_CODE"}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing redirected": {&service.BillingRechargeError{HTTPStatus: http.StatusFound}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		// HTTP 状态可重试时以它为准，不被响应体里捎带的业务码带进终态分支。
+		"retryable status carrying a business code": {&service.BillingRechargeError{HTTPStatus: http.StatusServiceUnavailable, Code: service.BillingErrOrderNotFound, Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing returned an undecodable body":      {&service.BillingRechargeError{HTTPStatus: http.StatusOK}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing returned an unregistered code":     {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: "SOME_NEW_CODE"}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
 	} {
 		mock.err = billingErr.err
 		w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)

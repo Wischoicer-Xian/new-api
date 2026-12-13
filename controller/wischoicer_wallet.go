@@ -239,7 +239,9 @@ func walletMachineError(c *gin.Context, status int, code string, message string)
 // walletMachineBillingError 把 billing 查单错误映射为带稳定 code 的响应。
 // 只透出登记过的 billing 业务错误码，状态码与文案和 walletRespondBillingError 一致；
 // 空错误码（重定向、响应无法解码）、未登记的错误码以及传输与鉴权故障一律归为
-// UPSTREAM_UNAVAILABLE。billing 的 message 不透传。
+// UPSTREAM_UNAVAILABLE。可重试的传输状态优先于响应体里可能带着的业务码：
+// 调用方对 503 只会原样重试，不会被一个与 HTTP 状态对不上的业务码带进终态分支。
+// billing 的 message 不透传。
 func walletMachineBillingError(c *gin.Context, err error) {
 	var berr *service.BillingRechargeError
 	if !errors.As(err, &berr) {
@@ -247,9 +249,17 @@ func walletMachineBillingError(c *gin.Context, err error) {
 		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
 		return
 	}
-	switch berr.Code {
-	case service.BillingErrInvalidArgument, service.BillingErrOrderNotFound,
-		service.BillingErrOrderConflict, service.BillingErrQuotaCapacityExceeded, service.BillingErrCreditUserUnavailable:
+	switch {
+	case berr.Retryable || berr.Code == "" || berr.Code == service.BillingErrUnauthorized:
+		common.SysError("wischoicer wallet billing unavailable: code=" + berr.Code +
+			" http=" + strconv.Itoa(berr.HTTPStatus) + " retryable=" + strconv.FormatBool(berr.Retryable) +
+			" user=" + strconv.Itoa(c.GetInt("id")))
+		walletMachineError(c, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "充值服务暂不可用，请稍后再试")
+	case berr.Code == service.BillingErrInvalidArgument,
+		berr.Code == service.BillingErrOrderNotFound,
+		berr.Code == service.BillingErrOrderConflict,
+		berr.Code == service.BillingErrQuotaCapacityExceeded,
+		berr.Code == service.BillingErrCreditUserUnavailable:
 		status, message := walletUserMessageForCode(berr.Code)
 		walletMachineError(c, status, berr.Code, message)
 	default:
