@@ -34,14 +34,16 @@ func setupWischoicerSsoCallbackTestDB(t *testing.T) (*gorm.DB, *model.User) {
 	dbFile := filepath.Join(t.TempDir(), "test.db")
 	db, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.AuthFlow{}, &model.User{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(&model.AuthFlow{}, &model.User{}, &model.UserSession{}, &model.WischoicerIdentity{}, &model.Token{}))
 	db.Exec("PRAGMA busy_timeout = 5000") // P2-2: 并发测试——让第二个写事务等待而非立即报 "database is locked"
 	model.DB = db
 	common.RedisEnabled = false
 	common.SessionSecret = "wischoicer-sso-callback-test-secret"
 	common.WischoicerSsoPublicOrigin = "https://test.wischoicer.com"
-	user := &model.User{Username: "sso-cb-user", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+	user := &model.User{Username: "sso-cb-user", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: model.ManagedGroup, AuthVersion: 1}
 	require.NoError(t, db.Create(user).Error)
+	require.NoError(t, db.Create(&model.Token{Id: 33, UserId: user.Id, Hidden: true, Key: "unit-test", ExpiredTime: -1, Status: common.TokenStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.WischoicerIdentity{CloudID: "0123456789abcdef", UserID: user.Id, TokenID: 33}).Error)
 	t.Cleanup(func() {
 		model.DB = prevDB
 		common.RedisEnabled = prevRedis
@@ -99,7 +101,7 @@ func TestSsoAuthorize_MintsF2WithF1PayloadVerbatim(t *testing.T) {
 	w := httptest.NewRecorder()
 	_, r := gin.CreateTestContext(w)
 	r.POST("/authorize", SsoAuthorize)
-	body := `{"flow_token":"` + f1Tok + `","new_api_user_id":` + strconv.Itoa(user.Id) + `}`
+	body := `{"cloud_id":"0123456789abcdef","token_id":33,"flow_token":"` + f1Tok + `","new_api_user_id":` + strconv.Itoa(user.Id) + `}`
 	req := httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
@@ -210,7 +212,7 @@ func TestSsoAuthorize_RejectsF2_DoesNotConsume(t *testing.T) {
 	w := httptest.NewRecorder()
 	_, r := gin.CreateTestContext(w)
 	r.POST("/authorize", SsoAuthorize)
-	body := `{"flow_token":"` + f2Tok + `","new_api_user_id":` + strconv.Itoa(user.Id) + `}`
+	body := `{"cloud_id":"0123456789abcdef","token_id":33,"flow_token":"` + f2Tok + `","new_api_user_id":` + strconv.Itoa(user.Id) + `}`
 	req := httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
@@ -371,7 +373,7 @@ func TestSsoAuthorize_ReplayF1_SecondRejectsOnlyOneF2(t *testing.T) {
 	require.NoError(t, err)
 
 	gin.SetMode(gin.TestMode)
-	body := `{"flow_token":"` + f1Tok + `","new_api_user_id":` + strconv.Itoa(user.Id) + `}`
+	body := `{"cloud_id":"0123456789abcdef","token_id":33,"flow_token":"` + f1Tok + `","new_api_user_id":` + strconv.Itoa(user.Id) + `}`
 
 	// First C2 → 200
 	w1 := httptest.NewRecorder()
@@ -400,4 +402,59 @@ func TestSsoAuthorize_ReplayF1_SecondRejectsOnlyOneF2(t *testing.T) {
 	var f1 model.AuthFlow
 	require.NoError(t, db.Where("purpose = ?", model.AuthFlowPurposeWischoicerSSOStart).First(&f1).Error)
 	assert.NotNil(t, f1.ConsumedAt, "F1 consumed after first C2")
+}
+
+func TestManagedSSORejectsRoleEscalationAfterAuthorization(t *testing.T) {
+	db, user := setupWischoicerSsoCallbackTestDB(t)
+	code := makeWischoicerSsoFlow(t, user.Id, "browser")
+	require.NoError(t, db.Model(user).Update("role", common.RoleAdminUser).Error)
+	r := callCallback(t, code, "browser")
+	require.Equal(t, "/login", r.Header().Get("Location"))
+	require.EqualValues(t, 0, sessionCount(t, db, user.Id))
+}
+
+func TestManagedFeeOwnership(t *testing.T) {
+	_, user := setupWischoicerSsoCallbackTestDB(t)
+	r := gin.New()
+	r.GET("/fees/:id", ManagedFeeOwner, ManagedBalance)
+	for _, tc := range []struct {
+		cloud, token string
+		want         int
+	}{
+		{"0123456789abcdef", "33", 200},
+		{"0123456789abcdee", "33", 403},
+		{"0123456789abcdef", "34", 403},
+		{"0123456789abcdef", "", 400},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/fees/"+strconv.Itoa(user.Id), nil)
+		req.Header.Set("X-Wischoicer-Cloud-Id", tc.cloud)
+		req.Header.Set("X-Wischoicer-Token-Id", tc.token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, tc.want, w.Code)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	}
+}
+
+func TestManagedRecoveryDoesNotUseDisplayName(t *testing.T) {
+	_, user := setupWischoicerSsoCallbackTestDB(t)
+	r := gin.New()
+	r.POST("/recover", RecoverWischoicer)
+	for _, tc := range []struct {
+		cloud string
+		want  int
+	}{
+		{"0123456789abcdef", 200},
+		{"0123456789abcdee", 404},
+	} {
+		body := `{"cloud_id":"` + tc.cloud + `","user_id":` + strconv.Itoa(user.Id) + `}`
+		req := httptest.NewRequest(http.MethodPost, "/recover", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, tc.want, w.Code)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		if tc.want != 200 {
+			require.Empty(t, w.Body.String())
+		}
+	}
 }

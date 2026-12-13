@@ -84,6 +84,8 @@ func SsoStart(c *gin.Context) {
 
 // wischoicerSsoAuthorizeRequest 是 user-service broker (C3) 调 C2 的请求体。
 type wischoicerSsoAuthorizeRequest struct {
+	CloudID      string `json:"cloud_id" binding:"required"`
+	TokenID      int    `json:"token_id" binding:"required"`
 	FlowToken    string `json:"flow_token" binding:"required"`
 	NewApiUserId int    `json:"new_api_user_id" binding:"required"`
 }
@@ -102,6 +104,10 @@ func SsoAuthorize(c *gin.Context) {
 	}
 	var callbackURL string
 	_, err := model.ConsumeAuthFlowWithAction(req.FlowToken, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeWischoicerSSOStart}, func(tx *gorm.DB, f1 *model.AuthFlow) error { // C2 只精确匹配消费 F1（记星 9c4b5fee P1）
+		owner := model.WischoicerIdentity{CloudID: req.CloudID, UserID: req.NewApiUserId, TokenID: req.TokenID}
+		if _, _, err := owner.Resolve(tx); err != nil {
+			return err
+		}
 		f2Token, _, err := model.CreateAuthFlowWithTx(tx, model.AuthFlowCreate{
 			Purpose:   model.AuthFlowPurposeWischoicerSSOCode, // F2（记星 9c4b5fee P1）
 			Intent:    model.AuthFlowIntentLogin,
@@ -148,7 +154,11 @@ func SsoCallback(c *gin.Context) {
 		}
 		computed := wischoicerSsoBsidHash(bsid)
 		if subtle.ConstantTimeCompare([]byte(computed), []byte(f2.Payload)) == 1 {
-			matched = true
+			var owner model.WischoicerIdentity
+			if tx.Where("user_id = ?", userID).First(&owner).Error == nil {
+				_, _, resolveErr := owner.Resolve(tx)
+				matched = resolveErr == nil
+			}
 		}
 		return nil // hash 不符或匹配——F2 都已烧；matched 仅匹配时置 true
 	})

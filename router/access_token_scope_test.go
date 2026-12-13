@@ -58,6 +58,17 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/auth/refresh",
 	"POST /api/user/auth/logout",
 
+	// 仅独立服务令牌可访问，拒绝个人令牌和控制台会话。
+	"POST /api/internal/wischoicer/identity",
+	"POST /api/internal/wischoicer/identity/recover",
+	"POST /api/internal/wischoicer/identity/revoke",
+	"POST /api/internal/wischoicer/identity/password",
+	"GET /api/internal/wischoicer/fees/:id/balance",
+	"GET /api/internal/wischoicer/fees/:id/summary",
+	"GET /api/internal/wischoicer/fees/:id/tasks",
+	"GET /api/internal/wischoicer/fees/:id/details",
+	"GET /api/internal/wischoicer/fees/:id/analytics",
+
 	// Payment callbacks.
 	"POST /api/stripe/webhook",
 	"POST /api/creem/webhook",
@@ -236,5 +247,21 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 	for _, scope := range scopes {
 		_, listed := service.AccessTokenVerificationScope(scope)
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
+	}
+}
+
+func TestManagedRoutesRejectDashboardCredentials(t *testing.T) {
+	t.Setenv("WISCHOICER_IDENTITY_TOKEN", strings.Repeat("x", 48))
+	r := newAccessTokenScopeTestEngine(t)
+	for _, route := range accessTokenExemptRoutes {
+		if !strings.Contains(route, "/internal/wischoicer/") {
+			continue
+		}
+		method, path, _ := strings.Cut(route, " ")
+		req := httptest.NewRequest(method, strings.Replace(path, ":id", "1", 1), nil)
+		req.Header.Set("Authorization", "Bearer dashboard-fixture")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		assert.Equal(t, 401, w.Code, route)
 	}
 }

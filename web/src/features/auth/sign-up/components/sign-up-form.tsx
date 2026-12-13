@@ -268,7 +268,10 @@ export function SignUpForm({
             <FormItem>
               <FormLabel>{t('Username')}</FormLabel>
               <FormControl>
-                <Input placeholder={t('Enter your username')} {...field} />
+                <Input
+                  placeholder={t('Username must be 2–20 characters')}
+                  {...field}
+                />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -284,12 +287,13 @@ export function SignUpForm({
               <FormLabel>{t('Password')}</FormLabel>
               <FormControl describedBy='sign-up-password-strength'>
                 <PasswordInput
-                  placeholder={t('Enter password (8–128 characters)')}
+                  placeholder={t('Enter password')}
                   autoComplete='new-password'
                   {...field}
                 />
               </FormControl>
               <PasswordStrength
+                signup
                 id='sign-up-password-strength'
                 value={passwordValue}
               />

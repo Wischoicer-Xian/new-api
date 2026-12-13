@@ -33,3 +33,13 @@ export const accountPasswordSchema = z.string().refine((password) => {
     length <= ACCOUNT_PASSWORD_MAX_LENGTH
   )
 }, 'Password must contain between 8 and 128 characters.')
+
+export function validSignupPassword(value: string): boolean {
+  const length = countPasswordCharacters(value)
+  return (
+    length >= ACCOUNT_PASSWORD_MIN_LENGTH &&
+    length <= 64 &&
+    value.trim() !== '' &&
+    new TextEncoder().encode(value).length <= 72
+  )
+}
