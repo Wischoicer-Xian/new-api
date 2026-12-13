@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // ---------------------------------------------------------------------------
@@ -212,7 +213,7 @@ func ListWischoicerWalletRecharges(c *gin.Context) {
 }
 
 // ---------------------------------------------------------------------------
-// 机器调用方只读端点（Scoped PAT）：会返回 quota，浏览器会话一律 403
+// 机器调用方端点（Scoped PAT）：返回 quota，浏览器会话一律 403
 // ---------------------------------------------------------------------------
 
 // walletRequireAccessToken 把返回 quota 的端点限定给访问令牌：钱包对浏览器的既有
@@ -221,12 +222,39 @@ func walletRequireAccessToken(c *gin.Context) bool {
 	if c.GetBool("use_access_token") {
 		return true
 	}
-	c.JSON(http.StatusForbidden, gin.H{
-		"success": false,
-		"code":    "ACCESS_TOKEN_REQUIRED",
-		"message": "该接口仅接受访问令牌调用",
-	})
+	walletMachineError(c, http.StatusForbidden, "ACCESS_TOKEN_REQUIRED", "该接口仅接受访问令牌调用")
 	return false
+}
+
+// walletMachineError 输出机器调用方的错误包络。与既有浏览器钱包的错误体不同，
+// 这里带稳定 code：调用方按 code 分支，不解析 message。
+func walletMachineError(c *gin.Context, status int, code string, message string) {
+	c.JSON(status, gin.H{
+		"success": false,
+		"code":    code,
+		"message": message,
+	})
+}
+
+// walletMachineBillingError 把 billing 查单错误映射为带稳定 code 的响应。
+// 状态码与文案和 walletRespondBillingError 一致；code 沿用 billing 的稳定错误码
+// （INVALID_ARGUMENT / ORDER_NOT_FOUND / ORDER_CONFLICT …），传输与鉴权故障归为
+// UPSTREAM_UNAVAILABLE。billing 的 message 不透传。
+func walletMachineBillingError(c *gin.Context, err error) {
+	var berr *service.BillingRechargeError
+	if !errors.As(err, &berr) {
+		common.SysError("wischoicer wallet machine endpoint unexpected error: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
+		return
+	}
+	if berr.Code == service.BillingErrUnauthorized || berr.Retryable {
+		common.SysError("wischoicer wallet billing unavailable: code=" + berr.Code +
+			" http=" + strconv.Itoa(berr.HTTPStatus) + " user=" + strconv.Itoa(c.GetInt("id")))
+		walletMachineError(c, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "充值服务暂不可用，请稍后再试")
+		return
+	}
+	status, message := walletUserMessageForCode(berr.Code)
+	walletMachineError(c, status, berr.Code, message)
 }
 
 type walletRechargeConfigView struct {
@@ -242,7 +270,7 @@ type walletRechargeConfigView struct {
 func GetWischoicerWalletRechargeConfig(c *gin.Context) {
 	userID := c.GetInt("id")
 	if userID <= 0 {
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
+		walletMachineError(c, http.StatusUnauthorized, "UNAUTHORIZED", "请先登录")
 		return
 	}
 	if !walletRequireAccessToken(c) {
@@ -251,17 +279,13 @@ func GetWischoicerWalletRechargeConfig(c *gin.Context) {
 	quotaPerCny := common.WischoicerRechargeQuotaPerCnyNow()
 	consistent, err := model.WischoicerRechargePricingConsistent(quotaPerCny)
 	if err != nil {
-		common.SysError("wischoicer wallet pricing check failed: " + err.Error())
-		walletErrorResponse(c, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试")
+		common.SysError("wischoicer wallet pricing check failed: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusServiceUnavailable, "RECHARGE_PRICING_UNAVAILABLE", "充值折算口径暂不可用，请稍后再试")
 		return
 	}
 	if quotaPerCny <= 0 || !consistent {
 		common.SysError(common.LogText("wischoicer recharge quota-per-cny is unavailable or out of sync: %d", quotaPerCny))
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"success": false,
-			"code":    "RECHARGE_PRICING_UNAVAILABLE",
-			"message": "充值折算口径暂不可用，请稍后再试",
-		})
+		walletMachineError(c, http.StatusServiceUnavailable, "RECHARGE_PRICING_UNAVAILABLE", "充值折算口径暂不可用，请稍后再试")
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -290,7 +314,7 @@ type walletRechargeCreditView struct {
 func GetWischoicerWalletRechargeCredit(c *gin.Context) {
 	userID := c.GetInt("id")
 	if userID <= 0 {
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
+		walletMachineError(c, http.StatusUnauthorized, "UNAUTHORIZED", "请先登录")
 		return
 	}
 	if !walletRequireAccessToken(c) {
@@ -298,24 +322,24 @@ func GetWischoicerWalletRechargeCredit(c *gin.Context) {
 	}
 	orderNo := c.Param("orderNo")
 	if orderNo == "" {
-		walletErrorResponse(c, http.StatusBadRequest, "订单参数有误")
+		walletMachineError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "订单参数有误")
 		return
 	}
 	// 只借用 billing 的归属过滤；订单状态由调用方另行查单。
 	if _, err := getWischoicerBillingClient().GetRechargeOrder(c.Request.Context(), orderNo, userID); err != nil {
-		walletRespondBillingError(c, err)
+		walletMachineBillingError(c, err)
 		return
 	}
 	credit, err := model.GetWischoicerRechargeCredit(c.Request.Context(), orderNo)
 	if err != nil && !errors.Is(err, model.ErrWischoicerCreditNotFound) {
-		common.SysError("wischoicer wallet credit lookup failed: " + err.Error())
-		walletErrorResponse(c, http.StatusInternalServerError, "充值失败，请稍后再试")
+		common.SysError("wischoicer wallet credit lookup failed: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
 		return
 	}
 	view := walletRechargeCreditView{OrderNo: orderNo, Status: "PENDING"}
 	if credit != nil {
 		if credit.NewAPIUserId != userID {
-			walletErrorResponse(c, http.StatusNotFound, "订单不存在")
+			walletMachineError(c, http.StatusNotFound, "ORDER_NOT_FOUND", "订单不存在")
 			return
 		}
 		view.AmountCents = credit.AmountCents
@@ -345,16 +369,20 @@ type walletSolvencyView struct {
 func GetWischoicerWalletSolvency(c *gin.Context) {
 	userID := c.GetInt("id")
 	if userID <= 0 {
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
+		walletMachineError(c, http.StatusUnauthorized, "UNAUTHORIZED", "请先登录")
 		return
 	}
 	if !walletRequireAccessToken(c) {
 		return
 	}
 	solvency, err := model.GetTokenQuotaSolvency(userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		walletMachineError(c, http.StatusNotFound, "USER_NOT_FOUND", "用户不存在")
+		return
+	}
 	if err != nil {
-		common.SysError("wischoicer wallet solvency failed: " + err.Error())
-		walletErrorResponse(c, http.StatusInternalServerError, "充值失败，请稍后再试")
+		common.SysError("wischoicer wallet solvency failed: " + model.SanitizedDBErrorText(err))
+		walletMachineError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

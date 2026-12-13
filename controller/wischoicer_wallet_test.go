@@ -465,17 +465,43 @@ func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.
 		Update("new_api_user_id", 43).Error)
 	w = callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
 	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.Equal(t, "ORDER_NOT_FOUND", decodeWalletBody(t, w)["code"], "a foreign credit reads as the order not existing")
 	assert.NotContains(t, strings.ToLower(w.Body.String()), "quota")
 	require.NoError(t, db.Model(&model.WischoicerRechargeCredit{}).Where("order_no = ?", "ORD-42").
 		Update("new_api_user_id", 42).Error)
 	mock.order = &service.BillingRechargeOrder{OrderNo: "ORD-42", AmountCents: 1000, Currency: "CNY", Status: "SUCCESS"}
 
-	// billing 判定订单不属于调用方：404，不泄露凭据是否存在。
-	mock.err = &service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}
+	// billing 判定订单不属于调用方：404 ORDER_NOT_FOUND，不泄露凭据是否存在。
 	mock.order = nil
-	w = callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
-	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-	assert.NotContains(t, strings.ToLower(w.Body.String()), "quota")
+	for name, billingErr := range map[string]struct {
+		err    *service.BillingRechargeError
+		status int
+		code   string
+	}{
+		"order owned by someone else": {&service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}, http.StatusNotFound, "ORDER_NOT_FOUND"},
+		"billing unreachable":         {&service.BillingRechargeError{HTTPStatus: 0, Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing rejected its token":  {&service.BillingRechargeError{HTTPStatus: http.StatusUnauthorized, Code: service.BillingErrUnauthorized}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"conflicting order":           {&service.BillingRechargeError{HTTPStatus: http.StatusConflict, Code: service.BillingErrOrderConflict}, http.StatusConflict, "ORDER_CONFLICT"},
+	} {
+		mock.err = billingErr.err
+		w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
+		require.Equal(t, billingErr.status, w.Code, "%s: %s", name, w.Body.String())
+		body := decodeWalletBody(t, w)
+		assert.Equal(t, billingErr.code, body["code"], name)
+		assert.NotContains(t, body, "data", name)
+		assert.NotContains(t, strings.ToLower(w.Body.String()), "quota", name)
+	}
+}
+
+// 兑付视图读不到用户时按不存在回应，带稳定 code。
+func TestWalletSolvency_ReportsMissingUser(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	require.NoError(t, db.Unscoped().Where("id = ?", 43).Delete(&model.User{}).Error)
+	other := machineCaller
+	other.userID = 43
+	w := callWalletMachine(t, other, "GET", "/api/wallet/recharges/solvency", "", GetWischoicerWalletSolvency)
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.Equal(t, "USER_NOT_FOUND", decodeWalletBody(t, w)["code"])
 }
 
 // 兑付视图：账号余额、有限额令牌正余额合计与负余额数量。
@@ -519,7 +545,8 @@ func TestEnsureToken_ReturnsKeyOnlyWithRevealScope(t *testing.T) {
 	assert.Equal(t, float64(42), data["userId"])
 	assert.Equal(t, "studio-a1b2c3d4-u-42", data["name"])
 	key := data["key"].(string)
-	assert.Len(t, key, 48)
+	require.True(t, strings.HasPrefix(key, "sk-"), "the response carries a ready-to-use API key")
+	assert.Len(t, key, 3+48)
 	assert.Equal(t, float64(0), data["remainQuota"])
 	assert.NotContains(t, w.Body.String(), "remain_quota", "machine endpoints speak camelCase")
 
@@ -573,6 +600,7 @@ func TestAdjustTokenQuotaEndpoint_MapsStableCodes(t *testing.T) {
 		{"unknown token", map[string]string{"id": "999999"}, `{"delta":1,"idempotencyKey":"k:2"}`, http.StatusNotFound, "TOKEN_NOT_FOUND"},
 		{"zero delta", nil, `{"delta":0,"idempotencyKey":"k:3"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
 		{"bad key", nil, `{"delta":1,"idempotencyKey":"has space"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		{"missing cap guard", nil, `{"delta":1}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
 	}
 	for _, tc := range cases {
 		current := caller
@@ -584,8 +612,19 @@ func TestAdjustTokenQuotaEndpoint_MapsStableCodes(t *testing.T) {
 		assert.Equal(t, tc.code, decodeWalletBody(t, w)["code"], tc.name)
 	}
 
+	disabled := model.Token{UserId: 42, Name: "disabled", Key: strings.Repeat("d", 40), Status: common.TokenStatusDisabled}
+	require.NoError(t, db.Create(&disabled).Error)
+	disabledCaller := caller
+	disabledCaller.params = map[string]string{"id": strconv.Itoa(disabled.Id)}
+	w := callWalletMachine(t, disabledCaller, "POST", "/api/token/"+strconv.Itoa(disabled.Id)+"/quota", `{"delta":5,"idempotencyKey":"recharge:ORD-D"}`, AdjustTokenQuota)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, "TOKEN_UNAVAILABLE", decodeWalletBody(t, w)["code"], "quota must not go into a token the owner cannot use")
+	var storedDisabled model.Token
+	require.NoError(t, db.Where("name = ?", "disabled").First(&storedDisabled).Error)
+	assert.Equal(t, 0, storedDisabled.RemainQuota)
+
 	adjust := `{"delta":5000000,"idempotencyKey":"recharge:ORD-1"}`
-	w := callWalletMachine(t, caller, "POST", "/api/token/"+strconv.Itoa(own.Id)+"/quota", adjust, AdjustTokenQuota)
+	w = callWalletMachine(t, caller, "POST", "/api/token/"+strconv.Itoa(own.Id)+"/quota", adjust, AdjustTokenQuota)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	data := decodeWalletBody(t, w)["data"].(map[string]any)
 	assert.Equal(t, false, data["duplicate"])

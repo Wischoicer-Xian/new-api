@@ -540,7 +540,7 @@ func TestAdjustTokenQuota_DatabaseConcurrentSameKeyOnlyOneAdjustment(t *testing.
 	seedWischoicerUser(t, 60022, 0)
 	token := seedManagedToken(t, 60022, "studio-it-u-2", "it-quota-key-00000000000000000000000022",
 		common.TokenStatusExhausted, 0)
-	req := AdjustTokenQuotaRequest{UserID: 60022, TokenID: token.Id, Delta: 1_000_000, IdempotencyKey: "recharge:IT-1"}
+	req := AdjustTokenQuotaRequest{UserID: 60022, TokenID: token.Id, Delta: 1_000_000, IdempotencyKey: "recharge:IT-1", MaxRemainQuota: testMaxTokenQuota}
 
 	const callers = 12
 	results := make([]*AdjustTokenQuotaResult, callers)
@@ -591,8 +591,7 @@ func TestAdjustTokenQuota_DatabaseSameKeyAcrossTokensOnlyOneWins(t *testing.T) {
 				tokenID = second.Id
 			}
 			results[i], errs[i] = AdjustTokenQuota(AdjustTokenQuotaRequest{
-				UserID: 60023, TokenID: tokenID, Delta: 500_000, IdempotencyKey: "recharge:IT-2",
-			})
+				UserID: 60023, TokenID: tokenID, Delta: 500_000, IdempotencyKey: "recharge:IT-2", MaxRemainQuota: testMaxTokenQuota})
 		}()
 	}
 	wg.Wait()
@@ -629,9 +628,15 @@ func TestTokenQuotaAdjustment_DatabaseUpgradeFromReleasedSchema(t *testing.T) {
 
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		// 已知阻塞（基线即如此，与本次改动无关）：当前 gorm postgres v1.5.2 + pgx v5.9.2 下，
-		// 对已存在的表做 AutoMigrate 会在 ColumnTypes 报 insufficient arguments（Token / User 同样）。
-		// 这里只验证本次新增索引的创建幂等；二次 AutoMigrate 在 SQLite 与 MySQL 上验证。
-		t.Log("known blocker: AutoMigrate on an existing table fails in ColumnTypes under the current PostgreSQL driver set")
+		// 对已存在的表做 AutoMigrate 会在 ColumnTypes 报 insufficient arguments，Token / User 等
+		// 基线模型同样如此，任何 PostgreSQL 部署的第二次启动都过不了迁移。这里把这个失败钉住：
+		// 驱动升级后本断言会先红，届时把这一段换成下面 else 分支的真正断言。在此之前
+		// PostgreSQL 上只验证了建表路径与索引创建幂等，重复启动迁移未验证。
+		_, tokenColumns := DB.Migrator().ColumnTypes(&Token{})
+		_, userColumns := DB.Migrator().ColumnTypes(&User{})
+		require.ErrorContains(t, tokenColumns, "insufficient arguments", "the blocker is expected to hit baseline models too")
+		require.ErrorContains(t, userColumns, "insufficient arguments", "the blocker is expected to hit baseline models too")
+		require.ErrorContains(t, DB.AutoMigrate(&TokenQuotaAdjustment{}), "insufficient arguments")
 		for range 2 {
 			require.NoError(t, DB.Migrator().CreateIndex(&TokenQuotaAdjustment{}, "uk_token_adj_user_idem"))
 			require.NoError(t, DB.Migrator().CreateIndex(&TokenQuotaAdjustment{}, "idx_token_adj_token_created"))
@@ -649,8 +654,7 @@ func TestTokenQuotaAdjustment_DatabaseUpgradeFromReleasedSchema(t *testing.T) {
 	assert.Equal(t, 7, reloadToken(t, token.Id).RemainQuota, "existing token rows survive the upgrade")
 
 	result, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
-		UserID: 60024, TokenID: token.Id, Delta: 3, IdempotencyKey: "recharge:IT-UPGRADE",
-	})
+		UserID: 60024, TokenID: token.Id, Delta: 3, IdempotencyKey: "recharge:IT-UPGRADE", MaxRemainQuota: testMaxTokenQuota})
 	require.NoError(t, err)
 	assert.Equal(t, 10, result.RemainQuota)
 }

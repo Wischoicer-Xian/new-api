@@ -20,6 +20,11 @@ import (
 // TokenQuotaAdjustment 是对单个令牌 remain_quota 的一次正向增量记录。
 // (user_id, idempotency_key) 唯一，调用方重试同一键最多加额一次；
 // 它只改令牌额度，不改 users.quota，也不进入 Relay 的预扣与结算路径。
+//
+// 幂等键的比较沿用数据库默认排序规则：MySQL 默认的 *_ci 掌控大小写不敏感，
+// 仅大小写不同的两个键在 MySQL 上算同一个键，在 SQLite / PostgreSQL 上算两个。
+// 这个方向的差异只会把请求判成重放或冲突，不会多加额度；调用方应使用
+// 由服务端派生、大小写固定的键。
 type TokenQuotaAdjustment struct {
 	Id             int    `json:"id"`
 	UserId         int    `json:"user_id" gorm:"not null;uniqueIndex:uk_token_adj_user_idem,priority:1"`
@@ -37,11 +42,12 @@ func (TokenQuotaAdjustment) TableName() string {
 
 // 错误哨兵：Controller 据此映射稳定错误码与 HTTP 状态。
 var (
-	ErrTokenQuotaAdjustmentInvalid  = errors.New("INVALID_ARGUMENT")
-	ErrTokenQuotaAdjustmentNotFound = errors.New("TOKEN_NOT_FOUND")
-	ErrTokenQuotaAdjustmentConflict = errors.New("QUOTA_ADJUSTMENT_CONFLICT")
-	ErrTokenEnsureConflict          = errors.New("TOKEN_CONFLICT")
-	ErrTokenEnsureLimitReached      = errors.New("TOKEN_LIMIT_REACHED")
+	ErrTokenQuotaAdjustmentInvalid     = errors.New("INVALID_ARGUMENT")
+	ErrTokenQuotaAdjustmentNotFound    = errors.New("TOKEN_NOT_FOUND")
+	ErrTokenQuotaAdjustmentConflict    = errors.New("QUOTA_ADJUSTMENT_CONFLICT")
+	ErrTokenQuotaAdjustmentUnavailable = errors.New("TOKEN_UNAVAILABLE")
+	ErrTokenEnsureConflict             = errors.New("TOKEN_CONFLICT")
+	ErrTokenEnsureLimitReached         = errors.New("TOKEN_LIMIT_REACHED")
 )
 
 const (
@@ -85,6 +91,7 @@ type EnsureTokenResult struct {
 // EnsureToken 在一个事务内锁定用户行，按 (user_id, name) 查找未删除的令牌：
 // 存在且关键属性一致则原样返回（含明文 key，调用方必须持有 reveal 权限），
 // 属性不一致返回 ErrTokenEnsureConflict；不存在则创建。
+// 管理员隐藏的令牌对用户侧不可见，同名时同样按冲突处理，不返回也不另建。
 func EnsureToken(req EnsureTokenRequest) (*EnsureTokenResult, error) {
 	if req.UserID <= 0 || req.Name == "" || len(req.Name) > tokenEnsureNameMaxLen {
 		return nil, ErrTokenQuotaAdjustmentInvalid
@@ -93,7 +100,7 @@ func EnsureToken(req EnsureTokenRequest) (*EnsureTokenResult, error) {
 	defer unlock()
 
 	var result EnsureTokenResult
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := runWischoicerTx(func(tx *gorm.DB) error {
 		var user User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", req.UserID).First(&user).Error; err != nil {
 			return err
@@ -101,7 +108,7 @@ func EnsureToken(req EnsureTokenRequest) (*EnsureTokenResult, error) {
 		var existing Token
 		err := tx.Where("user_id = ? AND name = ?", req.UserID, req.Name).First(&existing).Error
 		if err == nil {
-			if existing.UnlimitedQuota || existing.AllowUserQuotaQuery ||
+			if existing.Hidden || existing.UnlimitedQuota || existing.AllowUserQuotaQuery || existing.ExpiredTime != -1 ||
 				existing.ModelLimitsEnabled != req.ModelLimitsEnabled || existing.ModelLimits != req.ModelLimits {
 				return ErrTokenEnsureConflict
 			}
@@ -155,6 +162,7 @@ type AdjustTokenQuotaRequest struct {
 	TokenID        int
 	Delta          int
 	IdempotencyKey string
+	// MaxRemainQuota 是调额后余额的硬上限，必须为正；没有上限的调用不被接受。
 	MaxRemainQuota int
 }
 
@@ -170,20 +178,20 @@ type AdjustTokenQuotaResult struct {
 // AdjustTokenQuota 在一个事务内完成「写流水 + remain_quota += delta」。
 // 先锁令牌行再查流水，同键并发请求在行锁上排队，后来者拿到锁时流水已经可见。
 // 同键且 (token_id, delta) 一致返回 Duplicate=true 且不再加额；不一致返回冲突。
+// 只接受仍可用的有限额令牌：被人工禁用、已过期或被管理员隐藏的令牌不收额度，
+// 避免钱进了用户用不了的令牌而调用方无从察觉。
 func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, error) {
-	if req.UserID <= 0 || req.TokenID <= 0 || req.Delta <= 0 ||
+	if req.UserID <= 0 || req.TokenID <= 0 || req.Delta <= 0 || req.MaxRemainQuota <= 0 ||
+		req.Delta > req.MaxRemainQuota ||
 		len(req.IdempotencyKey) > tokenQuotaIdempotencyKeyMaxLen ||
 		!tokenQuotaIdempotencyKeyPattern.MatchString(req.IdempotencyKey) {
-		return nil, ErrTokenQuotaAdjustmentInvalid
-	}
-	if req.MaxRemainQuota > 0 && req.Delta > req.MaxRemainQuota {
 		return nil, ErrTokenQuotaAdjustmentInvalid
 	}
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
 
 	var result AdjustTokenQuotaResult
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := runWischoicerTx(func(tx *gorm.DB) error {
 		var token Token
 		err := lockForUpdate(tx).Where("id = ? AND user_id = ?", req.TokenID, req.UserID).First(&token).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -192,8 +200,15 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 		if err != nil {
 			return err
 		}
+		if token.Hidden {
+			return ErrTokenQuotaAdjustmentNotFound
+		}
 		if token.UnlimitedQuota {
 			return ErrTokenQuotaAdjustmentInvalid
+		}
+		if token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusExhausted ||
+			token.ExpiredTime != -1 && token.ExpiredTime < common.GetTimestamp() {
+			return ErrTokenQuotaAdjustmentUnavailable
 		}
 		prior, err := findTokenQuotaAdjustment(tx, req.UserID, req.IdempotencyKey)
 		if err != nil {
@@ -209,7 +224,7 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 			}
 			return nil
 		}
-		if req.MaxRemainQuota > 0 && token.RemainQuota > req.MaxRemainQuota-req.Delta {
+		if token.RemainQuota > req.MaxRemainQuota-req.Delta {
 			return ErrTokenQuotaAdjustmentInvalid
 		}
 		after := token.RemainQuota + req.Delta
@@ -221,26 +236,25 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 			RemainBefore:   token.RemainQuota,
 			RemainAfter:    after,
 		}
-		// 唯一索引兜底：同一幂等键被并发用在另一把令牌上时插入不生效，回读核对。
+		// 唯一索引兜底：同一幂等键被并发用在另一把令牌上时插入不生效。
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&adjustment).Error; err != nil {
 			return err
 		}
-		if adjustment.Id == 0 {
-			// 用锁定读：MySQL 默认隔离级别下普通读看不到事务开始后才提交的那一行。
-			var reread TokenQuotaAdjustment
-			if err := lockForUpdate(tx).Where("user_id = ? AND idempotency_key = ?",
-				req.UserID, req.IdempotencyKey).First(&reread).Error; err != nil {
-				return err
-			}
-			if reread.TokenId != req.TokenID || reread.Delta != req.Delta {
-				return ErrTokenQuotaAdjustmentConflict
-			}
-			result = AdjustTokenQuotaResult{
-				TokenId: reread.TokenId, Delta: reread.Delta,
-				RemainQuota: token.RemainQuota, Status: token.Status, Duplicate: true,
-			}
-			return nil
+		// 不依赖插入返回的主键或影响行数判断是否插入成功（两者都随驱动配置变化），
+		// 而是回读库里的那条流水核对归属。用锁定读：MySQL 默认隔离级别下普通读
+		// 看不到事务开始后才提交的那一行。
+		stored, err := findTokenQuotaAdjustment(lockForUpdate(tx), req.UserID, req.IdempotencyKey)
+		if err != nil {
+			return err
 		}
+		if stored == nil {
+			return ErrTokenQuotaAdjustmentConflict
+		}
+		if stored.TokenId != token.Id || stored.Delta != req.Delta {
+			return ErrTokenQuotaAdjustmentConflict
+		}
+		// 走到这里流水必然是本次写入的：同一令牌的同键请求被行锁串行，
+		// 拿到锁时上面的查询就会看到旧流水而直接返回。
 		updates := map[string]any{"remain_quota": after}
 		if token.Status == common.TokenStatusExhausted && after > 0 {
 			updates["status"] = common.TokenStatusEnabled
@@ -289,36 +303,48 @@ type TokenQuotaSolvency struct {
 	NegativeTokenCount    int64
 }
 
+// GetTokenQuotaSolvency 用一条语句同时读账号余额与令牌余额聚合，给出同一个快照上的兑付视图；
+// 分两次读会在充值到账与划拨之间拿到对不上的两个数。
 func GetTokenQuotaSolvency(userID int) (*TokenQuotaSolvency, error) {
 	if userID <= 0 {
 		return nil, ErrTokenQuotaAdjustmentInvalid
 	}
-	var user User
-	if err := DB.Select("quota").Where("id = ?", userID).First(&user).Error; err != nil {
-		return nil, err
+	var row struct {
+		UserQuota int
+		Positive  int64
+		Negative  int64
 	}
-	var sums struct {
-		Positive int64
-		Negative int64
+	found := DB.Raw(`SELECT u.quota AS user_quota,
+	COALESCE(agg.positive, 0) AS positive,
+	COALESCE(agg.negative, 0) AS negative
+FROM users u
+LEFT JOIN (
+	SELECT user_id,
+		SUM(CASE WHEN remain_quota > 0 THEN remain_quota ELSE 0 END) AS positive,
+		SUM(CASE WHEN remain_quota < 0 THEN 1 ELSE 0 END) AS negative
+	FROM tokens
+	WHERE user_id = ? AND unlimited_quota = ? AND deleted_at IS NULL
+	GROUP BY user_id
+) agg ON agg.user_id = u.id
+WHERE u.id = ? AND u.deleted_at IS NULL`, userID, false, userID).Scan(&row)
+	if found.Error != nil {
+		return nil, found.Error
 	}
-	err := DB.Model(&Token{}).
-		Select("COALESCE(SUM(CASE WHEN remain_quota > 0 THEN remain_quota ELSE 0 END), 0) AS positive, "+
-			"COALESCE(SUM(CASE WHEN remain_quota < 0 THEN 1 ELSE 0 END), 0) AS negative").
-		Where("user_id = ? AND unlimited_quota = ?", userID, false).
-		Scan(&sums).Error
-	if err != nil {
-		return nil, err
+	if found.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
 	}
 	return &TokenQuotaSolvency{
-		UserQuota:             user.Quota,
-		PositiveTokenQuotaSum: int(sums.Positive),
-		NegativeTokenCount:    sums.Negative,
+		UserQuota:             row.UserQuota,
+		PositiveTokenQuotaSum: int(row.Positive),
+		NegativeTokenCount:    row.Negative,
 	}, nil
 }
 
 // WischoicerRechargePricingConsistent 用最近一笔已入账的充值凭据复核 quotaPerCny 是否仍是
 // billing 的在用汇率（billing 公式：quota = (amountCents × quotaPerCny + 50) / 100）。
-// 还没有任何已入账凭据时无从复核，按一致处理。
+// 它只能发现「已经有订单按别的汇率入账」的漂移，billing 刚改汇率而还没有新订单时发现不了；
+// 调用方划拨额度必须用订单的实际入账额度，不能拿这个汇率自己算。还没有任何已入账凭据时
+// 无从复核，按一致处理。
 func WischoicerRechargePricingConsistent(quotaPerCny int64) (bool, error) {
 	var credits []WischoicerRechargeCredit
 	err := DB.Where("status = ? AND amount_cents > 0", WischoicerCreditStatusSuccess).

@@ -29,7 +29,11 @@ import (
 	"testing"
 	"time"
 
+	"fmt"
+	"strings"
+
 	"github.com/QuantumNous/new-api/common"
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -65,7 +69,6 @@ const (
 // runs tests sequentially within a package by default, which is sufficient.
 func setupWischoicerIntegrationDB(t *testing.T) {
 	t.Helper()
-
 	startCtx, cancel := context.WithTimeout(context.Background(), wisIntegrationStartup)
 	defer cancel()
 
@@ -78,14 +81,14 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		databaseType common.DatabaseType
 		terminate    func(context.Context) error
 	)
-	// 外部一次性数据库：本机没有 Docker 时，用 brew 起的 MySQL / PostgreSQL 跑同一套集成测试。
-	// 目标库必须可丢弃——每次连接都会重建 wischoicerIntegrationModels 里的表。
-	external := ""
+	// 外部数据库：本机没有 Docker 时，用 WIS_INTEGRATION_MYSQL_DSN / WIS_INTEGRATION_POSTGRES_DSN
+	// 指向一个 MySQL / PostgreSQL 实例，跑同一套集成测试。DSN 只用来连到实例，夹具在里面
+	// 另建一个随机命名的库或 schema，并且只清理自己建的那一个——DSN 所指库里的既有数据不会被碰。
 	switch database {
 	case string(common.DatabaseTypeMySQL):
 		databaseType = common.DatabaseTypeMySQL
-		if external = os.Getenv("WIS_INTEGRATION_MYSQL_DSN"); external != "" {
-			dialector = gormmysql.Open(external)
+		if dsn := os.Getenv("WIS_INTEGRATION_MYSQL_DSN"); dsn != "" {
+			dialector, terminate = openExternalMySQLWischoicerIntegrationDB(t, dsn)
 			break
 		}
 		container, err := tcmysql.Run(startCtx, wisIntegrationMySQLImage, tcmysql.WithDatabase("newapi_test"))
@@ -100,8 +103,8 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		terminate = func(ctx context.Context) error { return container.Terminate(ctx) }
 	case string(common.DatabaseTypePostgreSQL):
 		databaseType = common.DatabaseTypePostgreSQL
-		if external = os.Getenv("WIS_INTEGRATION_POSTGRES_DSN"); external != "" {
-			dialector = gormpostgres.Open(external)
+		if dsn := os.Getenv("WIS_INTEGRATION_POSTGRES_DSN"); dsn != "" {
+			dialector, terminate = openExternalPostgresWischoicerIntegrationDB(t, dsn)
 			break
 		}
 		container, err := tcpostgres.Run(startCtx, wisIntegrationPostgresImage,
@@ -123,7 +126,6 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 			t.Fatalf("postgres testcontainer connection string: %v", err)
 		}
 		dialector = gormpostgres.Open(dsn)
-		databaseType = common.DatabaseTypePostgreSQL
 		terminate = func(ctx context.Context) error { return container.Terminate(ctx) }
 	default:
 		t.Fatalf("unsupported WIS_INTEGRATION_DATABASE=%q; want mysql or postgres", database)
@@ -134,17 +136,6 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("open %s gorm: %v", database, err)
-	}
-
-	if external != "" {
-		// 外部库不是一次性的：先把上一轮留下的表清掉，等价于全新容器。
-		for _, m := range wischoicerIntegrationModels {
-			if db.Migrator().HasTable(m) {
-				if err := db.Migrator().DropTable(m); err != nil {
-					t.Fatalf("reset %s schema on the external database: %v", database, err)
-				}
-			}
-		}
 	}
 
 	// Migrate only the tables the wischoicer capacity/credit/Epay paths touch.
@@ -174,6 +165,65 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		defer termCancel()
 		_ = terminate(termCtx)
 	})
+}
+
+// openExternalMySQLWischoicerIntegrationDB 在 DSN 所指的 MySQL 实例上新建一个一次性测试库，
+// 返回指向它的方言与「删库」清理函数。账号需要建库权限，拿不到就判失败。
+func openExternalMySQLWischoicerIntegrationDB(t *testing.T, dsn string) (gorm.Dialector, func(context.Context) error) {
+	t.Helper()
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("parse WIS_INTEGRATION_MYSQL_DSN: %v", err)
+	}
+	silent := &gorm.Config{Logger: logger.Discard}
+	cfg.DBName = ""
+	admin, err := gorm.Open(gormmysql.Open(cfg.FormatDSN()), silent)
+	if err != nil {
+		t.Fatalf("connect to the MySQL instance given by WIS_INTEGRATION_MYSQL_DSN: %v", err)
+	}
+	name := fmt.Sprintf("wis_it_%d", time.Now().UnixNano())
+	if err := admin.Exec("CREATE DATABASE `" + name + "`").Error; err != nil {
+		closeSilently(admin)
+		t.Fatalf("create an isolated test database on the MySQL instance (the account needs CREATE): %v", err)
+	}
+	cfg.DBName = name
+	terminate := func(context.Context) error {
+		dropped := admin.Exec("DROP DATABASE `" + name + "`")
+		closeSilently(admin)
+		return dropped.Error
+	}
+	return gormmysql.Open(cfg.FormatDSN()), terminate
+}
+
+// openExternalPostgresWischoicerIntegrationDB 在 DSN 所指的 PostgreSQL 库里新建一个一次性
+// schema，并让测试连接的 search_path 只指向它。账号需要在该库建 schema 的权限。
+func openExternalPostgresWischoicerIntegrationDB(t *testing.T, dsn string) (gorm.Dialector, func(context.Context) error) {
+	t.Helper()
+	admin, err := gorm.Open(gormpostgres.Open(dsn), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("connect to the PostgreSQL instance given by WIS_INTEGRATION_POSTGRES_DSN: %v", err)
+	}
+	name := fmt.Sprintf("wis_it_%d", time.Now().UnixNano())
+	if err := admin.Exec("CREATE SCHEMA " + name).Error; err != nil {
+		closeSilently(admin)
+		t.Fatalf("create an isolated test schema on the PostgreSQL database (the account needs CREATE): %v", err)
+	}
+	separator := "?"
+	if strings.Contains(dsn, "?") {
+		separator = "&"
+	}
+	terminate := func(context.Context) error {
+		dropped := admin.Exec("DROP SCHEMA " + name + " CASCADE")
+		closeSilently(admin)
+		return dropped.Error
+	}
+	return gormpostgres.Open(dsn + separator + "search_path=" + name), terminate
+}
+
+func closeSilently(db *gorm.DB) {
+	if sqlDB, err := db.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
 }
 
 // wischoicerIntegrationModels 是集成夹具在每个数据库上建的表。

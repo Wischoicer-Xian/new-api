@@ -50,13 +50,15 @@ func tokenPrimitiveError(c *gin.Context, status int, code string, message string
 }
 
 func tokenPrimitiveInternalError(c *gin.Context, err error) {
-	common.SysError("token primitive failed: " + err.Error())
+	// 驱动错误消息可能内联数据值，按 GORM 日志同一套规则收敛后再落日志。
+	common.SysError("token primitive failed: " + model.SanitizedDBErrorText(err))
 	tokenPrimitiveError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error", nil)
 }
 
 // EnsureToken — POST /api/token/ensure
 //
-// 按 (user_id, name) 原子查重或创建一把 0 额度、永不过期的令牌，并返回明文 key。
+// 按 (user_id, name) 原子查重或创建一把 0 额度、永不过期的令牌，并返回可直接使用的
+// 完整 API key（带 sk- 前缀）。
 // 路由声明 api_key:write；因为响应带明文 key，Scoped PAT 还必须持有 api_key:reveal。
 func EnsureToken(c *gin.Context) {
 	userID := c.GetInt("id")
@@ -116,7 +118,7 @@ func EnsureToken(c *gin.Context) {
 			Id:          result.Token.Id,
 			UserId:      result.Token.UserId,
 			Name:        result.Token.Name,
-			Key:         result.Token.Key,
+			Key:         "sk-" + result.Token.Key,
 			Status:      result.Token.Status,
 			RemainQuota: result.Token.RemainQuota,
 			UsedQuota:   result.Token.UsedQuota,
@@ -140,9 +142,10 @@ type adjustTokenQuotaResponse struct {
 
 // AdjustTokenQuota — POST /api/token/:id/quota
 //
-// 给本人的一把有限额令牌按 (user_id, idempotencyKey) 幂等地增加 delta 额度。
-// 同键同参重放返回 duplicate=true 且不再加额；同键换令牌或换金额返回 409，
-// 调用方据此判断这笔额度是否已经划到了别的令牌上。
+// 给本人一把仍可用的有限额令牌按 (user_id, idempotencyKey) 幂等地增加 delta 额度。
+// 同键同参重放返回 duplicate=true 且不再加额；同键换令牌或换金额返回 409 QUOTA_ADJUSTMENT_CONFLICT，
+// 调用方据此判断这笔额度是否已经划到了别的令牌上，不要换键重试；令牌被禁用或已过期
+// 返回 409 TOKEN_UNAVAILABLE，被管理员隐藏或已删除返回 404 TOKEN_NOT_FOUND。
 func AdjustTokenQuota(c *gin.Context) {
 	userID := c.GetInt("id")
 	if userID <= 0 {
@@ -163,12 +166,19 @@ func AdjustTokenQuota(c *gin.Context) {
 	params["id"] = tokenID
 	params["delta"] = req.Delta
 	params["idempotency_key"] = req.IdempotencyKey
+	maxRemainQuota := maxTokenQuota()
+	if maxRemainQuota <= 0 {
+		// 没有可信的上限就不调额，模型层也不接受无上限的调用。
+		common.SysError("token quota adjustment refused: max token quota is not configured")
+		tokenPrimitiveError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error", nil)
+		return
+	}
 	result, err := model.AdjustTokenQuota(model.AdjustTokenQuotaRequest{
 		UserID:         userID,
 		TokenID:        tokenID,
 		Delta:          req.Delta,
 		IdempotencyKey: req.IdempotencyKey,
-		MaxRemainQuota: maxTokenQuota(),
+		MaxRemainQuota: maxRemainQuota,
 	})
 	switch {
 	case errors.Is(err, model.ErrTokenQuotaAdjustmentNotFound):
@@ -181,6 +191,10 @@ func AdjustTokenQuota(c *gin.Context) {
 	case errors.Is(err, model.ErrTokenQuotaAdjustmentConflict):
 		tokenPrimitiveError(c, http.StatusConflict, "QUOTA_ADJUSTMENT_CONFLICT",
 			"this idempotency key was already used for a different token or amount", nil)
+		return
+	case errors.Is(err, model.ErrTokenQuotaAdjustmentUnavailable):
+		tokenPrimitiveError(c, http.StatusConflict, "TOKEN_UNAVAILABLE",
+			"the token is disabled or expired and cannot receive quota", nil)
 		return
 	case err != nil:
 		tokenPrimitiveInternalError(c, err)
