@@ -78,8 +78,16 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		databaseType common.DatabaseType
 		terminate    func(context.Context) error
 	)
+	// 外部一次性数据库：本机没有 Docker 时，用 brew 起的 MySQL / PostgreSQL 跑同一套集成测试。
+	// 目标库必须可丢弃——每次连接都会重建 wischoicerIntegrationModels 里的表。
+	external := ""
 	switch database {
 	case string(common.DatabaseTypeMySQL):
+		databaseType = common.DatabaseTypeMySQL
+		if external = os.Getenv("WIS_INTEGRATION_MYSQL_DSN"); external != "" {
+			dialector = gormmysql.Open(external)
+			break
+		}
 		container, err := tcmysql.Run(startCtx, wisIntegrationMySQLImage, tcmysql.WithDatabase("newapi_test"))
 		if err != nil {
 			t.Fatalf("mysql testcontainer unavailable (integration gate is fail-closed): %v", err)
@@ -89,9 +97,13 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 			t.Fatalf("mysql testcontainer connection string: %v", err)
 		}
 		dialector = gormmysql.Open(dsn)
-		databaseType = common.DatabaseTypeMySQL
 		terminate = func(ctx context.Context) error { return container.Terminate(ctx) }
 	case string(common.DatabaseTypePostgreSQL):
+		databaseType = common.DatabaseTypePostgreSQL
+		if external = os.Getenv("WIS_INTEGRATION_POSTGRES_DSN"); external != "" {
+			dialector = gormpostgres.Open(external)
+			break
+		}
 		container, err := tcpostgres.Run(startCtx, wisIntegrationPostgresImage,
 			tcpostgres.WithDatabase("newapi_test"),
 			tcpostgres.WithUsername("newapi"),
@@ -124,29 +136,21 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		t.Fatalf("open %s gorm: %v", database, err)
 	}
 
+	if external != "" {
+		// 外部库不是一次性的：先把上一轮留下的表清掉，等价于全新容器。
+		for _, m := range wischoicerIntegrationModels {
+			if db.Migrator().HasTable(m) {
+				if err := db.Migrator().DropTable(m); err != nil {
+					t.Fatalf("reset %s schema on the external database: %v", database, err)
+				}
+			}
+		}
+	}
+
 	// Migrate only the tables the wischoicer capacity/credit/Epay paths touch.
 	// AutoMigrate respects each model's gorm tags (type:int for the 32-bit quota
 	// column, uniqueIndex on order_no / trade_no / external_transaction_id).
-	if err := db.AutoMigrate(
-		&User{},
-		&TopUp{},
-		&WischoicerRechargeCredit{},
-		&EpayPaymentAnomaly{},
-		&Channel{},
-		&ImageTaskExecution{},
-		&TaskBillingLedger{},
-		&ChannelRevision{},
-		&Task{},
-		// Token, UserSubscription, SubscriptionPlan back the §5.5/§5.6
-		// image-task billing aggregate funding matrix: token deduction + funding
-		// source choice requires these tables on every database. The default
-		// subscription_first path queries user_subscriptions, so the integration
-		// DB must migrate these for the concurrency matrix.
-		&Token{},
-		&TokenQuotaAdjustment{},
-		&UserSubscription{},
-		&SubscriptionPlan{},
-	); err != nil {
+	if err := db.AutoMigrate(wischoicerIntegrationModels...); err != nil {
 		t.Fatalf("auto-migrate %s schema: %v", database, err)
 	}
 
@@ -163,8 +167,33 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		}
 		// Terminate with a fresh context: the startup ctx above is already
 		// cancelled, and container shutdown must not be bounded by it.
+		if terminate == nil {
+			return
+		}
 		termCtx, termCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer termCancel()
 		_ = terminate(termCtx)
 	})
+}
+
+// wischoicerIntegrationModels 是集成夹具在每个数据库上建的表。
+// Token, UserSubscription, SubscriptionPlan back the §5.5/§5.6 image-task billing
+// aggregate funding matrix: token deduction + funding source choice requires these
+// tables on every database. The default subscription_first path queries
+// user_subscriptions, so the integration DB must migrate these for the concurrency matrix.
+// TokenQuotaAdjustment 是令牌幂等调额流水，随 Token 一起建。
+var wischoicerIntegrationModels = []any{
+	&User{},
+	&TopUp{},
+	&WischoicerRechargeCredit{},
+	&EpayPaymentAnomaly{},
+	&Channel{},
+	&ImageTaskExecution{},
+	&TaskBillingLedger{},
+	&ChannelRevision{},
+	&Task{},
+	&Token{},
+	&TokenQuotaAdjustment{},
+	&UserSubscription{},
+	&SubscriptionPlan{},
 }
