@@ -665,3 +665,72 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+// 机器调用方（Scoped PAT）用的钱包与令牌原语走真实鉴权链：钱包的读、写两个 scope
+// 不互相放行，令牌写 scope 不被读 scope 拿到，ensure 在路由层放行之后仍要由处理函数
+// 复核 reveal scope。
+func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	user := createMiddlewarePATUser(t, "machine-routes-user", "machine-routes-legacy")
+	reader, _ := createMiddlewareScopedToken(t, user.Id, 0, "wallet:read")
+	writer, _ := createMiddlewareScopedToken(t, user.Id, 0, "wallet:write")
+	keyReader, _ := createMiddlewareScopedToken(t, user.Id, 0, "api_key:read")
+	keyWriter, _ := createMiddlewareScopedToken(t, user.Id, 0, "api_key:write")
+	revealer, _ := createMiddlewareScopedToken(t, user.Id, 0, "api_key:write", "api_key:reveal")
+
+	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id")}) }
+	// 与 controller.EnsureToken 的首段检查相同：路由规则只能声明一个 scope。
+	ensureStub := func(c *gin.Context) {
+		if !AccessTokenHasScope(c, "api_key:reveal") {
+			c.JSON(http.StatusForbidden, gin.H{"denied": "handler"})
+			return
+		}
+		ok(c)
+	}
+	router := gin.New()
+	router.GET("/api/wallet/recharges/config", UserAuth(), ok)
+	router.GET("/api/wallet/recharges/solvency", UserAuth(), ok)
+	router.GET("/api/wallet/recharges/:orderNo/credit", UserAuth(), ok)
+	router.POST("/api/wallet/recharges", UserAuth(), ok)
+	router.POST("/api/token/ensure", UserAuth(), ensureStub)
+	router.POST("/api/token/:id/quota", UserAuth(), ok)
+	call := func(method, path, token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+
+	const routeDenied = "The access token lacks the required permission"
+	for _, test := range []struct {
+		name, method, path, token string
+		status                    int
+		body                      string
+	}{
+		{"wallet:read on a wallet read route", http.MethodGet, "/api/wallet/recharges/config", reader, http.StatusOK, `{"id":`},
+		{"wallet:read on solvency", http.MethodGet, "/api/wallet/recharges/solvency", reader, http.StatusOK, `{"id":`},
+		{"wallet:read on credit", http.MethodGet, "/api/wallet/recharges/ORD-1/credit", reader, http.StatusOK, `{"id":`},
+		{"wallet:write does not grant wallet reads", http.MethodGet, "/api/wallet/recharges/config", writer, http.StatusForbidden, routeDenied},
+		{"wallet:read does not grant wallet writes", http.MethodPost, "/api/wallet/recharges", reader, http.StatusForbidden, routeDenied},
+		{"wallet:write on the create route", http.MethodPost, "/api/wallet/recharges", writer, http.StatusOK, `{"id":`},
+		{"api_key:read cannot ensure", http.MethodPost, "/api/token/ensure", keyReader, http.StatusForbidden, routeDenied},
+		{"api_key:write alone passes the route rule but not the handler", http.MethodPost, "/api/token/ensure", keyWriter, http.StatusForbidden, `"denied":"handler"`},
+		{"api_key:write with reveal passes both", http.MethodPost, "/api/token/ensure", revealer, http.StatusOK, `{"id":`},
+		{"api_key:read cannot adjust quota", http.MethodPost, "/api/token/1/quota", keyReader, http.StatusForbidden, routeDenied},
+		{"api_key:write adjusts quota", http.MethodPost, "/api/token/1/quota", keyWriter, http.StatusOK, `{"id":`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := call(test.method, test.path, test.token)
+			assert.Equal(t, test.status, response.Code, response.Body.String())
+			assert.Contains(t, response.Body.String(), test.body)
+		})
+	}
+}

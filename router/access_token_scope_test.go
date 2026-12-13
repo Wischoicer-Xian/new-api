@@ -97,6 +97,10 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	// 钱包 façade 按 Token A 配置条件挂载；这里强制挂上，它的 PAT 规则才会被下面的覆盖断言到。
+	walletRechargeEnabled := common.WischoicerWalletRechargeEnabled
+	common.WischoicerWalletRechargeEnabled = true
+	t.Cleanup(func() { common.WischoicerWalletRechargeEnabled = walletRechargeEnabled })
 	// A permission route that is also in the static table panics here.
 	require.NotPanics(t, func() {
 		SetApiRouter(engine)
@@ -247,6 +251,26 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 	for _, scope := range scopes {
 		_, listed := service.AccessTokenVerificationScope(scope)
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
+	}
+}
+
+// 机器调用方（Scoped PAT）用的钱包与令牌原语：规则少一条，持令牌的调用方就是 403，
+// 规则写松一条，就是把充值或建 Key 的权限交给了不该有的令牌。
+func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
+	want := map[string]string{
+		"POST /api/wallet/recharges":                "wallet:write",
+		"GET /api/wallet/recharges":                 "wallet:read",
+		"GET /api/wallet/recharges/config":          "wallet:read",
+		"GET /api/wallet/recharges/solvency":        "wallet:read",
+		"GET /api/wallet/recharges/:orderNo":        "wallet:read",
+		"GET /api/wallet/recharges/:orderNo/credit": "wallet:read",
+		"POST /api/token/ensure":                    "api_key:write",
+		"POST /api/token/:id/quota":                 "api_key:write",
+	}
+	for key, scope := range want {
+		rule, declared := middleware.AccessTokenRouteRule(key)
+		require.True(t, declared, "%s must be declared", key)
+		assert.Equal(t, scope, rule.Scope(), key)
 	}
 }
 

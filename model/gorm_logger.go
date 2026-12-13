@@ -90,3 +90,12 @@ func sanitizeDBError(err error) error {
 	}
 	return err
 }
+
+// SanitizedDBErrorText 让 GORM 日志之外的调用点（HTTP 处理函数的错误日志）用同一套规则
+// 收敛数据库驱动错误：消息里可能内联数据值。DEBUG=true 保留原文。
+func SanitizedDBErrorText(err error) string {
+	if common.DebugEnabled {
+		return err.Error()
+	}
+	return sanitizeDBError(err).Error()
+}

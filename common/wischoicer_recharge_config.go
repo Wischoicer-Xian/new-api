@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -85,6 +86,11 @@ var (
 	// new-api 用户 ID 白名单。仅服务端读取，前端不可改金额/quota/用户归属。
 	WischoicerRechargeTestUserIDs = map[int]struct{}{}
 
+	// WischoicerRechargeQuotaPerCny 是微信充值「每 1 元对应多少 quota」，只用于向机器调用方
+	// 折算余额展示；0 表示未配置，运行时取 QuotaPerUnit。它必须与 billing 的
+	// BILLING_QUOTA_PER_CNY 一致，由 /api/wallet/recharges/config 用已入账凭据复核。
+	WischoicerRechargeQuotaPerCny int64 = 0
+
 	// WischoicerBillingClientTimeoutSeconds 是 new-api 调 billing 内部订单 API 的 HTTP 超时（秒）。
 	WischoicerBillingClientTimeoutSeconds = 10
 
@@ -115,6 +121,7 @@ const (
 	EnvNewApiToBillingServiceTokenNext  = "NEWAPI_TO_BILLING_SERVICE_TOKEN_NEXT"
 	EnvWischoicerBillingBaseURL         = "WISCHOICER_BILLING_BASE_URL"
 	EnvWischoicerRechargeTestUserIDs    = "WISCHOICER_RECHARGE_TEST_USER_IDS"
+	EnvWischoicerRechargeQuotaPerCny    = "WISCHOICER_RECHARGE_QUOTA_PER_CNY"
 	EnvWischoicerBillingClientTimeout   = "WISCHOICER_BILLING_CLIENT_TIMEOUT_SECONDS"
 	EnvWischoicerMaxUserQuota           = "WISCHOICER_MAX_USER_QUOTA"
 	EnvWischoicerCacheSecondDeleteDelay = "WISCHOICER_CACHE_SECOND_DELETE_DELAY"
@@ -122,14 +129,25 @@ const (
 )
 
 // WischoicerRechargeAllowedAmountCents 是钱包对普通用户开放的固定人民币档位（分）：
-// ¥50 / ¥100 / ¥200 / ¥500。金额档位是策略锁定值（WIS-547 R3 决策点 3），
-// 不可由前端或环境变量改变；¥1（100 分）仅服务端白名单测试账号路径可达
-// （见 WischoicerRechargeTestAmountCents）。
-var WischoicerRechargeAllowedAmountCents = []int64{5000, 10000, 20000, 50000}
+// ¥10 / ¥20 / ¥50 / ¥100 / ¥200 / ¥500。金额档位是策略锁定值，不可由前端改变；
+// ¥1（100 分）仅服务端白名单测试账号路径可达（见 WischoicerRechargeTestAmountCents）。
+var WischoicerRechargeAllowedAmountCents = []int64{1000, 2000, 5000, 10000, 20000, 50000}
 
 // WischoicerRechargeTestAmountCents 是 ¥1 测试授权金额（分）。仅对
 // WischoicerRechargeTestUserIDs 中的用户开放，用于服务端测试授权路径。
 const WischoicerRechargeTestAmountCents int64 = 100
+
+// WischoicerRechargeQuotaPerCnyNow 返回当前生效的「每元 quota」：显式配置优先，
+// 未配置时跟随 QuotaPerUnit（本部署按 $1 = ¥1 展示）。返回 0 表示无法折算。
+func WischoicerRechargeQuotaPerCnyNow() int64 {
+	if WischoicerRechargeQuotaPerCny > 0 {
+		return WischoicerRechargeQuotaPerCny
+	}
+	if QuotaPerUnit <= 0 || QuotaPerUnit != math.Trunc(QuotaPerUnit) {
+		return 0
+	}
+	return int64(QuotaPerUnit)
+}
 
 // initWischoicerRechargeConfig 在 InitEnv 中调用，读取充值容量预留相关环境变量。
 //
@@ -199,6 +217,16 @@ func initWischoicerRechargeConfig() error {
 	}
 
 	WischoicerRechargeTestUserIDs = parseWischoicerRechargeTestUserIDs(os.Getenv(EnvWischoicerRechargeTestUserIDs))
+
+	// 每次初始化都从未配置算起，重复调用不沿用上一次解析出的值。
+	WischoicerRechargeQuotaPerCny = 0
+	if v := os.Getenv(EnvWischoicerRechargeQuotaPerCny); v != "" {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("%s must be a positive integer, got %q", EnvWischoicerRechargeQuotaPerCny, v)
+		}
+		WischoicerRechargeQuotaPerCny = parsed
+	}
 
 	WischoicerBillingClientTimeoutSeconds = GetEnvOrDefault(EnvWischoicerBillingClientTimeout, 10)
 	if WischoicerBillingClientTimeoutSeconds <= 0 {

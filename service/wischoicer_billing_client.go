@@ -42,6 +42,10 @@ type BillingRechargeOrder struct {
 	CodeURL     string `json:"codeUrl,omitempty"`
 	ExpireTime  int64  `json:"expireTime,omitempty"`
 	PaidTime    int64  `json:"paidTime,omitempty"`
+	// PayAmountCents / DiscountBasisPoints 是含活动的实付金额与折扣基点（10000 = 无折扣），
+	// 仍是人民币口径的安全字段；金额面值 AmountCents 才是入账依据。
+	PayAmountCents      uint64 `json:"payAmountCents,omitempty"`
+	DiscountBasisPoints uint32 `json:"discountBasisPoints,omitempty"`
 }
 
 // BillingCreateOrderRequest 是创建/重取订单的请求体。NewApiUserID 由调用方
