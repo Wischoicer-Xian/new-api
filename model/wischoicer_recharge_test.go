@@ -1481,16 +1481,26 @@ func TestEnsureToken_RejectsConflictingAttributes(t *testing.T) {
 	prepareTokenQuotaTables(t)
 	seedWischoicerUser(t, 70001, 0)
 
-	seedManagedToken(t, 70001, managedTokenEnsure.Name, "unlimited-key-0000000000000000000000001", common.TokenStatusEnabled, 0,
-		func(token *Token) { token.UnlimitedQuota = true })
-	_, err := EnsureToken(managedTokenEnsure)
-	require.ErrorIs(t, err, ErrTokenEnsureConflict)
-
-	require.NoError(t, DB.Where("user_id = ?", 70001).Delete(&Token{}).Error)
-	seedManagedToken(t, 70001, managedTokenEnsure.Name, "other-model-key-00000000000000000000002", common.TokenStatusEnabled, 0,
-		func(token *Token) { token.ModelLimitsEnabled, token.ModelLimits = true, "gpt-5" })
-	_, err = EnsureToken(managedTokenEnsure)
-	require.ErrorIs(t, err, ErrTokenEnsureConflict)
+	// 每个属性单独冲突，其余属性与要求保持一致，确保拒绝来自被改的那一项。
+	conflicts := []struct {
+		name   string
+		mutate func(*Token)
+	}{
+		{"unlimited quota", func(token *Token) { token.UnlimitedQuota = true }},
+		{"can query account quota", func(token *Token) { token.AllowUserQuotaQuery = true }},
+		{"other model limit", func(token *Token) { token.ModelLimits = "gpt-5" }},
+		{"model limit disabled", func(token *Token) { token.ModelLimitsEnabled = false }},
+	}
+	for i, tc := range conflicts {
+		require.NoError(t, DB.Where("user_id = ?", 70001).Delete(&Token{}).Error)
+		seedManagedToken(t, 70001, managedTokenEnsure.Name, fmt.Sprintf("conflict-key-%02d-0000000000000000000000000", i),
+			common.TokenStatusEnabled, 0, func(token *Token) {
+				token.ModelLimitsEnabled, token.ModelLimits = true, managedTokenEnsure.ModelLimits
+				tc.mutate(token)
+			})
+		_, err := EnsureToken(managedTokenEnsure)
+		require.ErrorIs(t, err, ErrTokenEnsureConflict, tc.name)
+	}
 
 	// 已软删除的同名令牌不算存在。
 	require.NoError(t, DB.Where("user_id = ?", 70001).Delete(&Token{}).Error)
@@ -1620,6 +1630,14 @@ func TestAdjustTokenQuota_RejectsForeignDeletedUnlimitedAndInvalid(t *testing.T)
 	result, err := AdjustTokenQuota(limited)
 	require.NoError(t, err)
 	assert.Equal(t, 100, result.RemainQuota)
+
+	// 单次增量在上限内，但加上现有余额会超上限：同样拒绝，余额不变。
+	_, err = AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: own.Id, Delta: 50, IdempotencyKey: "recharge:ORD-L2", MaxRemainQuota: 120,
+	})
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid, "balance above the cap must be rejected")
+	assert.Equal(t, 100, reloadToken(t, own.Id).RemainQuota)
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, "recharge:ORD-L2"))
 }
 
 // 同一幂等键并发调用只加一次额度、只落一条流水。

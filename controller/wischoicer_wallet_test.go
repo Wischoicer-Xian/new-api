@@ -460,6 +460,16 @@ func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.
 	assert.Equal(t, float64(1000), data["amountCents"])
 	assert.Equal(t, float64(1700000500), data["paidTime"])
 
+	// 凭据归属与调用方不一致：即使 billing 查单放行也按不存在处理，不泄露额度。
+	require.NoError(t, db.Model(&model.WischoicerRechargeCredit{}).Where("order_no = ?", "ORD-42").
+		Update("new_api_user_id", 43).Error)
+	w = callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	assert.NotContains(t, strings.ToLower(w.Body.String()), "quota")
+	require.NoError(t, db.Model(&model.WischoicerRechargeCredit{}).Where("order_no = ?", "ORD-42").
+		Update("new_api_user_id", 42).Error)
+	mock.order = &service.BillingRechargeOrder{OrderNo: "ORD-42", AmountCents: 1000, Currency: "CNY", Status: "SUCCESS"}
+
 	// billing 判定订单不属于调用方：404，不泄露凭据是否存在。
 	mock.err = &service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}
 	mock.order = nil
