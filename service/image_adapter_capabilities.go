@@ -31,6 +31,13 @@ func (s staticImageAdapterCaps) ImageTaskDefaultExecution(op ImageOperation) (Im
 type imageAdapterEntry struct {
 	caps    staticImageAdapterCaps
 	version string
+	// syncRelayExternal marks an adapter whose apiType ALSO serves the
+	// synchronous /v1/images/* relay path through a mechanism outside this
+	// registry (a task plugin or a GetAdaptor case). Such an apiType registers
+	// async_task for the image task subsystem but must NOT be rejected by the
+	// sync-image guard, because its sync path is served independently. The
+	// guard treats a registered adapter without this flag as async-only.
+	syncRelayExternal bool
 }
 
 // imageAdapterRegistry is the closed set of channel adapters that opt into the
@@ -73,6 +80,29 @@ var imageAdapterRegistry = map[int]imageAdapterEntry{
 			},
 		},
 		version: "apinebula-image-adapter/v1",
+	},
+	// Alibaba Cloud Model Studio (DashScope) async image-task adapter. Only the
+	// async mode is declared here: the synchronous /v1/images/* path keeps being
+	// served by the alibaba task plugin (openai_image host protocol), which
+	// already handles the sync multimodal-generation protocol including its
+	// per-model parameter matrix. Declaring sync here as well would make
+	// ApiTypeSupportsSyncImageForPath admit a channel whose GetAdaptor case
+	// rejects the request, so the two protocols stay disjoint by design.
+	constant.APITypeAli: {
+		caps: staticImageAdapterCaps{
+			support: map[ImageOperation][]ImageExecutionMode{
+				ImageOperationGeneration: {ImageExecutionAsyncTask},
+				ImageOperationEdit:       {ImageExecutionAsyncTask},
+			},
+			defaults: map[ImageOperation]ImageExecutionMode{
+				ImageOperationGeneration: ImageExecutionAsyncTask,
+				ImageOperationEdit:       ImageExecutionAsyncTask,
+			},
+		},
+		version: "ali-image-adapter/v1",
+		// Ali serves sync /v1/images/* through the alibaba task plugin
+		// (openai_image host protocol), not through this adapter.
+		syncRelayExternal: true,
 	},
 }
 

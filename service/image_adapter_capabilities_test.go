@@ -31,7 +31,6 @@ func TestImageAdapterCapabilities_FailClosed(t *testing.T) {
 	}{
 		{"anthropic", constant.APITypeAnthropic},
 		{"gemini", constant.APITypeGemini},
-		{"ali", constant.APITypeAli},
 		{"zhipu", constant.APITypeZhipu},
 		{"jimeng", constant.APITypeJimeng},
 		{"minimax", constant.APITypeMiniMax},
@@ -42,6 +41,24 @@ func TestImageAdapterCapabilities_FailClosed(t *testing.T) {
 			_, ok := ImageAdapterCapabilities(tc.apiType)
 			assert.False(t, ok, "apiType %d must not be image-capable", tc.apiType)
 		})
+	}
+}
+
+// TestImageAdapterCapabilities_AliIsAsyncOnly pins the Alibaba adapter's
+// execution boundary. Ali is deliberately registered for async_task only: the
+// synchronous /v1/images/* path is served by the alibaba task plugin, and
+// admitting sync here would let a sync request select a channel whose
+// relay.GetAdaptor case refuses it.
+func TestImageAdapterCapabilities_AliIsAsyncOnly(t *testing.T) {
+	caps, ok := ImageAdapterCapabilities(constant.APITypeAli)
+	require.True(t, ok, "ali must be registered as an image task adapter")
+	require.NotNil(t, caps)
+	for _, op := range []ImageOperation{ImageOperationGeneration, ImageOperationEdit} {
+		assert.Equal(t, []ImageExecutionMode{ImageExecutionAsyncTask}, caps.ImageTaskExecutionSupport(op),
+			"operation %s must support async_task only", op)
+		mode, ok := caps.ImageTaskDefaultExecution(op)
+		require.True(t, ok)
+		assert.Equal(t, ImageExecutionAsyncTask, mode)
 	}
 }
 

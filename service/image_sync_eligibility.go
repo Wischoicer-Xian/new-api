@@ -33,11 +33,27 @@ func ApiTypeSupportsSyncImageForOp(apiType int, op model.SyncImageOperation) boo
 	if !ok {
 		return true
 	}
+	// The apiType serves its sync path outside the image task subsystem (a task
+	// plugin or a GetAdaptor case), so the async-only rejection does not apply.
+	// This is how Alibaba keeps both protocols: async image-tasks through the
+	// ali adapter, sync /v1/images/* through the alibaba task plugin.
+	if apiTypeServesSyncImageExternally(apiType) {
+		return true
+	}
 	sop, known := opToServiceOp(op)
 	if !known {
 		return false // sync-image path but op underrivable -> fail-close
 	}
 	return capsSupports(caps, sop, ImageExecutionSync)
+}
+
+// apiTypeServesSyncImageExternally reports whether apiType's synchronous image
+// relay path is served by a mechanism outside imageAdapterRegistry. It is read
+// from the registry entry so the flag and the capability declaration stay in
+// one place.
+func apiTypeServesSyncImageExternally(apiType int) bool {
+	entry, ok := imageAdapterRegistry[apiType]
+	return ok && entry.syncRelayExternal
 }
 
 // opToServiceOp maps model's path-derived operation tag to the image-task
