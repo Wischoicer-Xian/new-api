@@ -15,6 +15,7 @@ import "time"
 const (
 	ImageAdapterVersionOpenAI    = "openai-image-adapter/v1"
 	ImageAdapterVersionApiNebula = "apinebula-image-adapter/v1"
+	ImageAdapterVersionAliImage  = "ali-image-adapter/v1"
 )
 
 // Per-stage error budgets (§7.5: submit/poll/result-store maintain independent
