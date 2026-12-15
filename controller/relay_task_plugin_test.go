@@ -14,11 +14,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -855,6 +857,119 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			info.Billing.Refund(c)
 			require.NoError(t, db.First(&updated, user.Id).Error)
 			assert.Equal(t, initial-want, updated.Quota, "terminal settlement is idempotent")
+		})
+	}
+}
+
+// TestProviderRejectionThroughRealAdapterRefunds exercises the real submission
+// chain (compiled plugin, task adaptor, HTTP transport) against an upstream
+// that answers a definitive 4xx. The submit-attempted flag is set by the
+// transport before the request leaves, so a mock submit function would hide
+// the regression this test locks: a provider refusal must still refund the
+// reservation and leave the intent retryable under the same key.
+func TestProviderRejectionThroughRealAdapterRefunds(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	events := make([]string, 0, 4)
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"reject-model":0.02}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.TaskSubmitIntent{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+	})
+
+	const source = `
+export const meta={apiVersion:1,key:"rejecting-provider",name:"Rejecting provider",version:"1.0.0",author:{name:"Test"},models:["reject-model"],fetchMode:"per_task",usageSchema:{units:{type:"number",unit:"count"}}};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit",body:ctx.requestBody};}
+export function parseSubmitResponse(ctx,resp){return {taskId:"vendor-job",taskData:resp.body};}
+export function extractUsage(){return {units:1};}
+export function parseTaskResult(){throw new Error("rejected submissions must not poll");}
+export function buildQueryRequest(){throw new Error("rejected submissions must not poll");}
+`
+	plugin, err := pluginruntime.CompilePlugin(source, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantRefund bool
+	}{
+		{"bad request", http.StatusBadRequest, true},
+		{"unauthorized", http.StatusUnauthorized, true},
+		{"rate limited", http.StatusTooManyRequests, true},
+		// A 5xx may arrive after the provider accepted the work, so the
+		// reservation is kept and the intent blocks automatic replays.
+		{"upstream error", http.StatusInternalServerError, false},
+		{"bad gateway", http.StatusBadGateway, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"provider refused"}`))
+			}))
+			defer server.Close()
+
+			initial := int(20 * common.QuotaPerUnit)
+			user := model.User{Username: "reject_user_" + fmt.Sprint(tc.status), AffCode: "reject_aff_" + fmt.Sprint(tc.status), Quota: initial}
+			require.NoError(t, db.Create(&user).Error)
+			ch := model.Channel{Name: "rejecting provider", Type: constant.ChannelTypeTaskPlugin}
+			require.NoError(t, db.Create(&ch).Error)
+
+			c := taskSubmissionTestContext()
+			c.Request.Header.Set("Idempotency-Key", "reject-key-"+fmt.Sprint(tc.status))
+			c.Set("group", "default")
+			c.Set("username", user.Username)
+			c.Set("task_request", map[string]any{"model": "reject-model"})
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "reject-model")
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
+			common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
+			billing := &taskSubmissionTestBilling{events: &events}
+			info := taskSubmissionRelayInfo(billing)
+			info.UserId = user.Id
+			info.OriginModelName = "reject-model"
+			info.UserGroup = "default"
+			info.UsingGroup = "default"
+			info.IsPlayground = true
+			info.UserSetting.BillingPreference = "wallet_only"
+			info.PublicTaskID = model.GenerateTaskID()
+			info.LockedChannel = &ch
+
+			_, taskErr := executeTaskSubmissionWith(c, info, func(submitCtx *gin.Context, submitInfo *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return relay.RelayTaskSubmit(submitCtx, submitInfo)
+			})
+			require.NotNil(t, taskErr)
+			assert.Equal(t, tc.status, taskErr.StatusCode)
+			assert.Equal(t, 1, calls, "a definitive refusal must not be retried on another channel")
+			if tc.wantRefund {
+				assert.Equal(t, 1, billing.refunds, "the provider's own refusal must refund the reservation")
+			} else {
+				assert.Zero(t, billing.refunds, "an ambiguous upstream failure must keep the reservation")
+			}
+			assert.True(t, c.GetBool(pluginruntime.ContextKeySubmitAttempted), "the transport must have marked the attempt")
+
+			var stored model.TaskSubmitIntent
+			require.NoError(t, db.Where("idempotency_key = ?", "reject-key-"+fmt.Sprint(tc.status)).First(&stored).Error)
+			wantState := model.TaskSubmitIntentStateRejected
+			if !tc.wantRefund {
+				wantState = model.TaskSubmitIntentStateUnknown
+			}
+			assert.Equal(t, wantState, stored.State)
+			var count int64
+			require.NoError(t, db.Model(&model.Task{}).Where("task_id = ?", info.PublicTaskID).Count(&count).Error)
+			assert.Zero(t, count, "a rejected submission must not leave a task row")
 		})
 	}
 }

@@ -1,16 +1,20 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // imageRevisionBuilderForTest mirrors the controller builder for the model
@@ -245,6 +249,64 @@ func TestTaskInsertAndChannelDeleteAreSerialized(t *testing.T) {
 	var count int64
 	require.NoError(t, DB.Model(&Task{}).Where("channel_id = ?", channel.Id).Count(&count).Error)
 	assert.Zero(t, count)
+}
+
+// sqlRecorder captures the statement text GORM emits so a test can assert on
+// the order of writes inside a transaction.
+type sqlRecorder struct {
+	logger.Interface
+	mu      sync.Mutex
+	queries []string
+}
+
+func (r *sqlRecorder) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	query, _ := fc()
+	r.mu.Lock()
+	r.queries = append(r.queries, query)
+	r.mu.Unlock()
+}
+
+func (r *sqlRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.queries...)
+}
+
+// A task without a pinned revision still serializes against channel deletion
+// through the channel fence. The concurrent test above can pass by timing luck
+// on SQLite, so this one asserts the fence statement itself is issued before
+// the task row is written.
+func TestTaskInsertWithoutRevisionTakesChannelFence(t *testing.T) {
+	useConcurrentSQLiteDB(t, "task_channel_fence_no_revision", &Channel{}, &ChannelRevision{}, &Ability{}, &Task{})
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "task-channel-fence-no-revision"}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	recorder := &sqlRecorder{Interface: logger.Discard}
+	session := DB.Session(&gorm.Session{Logger: recorder})
+	previous := DB
+	DB = session
+	t.Cleanup(func() { DB = previous })
+
+	task := &Task{
+		TaskID: "task_channel_fence_no_revision", Platform: "apinebula-connect", UserId: 1, ChannelId: channel.Id,
+		Status: TaskStatusQueued, SubmitTime: 1, Action: "generate",
+	}
+	require.NoError(t, task.Insert())
+
+	queries := recorder.snapshot()
+	fenceAt, insertAt := -1, -1
+	for i, query := range queries {
+		normalized := strings.ToLower(query)
+		if fenceAt < 0 && strings.Contains(normalized, "update `channels`") && strings.Contains(normalized, "image_revision_number") {
+			fenceAt = i
+		}
+		if insertAt < 0 && strings.HasPrefix(normalized, "insert into `tasks`") {
+			insertAt = i
+		}
+	}
+	require.NotEqual(t, -1, fenceAt, "the channel fence must be issued; got %v", queries)
+	require.NotEqual(t, -1, insertAt, "the task row must be written; got %v", queries)
+	assert.Less(t, fenceAt, insertAt, "the fence must precede the task insert")
 }
 
 func TestInsertChannelWithImageRevision_BuilderErrorRollsBackSave(t *testing.T) {

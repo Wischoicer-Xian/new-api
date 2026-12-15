@@ -391,7 +391,13 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		responseBody, _ := io.ReadAll(resp.Body)
-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		taskErr := service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		// A 4xx reply is the provider's own definitive refusal: it proves no
+		// billable work was created, so the host may refund the reservation and
+		// let the same idempotency key retry. 5xx stays ambiguous because the
+		// provider may have accepted the work before failing to answer.
+		taskErr.ProviderRejected = resp.StatusCode >= 400 && resp.StatusCode < 500
+		return nil, taskErr
 	}
 
 	// 10. Parse only. The controller presents the response after the durable

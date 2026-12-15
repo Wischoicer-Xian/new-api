@@ -570,7 +570,9 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		// A definitive 4xx reply means the provider created nothing, so this
 		// is a local rejection that the host can refund. Keep the upstream
 		// status so the caller sees 429 instead of a generic 502.
-		return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_rejected", resp.StatusCode)
+		taskErr := service.TaskErrorWrapperLocal(err, "plugin_submit_response_rejected", resp.StatusCode)
+		taskErr.ProviderRejected = true
+		return nil, taskErr
 	}
 	var invalid *pluginruntime.ResultError
 	if err != nil && !errors.As(err, &invalid) {

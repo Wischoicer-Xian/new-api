@@ -692,8 +692,13 @@ func executeTaskSubmissionWith(
 		if skipRefund {
 			return
 		}
+		// A provider's own definitive refusal proves nothing billable was
+		// created. It outranks the submit-attempted flag and the NoRetry guard
+		// the parser sets on every failure, both of which exist for the
+		// ambiguous case where the reply may have been lost.
+		providerRejected := taskErr != nil && taskErr.ProviderRejected
 		if !durable && submitIntent != nil {
-			unknown := result != nil || c.GetBool(pluginruntime.ContextKeySubmitAttempted) || taskErr == nil || taskErr.NoRetry || !taskErr.LocalError
+			unknown := !providerRejected && (result != nil || c.GetBool(pluginruntime.ContextKeySubmitAttempted) || taskErr == nil || taskErr.NoRetry || !taskErr.LocalError)
 			markTaskSubmitIntentOutcome(submitIntent, unknown, stage)
 			if unknown {
 				return
