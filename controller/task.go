@@ -99,16 +99,27 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 		return
 	}
 	items := make([]taskArtifactResponse, 0, len(artifacts))
+	artifactStore := service.GetTaskArtifactStore()
 	for _, artifact := range artifacts {
 		contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, artifact.Key)
 		if buildErr != nil {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return
 		}
+		// The plugin cannot know the bytes' real format, so a stored artifact's
+		// detected MIME type is authoritative. Downstream locator validation
+		// runs a closed MIME allowlist, so leaking an empty value would reject
+		// an otherwise valid artifact.
+		mimeType := artifact.MimeType
+		if mimeType == "" {
+			if ref, resolveErr := artifactStore.Resolve(task, artifact.Key); resolveErr == nil && ref != nil {
+				mimeType = ref.MimeType
+			}
+		}
 		items = append(items, taskArtifactResponse{
 			Key:        artifact.Key,
 			Type:       artifact.Type,
-			MimeType:   artifact.MimeType,
+			MimeType:   mimeType,
 			ContentURL: contentURL,
 		})
 	}
