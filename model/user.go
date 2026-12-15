@@ -645,7 +645,11 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	}
 
 	// 提交事务
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	rearmWalletQuotaReminderIfRecovered(user.Id)
+	return nil
 }
 
 func (user *User) prepareForInsert(tx *gorm.DB) error {
@@ -1410,8 +1414,8 @@ func GetUserSetting(id int, fromDB bool) (settingMap dto.UserSetting, err error)
 //
 // db=true（立即写库）路径经过容量守卫 CreditUserQuota，保证
 // currentUserQuota + activeReservedQuota + delta <= WischoicerMaxUserQuota（方案 §3.2）。
-// 管理员加额等会引入新容量承诺的正向写入必须传 db=true。守卫成功后才异步增加缓存，
-// 避免守卫拒绝时缓存虚高。
+// 管理员加额等会引入新容量承诺的正向写入必须传 db=true。守卫成功后才增加缓存，
+// 避免守卫拒绝时缓存虚高；缓存写入与写库同步完成，避免缓存滞后。
 //
 // db=false 路径保留聚合批量 / 直接 quota+? 语义，仅供中继消费链路的负向差额结算
 // （DecreaseUserQuota 扣费聚合）：负向 delta 不会超容量，不需要守卫。
@@ -1431,23 +1435,27 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		if err := CreditUserQuota(id, quota); err != nil {
 			return err
 		}
-		gopool.Go(func() {
-			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-				common.SysLog("failed to increase user quota cache: " + err.Error())
-			}
-		})
+		// 同步更新缓存（对齐 upstream）：守卫已通过，写库成功后立即反映到缓存，
+		// 避免「库已加额、缓存仍为旧值」导致余额读到旧数据。
+		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to increase user quota cache: %s", cacheErr.Error()))
+		}
 		return nil
 	}
-	gopool.Go(func() {
-		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-			common.SysLog("failed to increase user quota: " + err.Error())
-		}
-	})
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
+		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+		}
 		return nil
 	}
-	return increaseUserQuota(id, quota)
+	if err := increaseUserQuota(id, quota); err != nil {
+		return err
+	}
+	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+		common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+	}
+	return nil
 }
 
 // IncreaseUserQuotaByAdmin 执行管理员显式加额。
@@ -1493,11 +1501,9 @@ func IncreaseUserQuotaByAdmin(id int, quota int) error {
 		return err
 	}
 
-	gopool.Go(func() {
-		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-			common.SysLog("failed to increase user quota cache: " + err.Error())
-		}
-	})
+	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+		common.SysLog(common.LogText("failed to increase user quota cache: %s", cacheErr.Error()))
+	}
 	return nil
 }
 
@@ -1533,17 +1539,20 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
-	gopool.Go(func() {
-		err := cacheDecrUserQuota(id, int64(quota))
-		if err != nil {
-			common.SysLog("failed to decrease user quota: " + err.Error())
-		}
-	})
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
+		if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
+		}
 		return nil
 	}
-	return decreaseUserQuota(id, quota)
+	if err := decreaseUserQuota(id, quota); err != nil {
+		return err
+	}
+	if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
+		common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
+	}
+	return nil
 }
 
 func decreaseUserQuota(id int, quota int) (err error) {

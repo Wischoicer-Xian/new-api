@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -40,6 +43,25 @@ type BatchTaskPollingAdaptor interface {
 	FetchMode() string
 	FetchBatchTasks(baseURL, key string, tasks []*model.Task, proxy string) (*http.Response, error)
 	ParseBatchResult(tasks []*model.Task, resp *http.Response, body []byte) (map[string]*BatchTaskResult, error)
+}
+
+// TaskArtifactContentRequest is the provider-neutral description service
+// needs to download one artifact. relay/channel.TaskContentRequest is the
+// concrete implementation; keeping a local shape avoids a service import
+// cycle.
+type TaskArtifactContentRequest struct {
+	URL            string
+	Method         string
+	Headers        map[string]string
+	Body           []byte
+	Credentialless bool
+}
+
+// TaskArtifactPersistenceAdaptor is implemented by task adaptors that can
+// enumerate artifacts and build their download requests.
+type TaskArtifactPersistenceAdaptor interface {
+	ListArtifacts(task *model.Task) ([]types.TaskArtifact, error)
+	BuildArtifactContentRequest(ctx context.Context, task *model.Task, artifactKey, method string, headers map[string]string) (*TaskArtifactContentRequest, error)
 }
 
 const (
@@ -101,6 +123,7 @@ func sweepTimedOutTasks(ctx context.Context) {
 		return
 	}
 	cutoff := time.Now().Unix() - int64(constant.TaskTimeoutMinutes)*60
+	taskPlugins := model.PollingTaskPluginKeys()
 	tasks := model.GetTimedOutUnfinishedTasks(cutoff, 100)
 	if len(tasks) == 0 {
 		return
@@ -112,7 +135,7 @@ func sweepTimedOutTasks(ctx context.Context) {
 	timedOutCount := 0
 
 	for _, task := range tasks {
-		if !constant.IsLegacyTimeoutPlatform(task.Platform) {
+		if !constant.IsTimeoutPlatform(task.Platform, taskPlugins) {
 			// Only legacy Suno/video platforms — plus the attested historical
 			// aliases kling/jimeng — are swept here, so their failure/finalize
 			// convergence is not lost. Image and unknown platforms time out via
@@ -173,9 +196,9 @@ type TaskPollSummary struct {
 // allowlist before LIMIT; this keeps only allowlisted platforms, dropping image
 // and unknown so they can never reach DispatchPlatformUpdate's default
 // UpdateVideoTasks branch. Positive allowlist, not a post-limit denylist.
-func filterLegacyPollingTasks(tasks []*model.Task) (legacy []*model.Task, dropped int) {
+func filterLegacyPollingTasks(tasks []*model.Task, taskPlugins []string) (legacy []*model.Task, dropped int) {
 	for _, t := range tasks {
-		if constant.IsLegacyPollingPlatform(t.Platform) {
+		if constant.IsPollingPlatform(t.Platform, taskPlugins) {
 			legacy = append(legacy, t)
 			continue
 		}
@@ -201,8 +224,9 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 	common.SysLog(common.LogText("task progress polling started"))
 	sweepTimedOutTasks(ctx)
 	allTasks := model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit)
+	taskPlugins := model.PollingTaskPluginKeys()
 	summary.UnfinishedTasks = len(allTasks)
-	legacyTasks, nonLegacySkipped := filterLegacyPollingTasks(allTasks)
+	legacyTasks, nonLegacySkipped := filterLegacyPollingTasks(allTasks, taskPlugins)
 	summary.NonLegacyTasksSkipped = nonLegacySkipped
 	platformTask := make(map[constant.TaskPlatform][]*model.Task)
 	for _, t := range legacyTasks {
@@ -333,6 +357,36 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	if baseURL == "" {
 		baseURL = constant.GetChannelBaseURL(ch.Type)
 	}
+	resolvedRevision := func(task *model.Task) (string, string) {
+		if ch.Type != constant.ChannelTypeTaskPlugin || task.PrivateData.ChannelRevisionID == 0 {
+			return baseURL, proxy
+		}
+		revision, err := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID)
+		if err != nil || revision.ChannelID != ch.Id {
+			return baseURL, proxy
+		}
+		return revision.Endpoint, revision.Proxy
+	}
+	resolvedSetting := func(task *model.Task) relaykitdto.ChannelSettings {
+		setting := ch.GetSetting()
+		if task.PrivateData.ChannelRevisionID == 0 {
+			return setting
+		}
+		revision, err := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID)
+		if err != nil || revision.ChannelID != ch.Id {
+			return setting
+		}
+		var snapshot struct {
+			ProviderSettings string `json:"provider_settings"`
+		}
+		if common.Unmarshal(revision.Settings, &snapshot) == nil && snapshot.ProviderSettings != "" {
+			var frozen relaykitdto.ChannelSettings
+			if common.UnmarshalJsonStr(snapshot.ProviderSettings, &frozen) == nil {
+				return frozen
+			}
+		}
+		return setting
+	}
 	tasks := make([]*model.Task, 0, len(taskIds))
 	for _, upstreamID := range taskIds {
 		if task := taskM[upstreamID]; task != nil {
@@ -356,19 +410,39 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	// finished task missing and refund it.
 	var accounts []string
 	batches := make(map[string][]*model.Task)
+	type pollEndpoint struct{ baseURL, proxy string }
+	endpoints := make(map[string]pollEndpoint)
 	for _, task := range tasks {
-		account := task.PrivateData.CredentialAccount
-		if _, ok := batches[account]; !ok {
-			accounts = append(accounts, account)
+		// Plugin tasks freeze the endpoint that accepted them, so tasks from
+		// before and after a channel edit are polled in separate groups. The
+		// group key uses the effective endpoint so legacy rows without a
+		// snapshot fall back to the current channel config.
+		group := task.PrivateData.CredentialAccount
+		endpoint := pollEndpoint{baseURL: baseURL, proxy: proxy}
+		if ch.Type == constant.ChannelTypeTaskPlugin {
+			endpoint.baseURL, endpoint.proxy = resolvedRevision(task)
+			group = strings.Join([]string{endpoint.baseURL, endpoint.proxy, task.PrivateData.CredentialAccount}, "\x00")
 		}
-		batches[account] = append(batches[account], task)
+		if _, ok := batches[group]; !ok {
+			accounts = append(accounts, group)
+			endpoints[group] = endpoint
+		}
+		batches[group] = append(batches[group], task)
 	}
 	var errs []error
-	for _, account := range accounts {
+	for _, group := range accounts {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := pollTaskBatch(ctx, adaptor, channelId, baseURL, ch.Key, proxy, batches[account]); err != nil {
+		if len(batches[group]) > 0 {
+			frozenInfo := &relaycommon.RelayInfo{}
+			frozenInfo.ChannelMeta = &relaycommon.ChannelMeta{
+				ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: endpoints[group].baseURL,
+				ApiKey: ch.Key, ChannelSetting: resolvedSetting(batches[group][0]), HeadersOverride: ch.GetHeaderOverride(),
+			}
+			adaptor.Init(frozenInfo)
+		}
+		if err := pollTaskBatch(ctx, adaptor, channelId, endpoints[group].baseURL, ch.Key, endpoints[group].proxy, batches[group]); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -467,6 +541,14 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 		}
 		if responseItem.TaskInfo.Url != "" {
 			task.PrivateData.ResultURL = responseItem.TaskInfo.Url
+		}
+		if task.Status == model.TaskStatusSuccess {
+			if err := persistTaskArtifacts(ctx, adaptor, task); err != nil {
+				// Keep the task non-terminal so the next poll retries the download
+				// from the same upstream task. Nothing is regenerated or re-billed.
+				logger.LogWarn(ctx, common.LogText("Batch task %s artifact persistence failed; will retry: %v", task.TaskID, err))
+				continue
+			}
 		}
 
 		isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
@@ -592,12 +674,45 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		baseURL = ch.GetBaseURL()
 	}
 	proxy := ch.GetSetting().Proxy
+	resolvedRevision := func(task *model.Task) (string, string) {
+		if ch.Type != constant.ChannelTypeTaskPlugin || task.PrivateData.ChannelRevisionID == 0 {
+			return baseURL, proxy
+		}
+		revision, err := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID)
+		if err != nil || revision.ChannelID != ch.Id {
+			return baseURL, proxy
+		}
+		return revision.Endpoint, revision.Proxy
+	}
+	resolvedSetting := func(task *model.Task) relaykitdto.ChannelSettings {
+		setting := ch.GetSetting()
+		if task.PrivateData.ChannelRevisionID == 0 {
+			return setting
+		}
+		revision, err := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID)
+		if err != nil || revision.ChannelID != ch.Id {
+			return setting
+		}
+		var snapshot struct {
+			ProviderSettings string `json:"provider_settings"`
+		}
+		if common.Unmarshal(revision.Settings, &snapshot) == nil && snapshot.ProviderSettings != "" {
+			var frozen relaykitdto.ChannelSettings
+			if common.UnmarshalJsonStr(snapshot.ProviderSettings, &frozen) == nil {
+				return frozen
+			}
+		}
+		return setting
+	}
 
 	task := taskM[taskId]
 	if task == nil {
 		logger.LogError(ctx, common.LogText("Task %s not found in taskM", taskId))
 		return fmt.Errorf("task %s not found", taskId)
 	}
+	// Plugin tasks freeze the endpoint that accepted them; later channel
+	// edits must not redirect polling of an in-flight task.
+	baseURL, proxy = resolvedRevision(task)
 	key := ch.Key
 
 	privateData := task.PrivateData
@@ -605,6 +720,12 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		key = privateData.Key
 	}
 	snap := task.Snapshot()
+	frozenInfo := &relaycommon.RelayInfo{}
+	frozenInfo.ChannelMeta = &relaycommon.ChannelMeta{
+		ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: baseURL,
+		ApiKey: key, ChannelSetting: resolvedSetting(task), HeadersOverride: ch.GetHeaderOverride(),
+	}
+	adaptor.Init(frozenInfo)
 	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransport, 0, err.Error())
@@ -691,6 +812,12 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 			// No URL from adaptor — construct proxy URL using public task ID
 			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		}
+		if err := persistTaskArtifacts(ctx, adaptor, task); err != nil {
+			// Keep the task non-terminal so the next poll retries the download
+			// from the same upstream task. Nothing is regenerated or re-billed.
+			logger.LogWarn(ctx, common.LogText("Task %s artifact persistence failed; will retry: %v", task.TaskID, err))
+			return err
+		}
 		shouldFinalizeBilling = true
 	case model.TaskStatusFailure:
 		logger.LogJson(ctx, common.LogText("Task %s failed", taskId), task)
@@ -742,6 +869,88 @@ func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task 
 		RefundTaskQuota(ctx, task, task.FailReason)
 	}
 	reportFinalTask(task)
+}
+
+// persistTaskArtifacts downloads and stores every artifact of a successful
+// task before the terminal status becomes visible. A failure keeps the task
+// non-terminal, so a later poll retries against the same upstream task and
+// the same reserved quota. Artifacts already stored are skipped.
+func persistTaskArtifacts(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task) error {
+	store := GetTaskArtifactStore()
+	if !store.Enabled() {
+		return nil
+	}
+	provider, ok := adaptor.(TaskArtifactPersistenceAdaptor)
+	if !ok {
+		return nil
+	}
+	artifacts, err := provider.ListArtifacts(task)
+	if err != nil {
+		return err
+	}
+	for _, artifact := range artifacts {
+		// The database backend only stores images. Video and audio outputs stay
+		// on the provider CDN and keep flowing through the on-demand proxy path,
+		// otherwise every poll would re-download and fail until the sweep marks
+		// the task FAILURE while the upstream already billed it.
+		if !strings.EqualFold(artifact.Type, "image") {
+			continue
+		}
+		if ref, resolveErr := store.Resolve(task, artifact.Key); resolveErr == nil && ref != nil {
+			continue
+		}
+		descriptor, err := provider.BuildArtifactContentRequest(ctx, task, artifact.Key, http.MethodGet, nil)
+		if err != nil || descriptor == nil {
+			return fmt.Errorf("build artifact %s download: %w", artifact.Key, err)
+		}
+		req, err := buildTaskArtifactRequest(ctx, descriptor)
+		if err != nil {
+			return fmt.Errorf("build artifact %s request: %w", artifact.Key, err)
+		}
+		client := taskArtifactHTTPClient
+		if client == nil {
+			client = GetSSRFProtectedHTTPClient()
+		}
+		if client == nil {
+			client = http.DefaultClient
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("download artifact %s: %w", artifact.Key, err)
+		}
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			resp.Body.Close()
+			return fmt.Errorf("download artifact %s returned HTTP %d", artifact.Key, resp.StatusCode)
+		}
+		_, persistErr := store.Persist(ctx, task, artifact, resp.Body)
+		resp.Body.Close()
+		if persistErr != nil {
+			return fmt.Errorf("persist artifact %s: %w", artifact.Key, persistErr)
+		}
+	}
+	return nil
+}
+
+var taskArtifactHTTPClient *http.Client
+
+// SetTaskArtifactHTTPClientForTest replaces the artifact download client. It
+// lets tests point downloads at httptest servers on loopback ports that the
+// production SSRF guard rejects by design.
+func SetTaskArtifactHTTPClientForTest(client *http.Client) func() {
+	previous := taskArtifactHTTPClient
+	taskArtifactHTTPClient = client
+	return func() { taskArtifactHTTPClient = previous }
+}
+
+func buildTaskArtifactRequest(ctx context.Context, descriptor *TaskArtifactContentRequest) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, descriptor.Method, descriptor.URL, bytes.NewReader(descriptor.Body))
+	if err != nil {
+		return nil, err
+	}
+	for name, value := range descriptor.Headers {
+		req.Header.Set(name, value)
+	}
+	return req, nil
 }
 
 // bulkFailedTasks are the tasks of upstream ids a bulk update failed.
@@ -892,6 +1101,17 @@ func unrecognizedPollDetail(reason string, body []byte) string {
 
 func recordPollFailure(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, fromStatus model.TaskStatus, class string, statusCode int, detail string) error {
 	task.PrivateData.PollFailures++
+	// A task plugin owns its vendor protocol. When it cannot recognize a
+	// reply, the provider may still have completed and billed the work, so
+	// failing the task here would refund a delivered result. Keep polling and
+	// let the host timeout sweep converge the task with its refund boundary.
+	if task.PrivateData.Execution != nil && task.PrivateData.Execution.TaskPlugin != nil {
+		logger.LogWarn(ctx, common.LogText("task %s poll %s (failures=%d, http=%d): %s", task.TaskID, class, task.PrivateData.PollFailures, statusCode, detail))
+		if _, err := task.UpdateWithStatus(fromStatus); err != nil {
+			return err
+		}
+		return nil
+	}
 	// TASK_POLL_MAX_FAILURES <= 0 disables the consecutive-failure cutoff, matching
 	// TASK_TIMEOUT_MINUTES semantics; the 72h sweep (TASK_TIMEOUT_MINUTES default
 	// 4320) remains the only backstop.

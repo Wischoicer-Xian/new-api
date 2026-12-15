@@ -175,7 +175,7 @@ func TestCreateChannelRevision_RejectsInvalidSettingsJSON(t *testing.T) {
 }
 
 func TestDeleteChannelRevision_ConcurrentExecutionCreateCannotOrphanReference(t *testing.T) {
-	useConcurrentSQLiteDB(t, "channel_revision_delete_race", &Channel{}, &ChannelRevision{}, &ImageTaskExecution{})
+	useConcurrentSQLiteDB(t, "channel_revision_delete_race", &Channel{}, &ChannelRevision{}, &ImageTaskExecution{}, &Task{})
 	insertRevisionChannel(t, 7)
 	revision, err := CreateChannelRevision(channelRevisionCreate(7, "https://a"))
 	require.NoError(t, err)

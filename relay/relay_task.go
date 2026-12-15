@@ -381,6 +381,15 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// 9. 发送请求
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
+		// A TLS handshake that never completed proves the request was never
+		// written to the wire, so the provider cannot have accepted billable
+		// work. Surface it as a local error so the intent stays retryable and
+		// the reservation is refunded (WIS-964). The status still reflects the
+		// upstream timeout for the client.
+		var handshakeErr *channel.TLSHandshakeError
+		if errors.As(err, &handshakeErr) {
+			return nil, service.TaskErrorWrapperLocal(handshakeErr, "upstream_tls_handshake_timeout", http.StatusGatewayTimeout)
+		}
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
 	if resp == nil {
@@ -391,7 +400,13 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
 		responseBody, _ := io.ReadAll(resp.Body)
-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		taskErr := service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		// A 4xx reply is the provider's own definitive refusal: it proves no
+		// billable work was created, so the host may refund the reservation and
+		// let the same idempotency key retry. 5xx stays ambiguous because the
+		// provider may have accepted the work before failing to answer.
+		taskErr.ProviderRejected = resp.StatusCode >= 400 && resp.StatusCode < 500
+		return nil, taskErr
 	}
 
 	// 10. Parse only. The controller presents the response after the durable
@@ -705,7 +720,7 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Quota:      task.Quota,
 		Action:     constant.NormalizeTaskAction(task.Action),
 		Status:     string(task.Status),
-		FailReason: task.FailReason,
+		FailReason: task.PublicFailReason(),
 		ResultURL:  task.GetResultURL(),
 		SubmitTime: task.SubmitTime,
 		StartTime:  task.StartTime,
@@ -713,6 +728,6 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Progress:   task.Progress,
 		Properties: task.Properties,
 		Username:   task.Username,
-		Data:       task.Data,
+		Data:       task.PublicData(),
 	}
 }

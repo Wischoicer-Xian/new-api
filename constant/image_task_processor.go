@@ -96,6 +96,11 @@ const ImageTaskProcessorDuePageSize = 50
 // result store (§7.6).
 const ImageTaskResultMaxBytes = 25 * 1024 * 1024 // 25 MiB
 
+// TaskArtifactMaxBytes bounds one persisted task artifact. The limit protects
+// the database-backed store from unbounded provider payloads and matches the
+// image result ceiling that the legacy chain already enforces.
+const TaskArtifactMaxBytes = 25 * 1024 * 1024 // 25 MiB
+
 // ImageTaskResultMaxDimension and ImageTaskResultMaxPixels bound decoded image
 // geometry independently of compressed byte size to reject decompression bombs.
 const (

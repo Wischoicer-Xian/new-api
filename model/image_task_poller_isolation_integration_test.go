@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	builtinplugins "github.com/QuantumNous/new-api/plugins"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,6 +61,37 @@ func TestPollerIsolation_HasUnfinishedSyncTasksRespectsAllowlist(t *testing.T) {
 	// add one legacy task: gate must be true
 	require.NoError(t, DB.Create(mk("legacy-only", legacyVideoPlatformIT)).Error)
 	assert.True(t, HasUnfinishedSyncTasks(), "a legacy task pending must trigger the legacy async_task_poll")
+}
+
+// TestPollerIsolation_PluginOnlyLoadWakesScheduler proves a task submitted on
+// the generic plugin entry still wakes the shared poller. The row's platform
+// is the plugin key, which the old numeric-only allowlist excluded.
+func TestPollerIsolation_PluginOnlyLoadWakesScheduler(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+
+	now := time.Now().Unix()
+	source, err := builtinplugins.Source("apinebula-connect")
+	require.NoError(t, err)
+	if _, err = jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: "apinebula-connect"}); err != nil {
+		require.Contains(t, err.Error(), "already registered")
+	}
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("apinebula-connect")
+	require.True(t, found)
+	require.NoError(t, DB.Create(&Task{
+		TaskID: "plugin-only", Platform: constant.TaskPlatform(plugin.Meta.Key), UserId: 1,
+		Action: "generate", Status: TaskStatusInProgress, Progress: "30%",
+		SubmitTime: now, CreatedAt: now, UpdatedAt: now,
+	}).Error)
+	require.NoError(t, DB.Create(&Task{
+		TaskID: "image-with-plugin", Platform: constant.TaskPlatformWischoicerImage, UserId: 1,
+		Action: "generate", Status: TaskStatusInProgress, Progress: "30%",
+		SubmitTime: now, CreatedAt: now, UpdatedAt: now,
+	}).Error)
+
+	assert.True(t, HasUnfinishedSyncTasks())
+	fetched := GetAllUnFinishSyncTasks(1)
+	require.Len(t, fetched, 1)
+	assert.Equal(t, "plugin-only", fetched[0].TaskID)
 }
 
 // TestPollerIsolation_TimedOutQueryExcludesImage proves the timeout sweep query
@@ -123,6 +156,11 @@ func TestPollerIsolation_HistoricalAliasesNotPolled(t *testing.T) {
 	require.NoError(t, DB.Create(mk("named-kling", constant.TaskPlatform("kling"))).Error)
 	require.NoError(t, DB.Create(mk("named-jimeng", constant.TaskPlatform("jimeng"))).Error)
 	require.NoError(t, DB.Create(mk("numeric-legacy", legacyVideoPlatformIT)).Error)
+	pluginSnapshot := jsplugin.DefaultRegistry.Snapshot()
+	disabled := append([]string(nil), pluginSnapshot.DisabledFactory...)
+	disabled = append(disabled, "kling", "jimeng")
+	jsplugin.DefaultRegistry.SetDisabledFactoryKeys(disabled)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.SetDisabledFactoryKeys(pluginSnapshot.DisabledFactory) })
 
 	fetched := GetAllUnFinishSyncTasks(100)
 	require.Len(t, fetched, 1, "historical named-string rows are not pollable; only the numeric legacy task is")

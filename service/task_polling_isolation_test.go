@@ -2,12 +2,16 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,21 +24,25 @@ var legacyVideoPlatform = constant.TaskPlatform(strconv.Itoa(constant.ChannelTyp
 // TestFilterLegacyPollingTasks is the pure invariant for the in-memory secondary
 // guard: it keeps Suno + registered video numeric platforms and drops image,
 // Midjourney (own poller), and any unknown/empty platform.
-func TestFilterLegacyPollingTasks(t *testing.T) {
+func TestFilterPollingTasks(t *testing.T) {
 	tasks := []*model.Task{
 		{TaskID: "video-1", Platform: legacyVideoPlatform},
+		{TaskID: "plugin-1", Platform: constant.TaskPlatform("apinebula-connect")},
 		{TaskID: "suno-1", Platform: constant.TaskPlatformSuno},
 		{TaskID: "image-1", Platform: constant.TaskPlatformWischoicerImage},
 		{TaskID: "mj-1", Platform: constant.TaskPlatformMidjourney},
 		{TaskID: "unknown-1", Platform: constant.TaskPlatform("999")},
 		{TaskID: "empty-1", Platform: constant.TaskPlatform("")},
 	}
-	legacy, dropped := filterLegacyPollingTasks(tasks)
+	legacy, dropped := filterLegacyPollingTasks(tasks, nil)
 
-	assert.Equal(t, 4, dropped, "image, mj, unknown, empty are dropped")
+	assert.Equal(t, 5, dropped, "plugin, image, mj, unknown, empty are dropped")
 	require.Len(t, legacy, 2)
-	got := []string{legacy[0].TaskID, legacy[1].TaskID}
-	assert.Equal(t, []string{"video-1", "suno-1"}, got)
+	legacy, dropped = filterLegacyPollingTasks(tasks, []string{"apinebula-connect"})
+	assert.Equal(t, 4, dropped)
+	require.Len(t, legacy, 3)
+	got := []string{legacy[0].TaskID, legacy[1].TaskID, legacy[2].TaskID}
+	assert.ElementsMatch(t, []string{"video-1", "suno-1", "plugin-1"}, got)
 }
 
 // TestRunTaskPollingOnceKeepsOnlyAllowlisted proves the §7.3 SQL allowlist is
@@ -166,4 +174,120 @@ func TestSweepTimedOutTasksConvergesHistoricalAliases(t *testing.T) {
 	assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), jimengAfter.Status, "historical jimeng row is swept to failure")
 	assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), imageAfter.Status, "image is not swept")
 	assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), unknownAfter.Status, "unknown is not swept")
+}
+
+// A task plugin owns its vendor protocol. When it cannot recognize a reply,
+// the provider may still have completed and billed the work, so the shared
+// poller must keep the task pending instead of failing and refunding it.
+func TestPluginPollFailureDoesNotRefund(t *testing.T) {
+	truncate(t)
+
+	const userID, tokenID, channelID = 511, 511, 511
+	const initialQuota, preConsumed, tokenRemain = 10_000, 4_000, 7_000
+	seedUser(t, userID, initialQuota)
+	seedToken(t, tokenID, userID, "sk-plugin-poll", tokenRemain)
+	ch := &model.Channel{Id: channelID, Type: constant.ChannelTypeTaskPlugin, Name: "plugin", Key: "sk-test", Status: common.ChannelStatusEnabled}
+
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_plugin_poll"
+	task.Platform = constant.TaskPlatform("apinebula-connect")
+	task.PrivateData.UpstreamTaskID = "upstream_plugin_poll"
+	task.PrivateData.PollFailures = constant.TaskPollMaxFailures
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{TaskPlugin: &model.TaskPluginSnapshot{Key: "apinebula-connect"}}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &scriptedPollingAdaptor{statusCode: http.StatusOK, parse: &relaycommon.TaskInfo{Status: model.TaskStatusUnknown, Reason: "unrecognized status"}}
+	require.NoError(t, updateVideoSingleTask(context.Background(), adaptor, ch, task.GetUpstreamTaskID(), map[string]*model.Task{
+		task.GetUpstreamTaskID(): task,
+	}))
+
+	var persisted model.Task
+	require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), persisted.Status)
+	assert.Equal(t, constant.TaskPollMaxFailures+1, persisted.PrivateData.PollFailures)
+	assert.Empty(t, persisted.FailReason)
+	assert.Equal(t, initialQuota, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain, getTokenRemainQuota(t, tokenID))
+}
+
+type endpointCapturingAdaptor struct {
+	scriptedPollingAdaptor
+	baseURL string
+	proxy   string
+}
+
+func (a *endpointCapturingAdaptor) FetchTask(baseURL, _ string, _ *model.Task, proxy string) (*http.Response, error) {
+	a.baseURL = baseURL
+	a.proxy = proxy
+	return a.scriptedPollingAdaptor.FetchTask(baseURL, "", nil, proxy)
+}
+
+// A plugin task keeps talking to the endpoint that accepted it even after an
+// administrator edits the channel's base URL or proxy.
+func TestPluginPollUsesFrozenChannelEndpoint(t *testing.T) {
+	truncate(t)
+
+	const userID, channelID = 512, 512
+	seedUser(t, userID, 1_000)
+	ch := &model.Channel{
+		Id: channelID, Type: constant.ChannelTypeTaskPlugin, Name: "plugin", Key: "sk-test",
+		Status: common.ChannelStatusEnabled, BaseURL: func() *string { v := "https://new.example"; return &v }(),
+	}
+	ch.SetSetting(relaykitdto.ChannelSettings{Proxy: "http://new-proxy:8080"})
+
+	task := makeTask(userID, channelID, 100, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_frozen_endpoint"
+	task.Platform = constant.TaskPlatform("apinebula-connect")
+	task.PrivateData.UpstreamTaskID = "upstream_frozen_endpoint"
+	revision := &model.ChannelRevision{ChannelID: channelID, RevisionNumber: 1, Endpoint: "https://old.example", Proxy: "http://old-proxy:8080"}
+	require.NoError(t, model.DB.Create(revision).Error)
+	task.PrivateData.ChannelRevisionID = revision.ID
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{TaskPlugin: &model.TaskPluginSnapshot{Key: "apinebula-connect"}}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &endpointCapturingAdaptor{}
+	require.NoError(t, updateVideoSingleTask(context.Background(), adaptor, ch, task.GetUpstreamTaskID(), map[string]*model.Task{
+		task.GetUpstreamTaskID(): task,
+	}))
+
+	assert.Equal(t, "https://old.example", adaptor.baseURL)
+	assert.Equal(t, "http://old-proxy:8080", adaptor.proxy)
+
+	// A direct connection must stay direct even if the channel gains a proxy.
+	directRevision := &model.ChannelRevision{ChannelID: channelID, RevisionNumber: 2, Endpoint: "https://old.example"}
+	require.NoError(t, model.DB.Create(directRevision).Error)
+	task.PrivateData.ChannelRevisionID = directRevision.ID
+	require.NoError(t, updateVideoSingleTask(context.Background(), adaptor, ch, task.GetUpstreamTaskID(), map[string]*model.Task{
+		task.GetUpstreamTaskID(): task,
+	}))
+	assert.Empty(t, adaptor.proxy)
+}
+
+// Legacy rows without a snapshot keep reading the current channel config.
+func TestPluginPollWithoutSnapshotUsesCurrentChannelEndpoint(t *testing.T) {
+	truncate(t)
+
+	const userID, channelID = 513, 513
+	seedUser(t, userID, 1_000)
+	baseURL := "https://current.example"
+	ch := &model.Channel{
+		Id: channelID, Type: constant.ChannelTypeTaskPlugin, Name: "plugin", Key: "sk-test",
+		Status: common.ChannelStatusEnabled, BaseURL: &baseURL,
+	}
+	ch.SetSetting(relaykitdto.ChannelSettings{Proxy: "http://current-proxy:8080"})
+
+	task := makeTask(userID, channelID, 100, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_current_endpoint"
+	task.Platform = constant.TaskPlatform("apinebula-connect")
+	task.PrivateData.UpstreamTaskID = "upstream_current_endpoint"
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{TaskPlugin: &model.TaskPluginSnapshot{Key: "apinebula-connect"}}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	adaptor := &endpointCapturingAdaptor{}
+	require.NoError(t, updateVideoSingleTask(context.Background(), adaptor, ch, task.GetUpstreamTaskID(), map[string]*model.Task{
+		task.GetUpstreamTaskID(): task,
+	}))
+
+	assert.Equal(t, "https://current.example", adaptor.baseURL)
+	assert.Equal(t, "http://current-proxy:8080", adaptor.proxy)
 }

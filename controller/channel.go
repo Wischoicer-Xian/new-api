@@ -71,6 +71,7 @@ func parseStatusFilter(statusParam string) int {
 }
 
 func clearChannelInfo(channel *model.Channel) {
+	channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
 	channel.BalanceDetail = channel.GetBalanceDetail()
 	if channel.ChannelInfo.IsMultiKey {
 		channel.ChannelInfo.MultiKeyDisabledReason = nil
@@ -1030,6 +1031,13 @@ func DeleteChannel(c *gin.Context) {
 	channel := model.Channel{Id: id}
 	err = channel.Delete()
 	if err != nil {
+		if errors.Is(err, model.ErrChannelInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "Channel still has non-terminal tasks; drain them before deletion",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1070,6 +1078,13 @@ func DeleteDisabledChannel(c *gin.Context) {
 	}
 	rows, err := model.DeleteDisabledChannel()
 	if err != nil {
+		if errors.Is(err, model.ErrChannelInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "Disabled channels still have non-terminal tasks; drain them before deletion",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1243,6 +1258,13 @@ func DeleteChannelBatch(c *gin.Context) {
 	}
 	deletedCount, err := model.BatchDeleteChannels(channelBatch.Ids)
 	if err != nil {
+		if errors.Is(err, model.ErrChannelInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "One or more channels still have non-terminal tasks; drain them before deletion",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1933,6 +1955,10 @@ func CopyChannel(c *gin.Context) {
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	// The clone is a new channel and owns no revision until its first edit.
+	// Carrying the source's pinned revision would make tasks created against the
+	// clone silently poll the source channel's frozen config.
+	clone.TaskChannelRevisionID = 0
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0
@@ -2100,7 +2126,7 @@ func ManageMultiKeys(c *gin.Context) {
 				Index:        i,
 				Status:       status,
 				DisabledTime: disabledTime,
-				Reason:       reason,
+				Reason:       common.PublicErrorText(reason),
 				KeyPreview:   keyPreview,
 			})
 		}
@@ -2535,7 +2561,7 @@ func OllamaPullModel(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
-			"message": fmt.Sprintf("Failed to pull model: %s", err.Error()),
+			"message": fmt.Sprintf("Failed to pull model: %s", common.PublicError(err)),
 		})
 		return
 	}
@@ -2603,7 +2629,8 @@ func OllamaPullModelStream(c *gin.Context) {
 
 	// 创建进度回调函数
 	progressCallback := func(progress ollama.OllamaPullResponse) {
-		data, _ := json.Marshal(progress)
+		progress.Status = common.PublicErrorText(progress.Status)
+		data, _ := common.Marshal(progress)
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(data))
 		c.Writer.Flush()
 	}
@@ -2612,8 +2639,8 @@ func OllamaPullModelStream(c *gin.Context) {
 	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, progressCallback)
 
 	if err != nil {
-		errorData, _ := json.Marshal(gin.H{
-			"error": err.Error(),
+		errorData, _ := common.Marshal(gin.H{
+			"error": common.PublicError(err).Error(),
 		})
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(errorData))
 	} else {
@@ -2680,7 +2707,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
-			"message": fmt.Sprintf("Failed to delete model: %s", err.Error()),
+			"message": fmt.Sprintf("Failed to delete model: %s", common.PublicError(err)),
 		})
 		return
 	}

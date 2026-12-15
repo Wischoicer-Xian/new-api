@@ -50,8 +50,8 @@ func GetTask(c *gin.Context) {
 	if createdAt == 0 {
 		createdAt = task.SubmitTime
 	}
-	failReason := task.FailReason
-	if task.Status == model.TaskStatusSuccess && taskFailReasonIsLegacyResultURL(task.FailReason) {
+	failReason := task.PublicFailReason()
+	if task.Status == model.TaskStatusSuccess && task.HasLegacyResultURL() {
 		failReason = ""
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -99,16 +99,27 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 		return
 	}
 	items := make([]taskArtifactResponse, 0, len(artifacts))
+	artifactStore := service.GetTaskArtifactStore()
 	for _, artifact := range artifacts {
 		contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, artifact.Key)
 		if buildErr != nil {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return
 		}
+		// The plugin cannot know the bytes' real format, so a stored artifact's
+		// detected MIME type is authoritative. Downstream locator validation
+		// runs a closed MIME allowlist, so leaking an empty value would reject
+		// an otherwise valid artifact.
+		mimeType := artifact.MimeType
+		if mimeType == "" {
+			if ref, resolveErr := artifactStore.Resolve(task, artifact.Key); resolveErr == nil && ref != nil {
+				mimeType = ref.MimeType
+			}
+		}
 		items = append(items, taskArtifactResponse{
 			Key:        artifact.Key,
 			Type:       artifact.Type,
-			MimeType:   artifact.MimeType,
+			MimeType:   mimeType,
 			ContentURL: contentURL,
 		})
 	}
@@ -232,13 +243,20 @@ func initTaskArtifactAdaptor(task *model.Task) (relaychannel.TaskAdaptor, error)
 	if baseURL == "" {
 		baseURL = constant.GetChannelBaseURL(channelModel.Type)
 	}
+	channelSetting := channelModel.GetSetting()
+	if channelModel.Type == constant.ChannelTypeTaskPlugin && task.PrivateData.ChannelRevisionID != 0 {
+		if revision, err := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID); err == nil && revision.ChannelID == channelModel.Id {
+			baseURL = revision.Endpoint
+			channelSetting.Proxy = revision.Proxy
+		}
+	}
 	adaptor.Init(&relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:     channelModel.Type,
 			ChannelId:       channelModel.Id,
 			ChannelBaseUrl:  baseURL,
 			ApiKey:          pluginKey,
-			ChannelSetting:  channelModel.GetSetting(),
+			ChannelSetting:  channelSetting,
 			HeadersOverride: channelModel.GetHeaderOverride(),
 		},
 	})
@@ -471,7 +489,7 @@ func tasksToDto(tasks []*model.Task, fillUser bool, viewerRole int) []*dto.TaskD
 		item.ResultDiscarded = task.PrivateData.ResultDiscarded
 		if task.Status == model.TaskStatusSuccess {
 			item.ResultURL = ""
-			if taskFailReasonIsLegacyResultURL(task.FailReason) {
+			if task.HasLegacyResultURL() {
 				item.FailReason = ""
 			}
 		}
@@ -520,11 +538,4 @@ func tasksToDto(tasks []*model.Task, fillUser bool, viewerRole int) []*dto.TaskD
 		result[i] = item
 	}
 	return result
-}
-
-func taskFailReasonIsLegacyResultURL(value string) bool {
-	value = strings.TrimSpace(value)
-	return len(value) >= len("https://") && strings.EqualFold(value[:len("https://")], "https://") ||
-		len(value) >= len("http://") && strings.EqualFold(value[:len("http://")], "http://") ||
-		len(value) >= len("data:") && strings.EqualFold(value[:len("data:")], "data:")
 }

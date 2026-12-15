@@ -1,9 +1,16 @@
 package controller
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,11 +21,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -181,9 +190,176 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "task_insert_failed", taskErr.Code)
-	assert.Equal(t, []string{"reserve", "insert", "refund"}, events)
+	// The channel fence runs inside the insert step, so a missing table can
+	// fail before the INSERT itself; either way the task must be refunded.
+	assert.Contains(t, events, "reserve")
+	assert.Contains(t, events, "refund")
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
+}
+
+// A replay of an accepted intent returns the original task without touching
+// the upstream or the billing session again.
+func TestExecuteTaskSubmissionIdempotentReplaySkipsUpstreamAndRefund(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin")}, nil
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "replay-key")
+	outcome, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	assert.Equal(t, 1, calls)
+
+	// Second request: fresh billing session, same key and body.
+	events = nil
+	billing2 := &taskSubmissionTestBilling{events: &events}
+	info2 := taskSubmissionRelayInfo(billing2)
+	info2.Action = "submit"
+	c2 := taskSubmissionTestContext()
+	c2.Request.Header.Set("Idempotency-Key", "replay-key")
+	outcome2, taskErr := executeTaskSubmissionWith(c2, info2, submit)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome2)
+	assert.Equal(t, 1, calls, "replay must not submit to upstream again")
+	assert.Equal(t, "task_public", outcome2.Task.TaskID)
+	assert.Zero(t, billing2.refunds, "replay never reserved quota, nothing to refund")
+	assert.Empty(t, events, "replay must not reserve, insert or settle")
+}
+
+// The same key carrying a different body is a client error, never a second
+// provider request.
+func TestExecuteTaskSubmissionIdempotencyConflictRejectsDifferentBody(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin")}, nil
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "conflict-key")
+	_, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.Nil(t, taskErr)
+	assert.Equal(t, 1, calls)
+
+	c2 := taskSubmissionTestContext()
+	c2.Request = httptest.NewRequest(http.MethodPost, "/plugin/submit", strings.NewReader(`{"prompt":"different"}`))
+	c2.Request.Header.Set("Idempotency-Key", "conflict-key")
+	info2 := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info2.Action = "submit"
+	_, taskErr = executeTaskSubmissionWith(c2, info2, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "idempotency_conflict", taskErr.Code)
+	assert.Equal(t, 1, calls, "conflict must not submit to upstream")
+}
+
+// An intent whose submit may have reached the provider is recorded as unknown;
+// a replay with the same key must stay blocked instead of creating a second
+// billable task.
+func TestExecuteTaskSubmissionUnknownOutcomeBlocksReplay(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return nil, &dto.TaskError{Code: "upstream_timeout", Message: "timeout", StatusCode: http.StatusGatewayTimeout, LocalError: false}
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "unknown-key")
+	_, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, 1, calls)
+	assert.Zero(t, billing.refunds)
+
+	var stored model.TaskSubmitIntent
+	require.NoError(t, database.Where("idempotency_key = ?", "unknown-key").First(&stored).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateUnknown, stored.State)
+
+	c2 := taskSubmissionTestContext()
+	c2.Request.Header.Set("Idempotency-Key", "unknown-key")
+	info2 := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info2.Action = "submit"
+	calls = 0
+	_, taskErr = executeTaskSubmissionWith(c2, info2, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "idempotency_pending", taskErr.Code)
+	assert.Zero(t, calls, "unknown outcome must block automatic resubmission")
+}
+
+// A definitive 4xx from the provider means no billable work was created, so
+// the reservation must be refunded and the same key may be retried.
+func TestExecuteTaskSubmissionProviderRejectedRefunds(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return nil, &dto.TaskError{Code: "plugin_submit_response_rejected", Message: "rate limited", StatusCode: http.StatusTooManyRequests, LocalError: true}
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "rejected-key")
+	_, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, billing.refunds, "a provider rejection must refund the reservation")
+
+	var stored model.TaskSubmitIntent
+	require.NoError(t, database.Where("idempotency_key = ?", "rejected-key").First(&stored).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateRejected, stored.State)
+
+	// The rejected intent can be reclaimed by the same key.
+	submitOK := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_retry", Platform: constant.TaskPlatform("plugin")}, nil
+	}
+	c2 := taskSubmissionTestContext()
+	c2.Request.Header.Set("Idempotency-Key", "rejected-key")
+	info2 := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info2.Action = "submit"
+	_, taskErr = executeTaskSubmissionWith(c2, info2, submitOK)
+	assert.Nil(t, taskErr)
+	assert.Equal(t, 2, calls)
 }
 
 func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *testing.T) {
@@ -283,10 +459,11 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			events := make([]string, 0, 3)
-			database, _ := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{})
+			database, _ := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{}, &model.Ability{})
 			previousDB := model.DB
 			model.DB = database
 			t.Cleanup(func() { model.DB = previousDB })
+			require.NoError(t, database.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "plugin"}).Error)
 			previousLogConsumeEnabled := common.LogConsumeEnabled
 			common.LogConsumeEnabled = false
 			t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
@@ -467,9 +644,14 @@ func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *
 	previousDB := model.DB
 	var models []any
 	if migrate {
-		models = append(models, &model.Task{})
+		models = append(models, &model.Task{}, &model.Channel{}, &model.Ability{})
 	}
 	database, _ := openTaskDialectDatabase(t, models...)
+	if migrate {
+		// Task insert takes the channel fence and verifies the channel exists, so
+		// the fixture needs a real row for the id the relay info references.
+		require.NoError(t, database.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "plugin"}).Error)
+	}
 	require.NoError(t, database.Callback().Create().Before("gorm:create").Register("test:task-submit-order", func(*gorm.DB) {
 		*events = append(*events, "insert")
 	}))
@@ -541,6 +723,40 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	}
 	t.Logf("database: %s %s", dialect, version)
 	return db, dialect
+}
+
+func TestTaskIntentAndBlobDatabase(t *testing.T) {
+	db, dialect := openTaskDialectDatabase(t, &model.TaskSubmitIntent{}, &model.TaskArtifactBlob{})
+	old := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = old })
+	if dialect != common.DatabaseTypeSQLite {
+		pool, err := db.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(8)
+	}
+	results := make(chan error, 16)
+	for range 16 {
+		go func() {
+			_, _, err := model.CreateOrGetTaskSubmitIntent(&model.TaskSubmitIntent{OwnerUserID: 1, Operation: "generate", IdempotencyKey: "request", RequestHash: "abc"})
+			results <- err
+		}()
+	}
+	winners := 0
+	for range 16 {
+		if err := <-results; err == nil {
+			winners++
+		} else {
+			assert.ErrorIs(t, err, model.ErrTaskSubmitIntentPending)
+		}
+	}
+	require.Equal(t, 1, winners)
+	content := make([]byte, 1<<20)
+	_, _, err := model.CreateTaskArtifactBlob(&model.TaskArtifactBlob{TaskID: "task_db", ArtifactKey: "image", Content: content})
+	require.NoError(t, err)
+	blob, err := model.GetTaskArtifactBlob("task_db", "image")
+	require.NoError(t, err)
+	require.Len(t, blob.Content, len(content))
 }
 
 func TestImmediateTaskSettlementDatabase(t *testing.T) {
@@ -652,9 +868,241 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 	}
 }
 
+// TestProviderRejectionThroughRealAdapterRefunds exercises the real submission
+// chain (compiled plugin, task adaptor, HTTP transport) against an upstream
+// that answers a definitive 4xx. The submit-attempted flag is set by the
+// transport before the request leaves, so a mock submit function would hide
+// the regression this test locks: a provider refusal must still refund the
+// reservation and leave the intent retryable under the same key.
+func TestProviderRejectionThroughRealAdapterRefunds(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	events := make([]string, 0, 4)
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"reject-model":0.02}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.TaskSubmitIntent{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+	})
+
+	const source = `
+export const meta={apiVersion:1,key:"rejecting-provider",name:"Rejecting provider",version:"1.0.0",author:{name:"Test"},models:["reject-model"],fetchMode:"per_task",usageSchema:{units:{type:"number",unit:"count"}}};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit",body:ctx.requestBody};}
+export function parseSubmitResponse(ctx,resp){return {taskId:"vendor-job",taskData:resp.body};}
+export function extractUsage(){return {units:1};}
+export function parseTaskResult(){throw new Error("rejected submissions must not poll");}
+export function buildQueryRequest(){throw new Error("rejected submissions must not poll");}
+`
+	plugin, err := pluginruntime.CompilePlugin(source, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantRefund bool
+	}{
+		{"bad request", http.StatusBadRequest, true},
+		{"unauthorized", http.StatusUnauthorized, true},
+		{"rate limited", http.StatusTooManyRequests, true},
+		// A 5xx may arrive after the provider accepted the work, so the
+		// reservation is kept and the intent blocks automatic replays.
+		{"upstream error", http.StatusInternalServerError, false},
+		{"bad gateway", http.StatusBadGateway, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"provider refused"}`))
+			}))
+			defer server.Close()
+
+			initial := int(20 * common.QuotaPerUnit)
+			user := model.User{Username: "reject_user_" + fmt.Sprint(tc.status), AffCode: "reject_aff_" + fmt.Sprint(tc.status), Quota: initial}
+			require.NoError(t, db.Create(&user).Error)
+			ch := model.Channel{Name: "rejecting provider", Type: constant.ChannelTypeTaskPlugin}
+			require.NoError(t, db.Create(&ch).Error)
+
+			c := taskSubmissionTestContext()
+			c.Request.Header.Set("Idempotency-Key", "reject-key-"+fmt.Sprint(tc.status))
+			c.Set("group", "default")
+			c.Set("username", user.Username)
+			c.Set("task_request", map[string]any{"model": "reject-model"})
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "reject-model")
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
+			common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
+			billing := &taskSubmissionTestBilling{events: &events}
+			info := taskSubmissionRelayInfo(billing)
+			info.UserId = user.Id
+			info.OriginModelName = "reject-model"
+			info.UserGroup = "default"
+			info.UsingGroup = "default"
+			info.IsPlayground = true
+			info.UserSetting.BillingPreference = "wallet_only"
+			info.PublicTaskID = model.GenerateTaskID()
+			info.LockedChannel = &ch
+
+			_, taskErr := executeTaskSubmissionWith(c, info, func(submitCtx *gin.Context, submitInfo *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return relay.RelayTaskSubmit(submitCtx, submitInfo)
+			})
+			require.NotNil(t, taskErr)
+			assert.Equal(t, tc.status, taskErr.StatusCode)
+			assert.Equal(t, 1, calls, "a definitive refusal must not be retried on another channel")
+			if tc.wantRefund {
+				assert.Equal(t, 1, billing.refunds, "the provider's own refusal must refund the reservation")
+			} else {
+				assert.Zero(t, billing.refunds, "an ambiguous upstream failure must keep the reservation")
+			}
+			assert.True(t, c.GetBool(pluginruntime.ContextKeySubmitAttempted), "the transport must have marked the attempt")
+
+			var stored model.TaskSubmitIntent
+			require.NoError(t, db.Where("idempotency_key = ?", "reject-key-"+fmt.Sprint(tc.status)).First(&stored).Error)
+			wantState := model.TaskSubmitIntentStateRejected
+			if !tc.wantRefund {
+				wantState = model.TaskSubmitIntentStateUnknown
+			}
+			assert.Equal(t, wantState, stored.State)
+			var count int64
+			require.NoError(t, db.Model(&model.Task{}).Where("task_id = ?", info.PublicTaskID).Count(&count).Error)
+			assert.Zero(t, count, "a rejected submission must not leave a task row")
+		})
+	}
+}
+
+// TestTLSHandshakeFailureLeavesIntentRetryable locks the WIS-964 fix for the
+// cross-border link: a TLS handshake that never completes means the request
+// was never written to the wire, so the provider cannot have accepted billable
+// work. The intent must be rejected (retryable under the same key), not left
+// unknown, and the reservation must be refunded.
+func TestTLSHandshakeFailureLeavesIntentRetryable(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"tls-model":0.02}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.TaskSubmitIntent{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+	})
+
+	const source = `
+export const meta={apiVersion:1,key:"tls-provider",name:"TLS provider",version:"1.0.0",author:{name:"Test"},models:["tls-model"],fetchMode:"per_task",usageSchema:{units:{type:"number",unit:"count"}}};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit",body:ctx.requestBody};}
+export function parseSubmitResponse(ctx,resp){return {taskId:"vendor-job",taskData:resp.body};}
+export function extractUsage(){return {units:1};}
+export function parseTaskResult(){throw new Error("rejected submissions must not poll");}
+export function buildQueryRequest(){throw new Error("rejected submissions must not poll");}
+`
+	plugin, err := pluginruntime.CompilePlugin(source, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	// The listener accepts TCP but never completes the TLS handshake, which is
+	// exactly what a congested cross-border link looks like to the transport.
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSignedCert(t)}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			// Hold the connection open without handshaking so the client's
+			// TLSHandshakeTimeout fires.
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		}
+	}()
+
+	initial := int(20 * common.QuotaPerUnit)
+	user := model.User{Username: "tls_user", AffCode: "tls_aff", Quota: initial}
+	require.NoError(t, db.Create(&user).Error)
+	ch := model.Channel{Name: "tls provider", Type: constant.ChannelTypeTaskPlugin}
+	require.NoError(t, db.Create(&ch).Error)
+
+	c := taskSubmissionTestContext()
+	c.Request.Header.Set("Idempotency-Key", "tls-handshake-key")
+	c.Set("group", "default")
+	c.Set("username", user.Username)
+	c.Set("task_request", map[string]any{"model": "tls-model"})
+	c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "tls-model")
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://"+listener.Addr().String())
+	common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
+	common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
+	events := make([]string, 0, 4)
+	billing := &taskSubmissionTestBilling{events: &events}
+	info := taskSubmissionRelayInfo(billing)
+	info.UserId = user.Id
+	info.OriginModelName = "tls-model"
+	info.UserGroup = "default"
+	info.UsingGroup = "default"
+	info.IsPlayground = true
+	info.UserSetting.BillingPreference = "wallet_only"
+	info.PublicTaskID = model.GenerateTaskID()
+	info.LockedChannel = &ch
+
+	_, taskErr := executeTaskSubmissionWith(c, info, func(submitCtx *gin.Context, submitInfo *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return relay.RelayTaskSubmit(submitCtx, submitInfo)
+	})
+	require.NotNil(t, taskErr)
+	assert.False(t, c.GetBool(pluginruntime.ContextKeySubmitAttempted),
+		"a TLS handshake failure must roll back the submit-attempt marker")
+	assert.Equal(t, 1, billing.refunds, "a request that never left must refund the reservation")
+
+	var stored model.TaskSubmitIntent
+	require.NoError(t, db.Where("idempotency_key = ?", "tls-handshake-key").First(&stored).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateRejected, stored.State,
+		"a handshake failure must leave the intent retryable, not unknown")
+}
+
+// selfSignedCert builds a throwaway certificate for the handshake-fixture.
+func selfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:   []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	require.NoError(t, err)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
 	c := taskSubmissionTestContext()
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}, 3))
+}
+
+// A submit request that reached the transport may have been billed even when
+// its reply never arrived, so an unset NoRetry must not replay the attempt.
+func TestAttemptedSubmitNeverRetries(t *testing.T) {
+	c := taskSubmissionTestContext()
+	c.Set(pluginruntime.ContextKeySubmitAttempted, true)
+	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"},
+		decideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusBadGateway}, 3))
 }
 
 // Local task rejections carry a message but no cause; the response and the

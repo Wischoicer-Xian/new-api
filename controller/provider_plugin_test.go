@@ -477,6 +477,29 @@ func TestCopyChannelDropsCredentials(t *testing.T) {
 	assert.Equal(t, common.ChannelStatusEnabled, copied.Status)
 }
 
+// A copied channel must not inherit the source's pinned image revision. The
+// copy has its own settings row and its own future edits, so a stale revision
+// id would make its tasks resolve a snapshot that belongs to another channel.
+func TestCopyChannelDropsTaskChannelRevision(t *testing.T) {
+	setupProviderPluginControllerTest(t, "ctl-copy-revision")
+	source := insertPluginChannel(t, "ctl-copy-revision", "https://vendor.example", pluginCredentialLine(t, "ctl-copy-revision", "one"), false)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", source.Id).Update("task_channel_revision_id", 4242).Error)
+
+	response, raw := callChannelAPI(t, CopyChannel, http.MethodPost, "/api/channel/copy", "", idParam(source.Id))
+	require.True(t, response.Success, raw)
+	var data struct {
+		ID int `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(response.Data, &data))
+	copied, err := model.GetChannelById(data.ID, true)
+	require.NoError(t, err)
+	assert.Zero(t, copied.TaskChannelRevisionID, "the copy must start without a pinned revision")
+
+	original, err := model.GetChannelById(source.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4242), original.TaskChannelRevisionID, "copying must not touch the source's revision")
+}
+
 func TestRemovingCredentialsRevokesThem(t *testing.T) {
 	setupProviderPluginControllerTest(t, "ctl-revoke")
 	server := newRevokeServer(t)
@@ -785,7 +808,7 @@ func TestProviderChannelManagementDatabaseMatrix(t *testing.T) {
 				t.Skip("set " + dialect.env + " to run this database")
 			}
 			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
-			require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.Log{}))
+			require.NoError(t, db.AutoMigrate(&model.ChannelRevision{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.Log{}))
 			require.NoError(t, authz.Init(db))
 			service.InitHttpClient()
 			pluginKey := "matrix-" + dialect.kind
