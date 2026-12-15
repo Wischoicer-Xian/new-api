@@ -2,6 +2,8 @@ package channel
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -23,6 +25,31 @@ func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	cancel()
 
 	require.ErrorIs(t, upstream.Context().Err(), context.Canceled)
+}
+
+func TestIsTLSHandshakeFailure(t *testing.T) {
+	t.Parallel()
+
+	handshake := errors.New(`Post "https://provider.example/tasks": net/http: TLS handshake timeout`)
+	if !isTLSHandshakeFailure(handshake) {
+		t.Errorf("a TLS handshake timeout must be reported as a handshake failure")
+	}
+	if !isTLSHandshakeFailure(fmt.Errorf("do request failed: %w", handshake)) {
+		t.Errorf("a wrapped handshake timeout must still be detected")
+	}
+
+	// Failures after the request reached the wire keep the submit marker, so
+	// they must not be mistaken for a handshake failure.
+	for _, err := range []error{
+		nil,
+		errors.New(`Post "https://provider.example/tasks": context deadline exceeded`),
+		errors.New(`Post "https://provider.example/tasks": EOF`),
+		errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority"),
+	} {
+		if isTLSHandshakeFailure(err) {
+			t.Errorf("%v must not be reported as a handshake failure", err)
+		}
+	}
 }
 
 func TestProcessHeaderOverride_ChannelTestSkipsPassthroughRules(t *testing.T) {
