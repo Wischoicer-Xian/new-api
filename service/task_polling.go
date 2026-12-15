@@ -881,6 +881,13 @@ func persistTaskArtifacts(ctx context.Context, adaptor TaskPollingAdaptor, task 
 		return err
 	}
 	for _, artifact := range artifacts {
+		// The database backend only stores images. Video and audio outputs stay
+		// on the provider CDN and keep flowing through the on-demand proxy path,
+		// otherwise every poll would re-download and fail until the sweep marks
+		// the task FAILURE while the upstream already billed it.
+		if !strings.EqualFold(artifact.Type, "image") {
+			continue
+		}
 		if ref, resolveErr := store.Resolve(task, artifact.Key); resolveErr == nil && ref != nil {
 			continue
 		}

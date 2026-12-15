@@ -209,6 +209,44 @@ func TestChannelDeleteBlocksOnNonTerminalTask(t *testing.T) {
 	require.NoError(t, channel.Delete())
 }
 
+func TestTaskInsertAndChannelDeleteAreSerialized(t *testing.T) {
+	useConcurrentSQLiteDB(t, "task_channel_delete_race", &Channel{}, &ChannelRevision{}, &Ability{}, &Task{}, &ImageTaskExecution{})
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "task-channel-delete-race"}
+	require.NoError(t, DB.Create(&channel).Error)
+	task := &Task{
+		TaskID: "task_channel_delete_race", Platform: "apinebula-connect", UserId: 1, ChannelId: channel.Id,
+		Status: TaskStatusQueued, SubmitTime: 1, Action: "generate",
+	}
+
+	start := make(chan struct{})
+	var insertErr, deleteErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		insertErr = task.Insert()
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		deleteErr = channel.Delete()
+	}()
+	close(start)
+	wg.Wait()
+
+	// Exactly one side must win. A successful insert means the task references a
+	// live channel; a successful delete means no task was left behind.
+	if insertErr == nil {
+		require.ErrorIs(t, deleteErr, ErrChannelInUse)
+		return
+	}
+	require.NoError(t, deleteErr)
+	var count int64
+	require.NoError(t, DB.Model(&Task{}).Where("channel_id = ?", channel.Id).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
 func TestInsertChannelWithImageRevision_BuilderErrorRollsBackSave(t *testing.T) {
 	truncateChannelRevisions(t)
 	ch := newImageChannelForTest(t, "img-rollback")

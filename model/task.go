@@ -625,28 +625,30 @@ func (Task *Task) InsertWithIntent(ctx context.Context, intent *TaskSubmitIntent
 		}
 		return acceptTaskIntent(tx, intent.ID, Task.TaskID, Task.PrivateData.UpstreamTaskID)
 	}
-	if Task.PrivateData.ChannelRevisionID == 0 {
-		tx := DB.WithContext(ctx)
-		if intent != nil {
-			return tx.Transaction(create)
+	fenceChannelID := Task.ChannelId
+	if Task.PrivateData.ChannelRevisionID != 0 {
+		// Read the candidate outside the transaction so the first statement inside
+		// it is the channel fence UPDATE. A read inside the transaction followed by
+		// that UPDATE is a SQLite read-to-write lock upgrade and deadlocks against
+		// a concurrent revision deletion taking the same fence.
+		var revisionCandidate ChannelRevision
+		if err := DB.WithContext(ctx).Select("id", "channel_id").
+			First(&revisionCandidate, Task.PrivateData.ChannelRevisionID).Error; err != nil {
+			return fmt.Errorf("find channel revision %d: %w", Task.PrivateData.ChannelRevisionID, err)
 		}
-		return create(tx)
-	}
-	// Read the candidate outside the transaction so the first statement inside
-	// it is the channel fence UPDATE. A read inside the transaction followed by
-	// that UPDATE is a SQLite read-to-write lock upgrade and deadlocks against
-	// a concurrent revision deletion taking the same fence.
-	var revisionCandidate ChannelRevision
-	if err := DB.WithContext(ctx).Select("id", "channel_id").
-		First(&revisionCandidate, Task.PrivateData.ChannelRevisionID).Error; err != nil {
-		return fmt.Errorf("find channel revision %d: %w", Task.PrivateData.ChannelRevisionID, err)
+		fenceChannelID = revisionCandidate.ChannelID
 	}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockImageChannelRevisionFence(tx, revisionCandidate.ChannelID); err != nil {
-			return fmt.Errorf("lock channel revision fence: %w", err)
+		if fenceChannelID != 0 {
+			if err := lockImageChannelRevisionFence(tx, fenceChannelID); err != nil {
+				return fmt.Errorf("lock channel revision fence: %w", err)
+			}
+		}
+		if Task.PrivateData.ChannelRevisionID == 0 {
+			return create(tx)
 		}
 		if err := lockForUpdate(tx).
-			Where("channel_id = ?", revisionCandidate.ChannelID).
+			Where("channel_id = ?", fenceChannelID).
 			Select("id").
 			First(&ChannelRevision{}, Task.PrivateData.ChannelRevisionID).Error; err != nil {
 			return fmt.Errorf("channel revision %d disappeared before the task was stored: %w", Task.PrivateData.ChannelRevisionID, err)

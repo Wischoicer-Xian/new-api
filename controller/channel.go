@@ -1955,6 +1955,10 @@ func CopyChannel(c *gin.Context) {
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	// The clone is a new channel and owns no revision until its first edit.
+	// Carrying the source's pinned revision would make tasks created against the
+	// clone silently poll the source channel's frozen config.
+	clone.TaskChannelRevisionID = 0
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0

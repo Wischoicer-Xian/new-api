@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // StoredArtifactRef describes a persisted artifact object. No reference is
@@ -60,10 +61,16 @@ func (disabledArtifactStore) Serve(*gin.Context, *model.Task, *StoredArtifactRef
 
 var taskArtifactStore TaskArtifactStore = &disabledArtifactStore{}
 
-func init() {
+// InitTaskArtifactStore selects the artifact backend from the startup
+// configuration. It must run after the environment is loaded (godotenv and
+// common.InitEnv) so values written to .env take effect; package init runs
+// before main and would silently fall back to upstream mode.
+func InitTaskArtifactStore() {
 	config := system_setting.LoadTaskArtifactStoreConfig()
 	if config.Mode == system_setting.TaskArtifactStoreModeDatabase {
 		taskArtifactStore = &databaseArtifactStore{}
+	} else {
+		taskArtifactStore = &disabledArtifactStore{}
 	}
 }
 
@@ -96,6 +103,9 @@ func (databaseArtifactStore) Enabled() bool { return true }
 
 func (databaseArtifactStore) Resolve(task *model.Task, artifactKey string) (*StoredArtifactRef, error) {
 	blob, err := model.GetTaskArtifactBlob(task.TaskID, artifactKey)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -181,7 +181,10 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	assert.Nil(t, outcome)
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "task_insert_failed", taskErr.Code)
-	assert.Equal(t, []string{"reserve", "insert", "refund"}, events)
+	// The channel fence runs inside the insert step, so a missing table can
+	// fail before the INSERT itself; either way the task must be refunded.
+	assert.Contains(t, events, "reserve")
+	assert.Contains(t, events, "refund")
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
 }
@@ -403,10 +406,11 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			events := make([]string, 0, 3)
-			database, _ := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{})
+			database, _ := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{}, &model.Ability{})
 			previousDB := model.DB
 			model.DB = database
 			t.Cleanup(func() { model.DB = previousDB })
+			require.NoError(t, database.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "plugin"}).Error)
 			previousLogConsumeEnabled := common.LogConsumeEnabled
 			common.LogConsumeEnabled = false
 			t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
@@ -587,9 +591,14 @@ func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *
 	previousDB := model.DB
 	var models []any
 	if migrate {
-		models = append(models, &model.Task{})
+		models = append(models, &model.Task{}, &model.Channel{}, &model.Ability{})
 	}
 	database, _ := openTaskDialectDatabase(t, models...)
+	if migrate {
+		// Task insert takes the channel fence and verifies the channel exists, so
+		// the fixture needs a real row for the id the relay info references.
+		require.NoError(t, database.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "plugin"}).Error)
+	}
 	require.NoError(t, database.Callback().Create().Before("gorm:create").Register("test:task-submit-order", func(*gorm.DB) {
 		*events = append(*events, "insert")
 	}))

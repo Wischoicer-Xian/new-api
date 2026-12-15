@@ -249,7 +249,7 @@ func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 	bodyOverrides := map[string]map[string]any{}
 	for _, key := range expectedKeys {
 		if key == "apinebula-connect" {
-			return
+			continue
 		}
 		t.Run(key, func(t *testing.T) {
 			source, sourceErr := Source(key)

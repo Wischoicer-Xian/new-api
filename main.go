@@ -340,6 +340,7 @@ func InitResources() error {
 	ratio_setting.InitRatioSettings()
 
 	service.InitHttpClient()
+	service.InitTaskArtifactStore()
 
 	// Initialize SQL Database
 	err = model.InitDB()
