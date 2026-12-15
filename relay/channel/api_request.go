@@ -431,6 +431,9 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
 		return nil, err
 	}
+	if marker, ok := a.(TaskSubmitAttemptMarker); ok {
+		marker.MarkSubmitAttempted(c)
+	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -631,6 +634,12 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	}
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
 		return nil, err
+	}
+	// Mark the submit attempt only after the request is fully built and signed,
+	// immediately before it hits the transport, so a local build failure never
+	// blocks a same-request retry on another channel.
+	if marker, ok := a.(TaskSubmitAttemptMarker); ok {
+		marker.MarkSubmitAttempted(c)
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {

@@ -27,6 +27,7 @@ const (
 	SystemTaskTypeImageTaskProcessor = "image_task_processor"
 	SystemTaskTypeChannelBalance     = "channel_balance"
 	SystemTaskTypeCleanup            = "system_task_cleanup"
+	SystemTaskTypeArtifactCleanup    = "artifact_cleanup"
 
 	systemTaskCleanupBatchSize = 500
 )

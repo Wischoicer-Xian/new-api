@@ -69,6 +69,9 @@ type Channel struct {
 	// excluded from the image task candidate pool. Additive column with no
 	// GORM default tag, so the migration is dialect-neutral.
 	ImageExecutionConfig *string `json:"image_execution_config,omitempty" gorm:"type:text"`
+	// TaskChannelRevisionID references the immutable transport and routing
+	// configuration used by plugin tasks created from this channel version.
+	TaskChannelRevisionID int64 `json:"task_channel_revision_id,omitempty" gorm:"column:task_channel_revision_id"`
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
@@ -548,32 +551,54 @@ func BatchInsertChannels(channels []Channel) error {
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
+	return deleteChannels(ids, nil)
+}
+
+func deleteChannels(ids []int, statuses []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	// 使用事务 分批删除channel表和abilities表
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return 0, tx.Error
-	}
-	var deletedCount int64
-	for _, chunk := range lo.Chunk(ids, 200) {
-		result := tx.Where("id in (?)", chunk).Delete(&Channel{})
-		if result.Error != nil {
-			tx.Rollback()
-			return 0, result.Error
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	var deleted int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for _, chunk := range lo.Chunk(slices.Compact(ids), 200) {
+			// Take the same write fence as task creation before reading references.
+			if err := tx.Model(&Channel{}).Where("id IN ?", chunk).UpdateColumn("image_revision_number", gorm.Expr("COALESCE(image_revision_number, 0)")).Error; err != nil {
+				return err
+			}
+			query := lockForUpdate(tx).Model(&Channel{}).Where("id IN ?", chunk)
+			if len(statuses) > 0 {
+				query = query.Where("status IN ?", statuses)
+			}
+			var selected []int
+			if err := query.Pluck("id", &selected).Error; err != nil {
+				return err
+			}
+			if len(selected) == 0 {
+				continue
+			}
+			if count, err := countChannelTasks(tx, selected); err != nil {
+				return err
+			} else if count > 0 {
+				return ErrChannelInUse
+			}
+			result := tx.Where("id IN ?", selected).Delete(&Channel{})
+			if result.Error != nil {
+				return result.Error
+			}
+			deleted += result.RowsAffected
+			if err := tx.Where("channel_id IN ?", selected).Delete(&Ability{}).Error; err != nil {
+				return err
+			}
 		}
-		deletedCount += result.RowsAffected
-		if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
-			tx.Rollback()
-			return 0, err
-		}
-	}
-	if err := tx.Commit().Error; err != nil {
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 	BumpSyncTopic(SyncTopicChannels)
-	return deletedCount, nil
+	return deleted, nil
 }
 
 func (channel *Channel) GetPriority() int64 {
@@ -695,17 +720,39 @@ func (channel *Channel) UpdateBalance(balance float64) {
 }
 
 func (channel *Channel) Delete() error {
-	var err error
-	err = DB.Delete(channel).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.DeleteAbilities()
+	_, err := deleteChannels([]int{channel.Id}, nil)
 	return err
 }
 
 var channelStatusLock sync.Mutex
+
+// ErrChannelInUse is returned when a channel cannot be deleted because a
+// non-terminal task still needs its frozen routing and polling path.
+var ErrChannelInUse = errors.New("channel is referenced by a non-terminal task")
+
+// CountNonTerminalTasksByChannelIDs reports how many tasks in non-terminal
+// states still belong to the given channels. Deleting a channel would leave
+// those tasks without a polling owner, a plugin binding, or a credential
+// reference, so every delete entry point must check this first.
+func CountNonTerminalTasksByChannelIDs(ids []int) (int64, error) {
+	return countChannelTasks(DB, ids)
+}
+
+func countChannelTasks(tx *gorm.DB, ids []int) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	// Some legacy test fixtures migrate only channel tables. The production
+	// startup migration always creates tasks, so this guard is a no-op there.
+	if !tx.Migrator().HasTable(&Task{}) {
+		return 0, nil
+	}
+	var count int64
+	err := tx.Model(&Task{}).
+		Where("channel_id IN ? AND status NOT IN ?", ids, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
+		Count(&count).Error
+	return count, err
+}
 
 // channelPollingLocks stores locks for each channel.id to ensure thread-safe polling
 var channelPollingLocks sync.Map
@@ -1116,7 +1163,15 @@ func EditChannelByTagWithImageRevision(tag string, newTag *string, modelMapping 
 				if err := validateRevisionSettings(revision.Settings); err != nil {
 					return err
 				}
-				if _, err := createChannelRevisionInTx(tx, *revision); err != nil {
+				created, err := createChannelRevisionInTx(tx, *revision)
+				if err != nil {
+					return err
+				}
+				// A Task Plugin channel routes new submissions through its
+				// current revision pointer. Leaving it on the previous revision
+				// would make the tag edit invisible to new tasks while old
+				// tasks keep their own frozen snapshot.
+				if err := setTaskChannelRevision(tx, &channel, created); err != nil {
 					return err
 				}
 			}
@@ -1152,16 +1207,19 @@ func updateChannelUsedQuota(id int, quota int) {
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {
-	result := DB.Where("status = ?", status).Delete(&Channel{})
-	return result.RowsAffected, result.Error
+	return deleteChannelsByStatus([]int64{status})
 }
 
 func DeleteDisabledChannel() (int64, error) {
-	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
-	if result.Error == nil {
-		BumpSyncTopic(SyncTopicChannels)
+	return deleteChannelsByStatus([]int64{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled})
+}
+
+func deleteChannelsByStatus(statuses []int64) (int64, error) {
+	var ids []int
+	if err := DB.Model(&Channel{}).Where("status IN ?", statuses).Pluck("id", &ids).Error; err != nil {
+		return 0, err
 	}
-	return result.RowsAffected, result.Error
+	return deleteChannels(ids, statuses)
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {

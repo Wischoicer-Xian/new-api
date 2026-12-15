@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -217,11 +218,34 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 			message: "Artifact channel is unavailable", err: err,
 		}
 	}
+	channelEndpoint := ""
 	setting := channel.GetSetting()
 	proxy := strings.TrimSpace(setting.Proxy)
+	if channel.Type == constant.ChannelTypeTaskPlugin && task.PrivateData.ChannelRevisionID != 0 {
+		if revision, revisionErr := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID); revisionErr == nil && revision.ChannelID == channel.Id {
+			channelEndpoint = revision.Endpoint
+			// Restore the full frozen provider settings so TLS and other
+			// transport options follow the snapshot that accepted the task,
+			// not the channel's current editable configuration.
+			var snapshot struct {
+				ProviderSettings string `json:"provider_settings"`
+			}
+			if common.Unmarshal(revision.Settings, &snapshot) == nil && snapshot.ProviderSettings != "" {
+				var frozen relaykitdto.ChannelSettings
+				if common.UnmarshalJsonStr(snapshot.ProviderSettings, &frozen) == nil {
+					setting = frozen
+				}
+			}
+			setting.Proxy = revision.Proxy
+			proxy = strings.TrimSpace(revision.Proxy)
+		}
+	}
 	var trustedOrigin *url.URL
 	if taskHasPluginExecution(task) && !descriptor.Credentialless {
 		baseURL := channel.GetBaseURL()
+		if channelEndpoint != "" {
+			baseURL = channelEndpoint
+		}
 		if baseURL == "" {
 			baseURL = constant.GetChannelBaseURL(channel.Type)
 		}

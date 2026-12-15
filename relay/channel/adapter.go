@@ -129,6 +129,13 @@ type TaskContentRequestProvider interface {
 	BuildContentRequest(ctx context.Context, task *model.Task, artifactKey string, clientRequest TaskArtifactClientRequest) (*TaskContentRequest, error)
 }
 
+// TaskSubmitAttemptMarker lets a task adaptor record the moment its submit
+// request is handed to the transport. A provider may bill work whose reply
+// never reaches the gateway, so the controller must not replay the attempt.
+type TaskSubmitAttemptMarker interface {
+	MarkSubmitAttempted(c *gin.Context)
+}
+
 type TaskUsageFactsProvider interface {
 	ExtractUsageFacts(c *gin.Context, info *relaycommon.RelayInfo) map[string]any
 }

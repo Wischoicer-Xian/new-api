@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"gorm.io/gorm"
 )
 
@@ -112,6 +113,13 @@ func (channel *Channel) resolvedImageEndpoint() string {
 			return url
 		}
 	}
+	if channel.Type == constant.ChannelTypeTaskPlugin {
+		if setting := channel.GetSetting(); setting.TaskPluginKey != "" {
+			if plugin, ok := jsplugin.DefaultRegistry.Get(setting.TaskPluginKey); ok {
+				return plugin.Meta.BaseURL
+			}
+		}
+	}
 	return constant.ChannelBaseURLs[channel.Type]
 }
 
@@ -161,8 +169,14 @@ func nonEmptyJSONString(p *string) string {
 // implementation version supplied by the caller (service layer), not an
 // API-type alias.
 func (channel *Channel) BuildImageChannelRevision(adapterVersion string) (ChannelRevisionCreate, error) {
+	schemaVersion := imageRevisionSnapshotSchemaVersion
+	if channel.Type == constant.ChannelTypeTaskPlugin {
+		// Task plugins are outside the image adapter registry. Schema 2 keeps
+		// routing overrides and the plugin binding without image execution config.
+		schemaVersion = 2
+	}
 	snapshot := imageChannelRevisionSnapshot{
-		SchemaVersion:      imageRevisionSnapshotSchemaVersion,
+		SchemaVersion:      schemaVersion,
 		ExecutionConfig:    string(channel.ImageExecutionConfigBytes()),
 		ProviderSettings:   nonEmptyJSONString(channel.Setting),
 		OtherSettings:      strings.TrimSpace(channel.OtherSettings),
@@ -220,8 +234,11 @@ func InsertChannelWithImageRevision(channel *Channel, buildRevision ChannelRevis
 		if err := validateRevisionSettings(revision.Settings); err != nil {
 			return err
 		}
-		_, err = createChannelRevisionInTx(tx, *revision)
-		return err
+		created, err := createChannelRevisionInTx(tx, *revision)
+		if err != nil {
+			return err
+		}
+		return setTaskChannelRevision(tx, channel, created)
 	})
 }
 
@@ -303,8 +320,11 @@ func UpdateChannelWithImageRevisionLocked(channel *Channel, nullColumns []string
 		if err := validateRevisionSettings(revision.Settings); err != nil {
 			return err
 		}
-		_, err = createChannelRevisionInTx(tx, *revision)
-		return err
+		created, err := createChannelRevisionInTx(tx, *revision)
+		if err != nil {
+			return err
+		}
+		return setTaskChannelRevision(tx, channel, created)
 	})
 	if err != nil {
 		return err
@@ -346,10 +366,22 @@ func BatchInsertChannelsWithImageRevision(channels []Channel, buildRevision Chan
 			if err := validateRevisionSettings(revision.Settings); err != nil {
 				return err
 			}
-			if _, err := createChannelRevisionInTx(tx, *revision); err != nil {
+			created, err := createChannelRevisionInTx(tx, *revision)
+			if err != nil {
+				return err
+			}
+			if err := setTaskChannelRevision(tx, channel, created); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+func setTaskChannelRevision(tx *gorm.DB, channel *Channel, revision *ChannelRevision) error {
+	if channel.Type != constant.ChannelTypeTaskPlugin {
+		return nil
+	}
+	channel.TaskChannelRevisionID = revision.ID
+	return tx.Model(channel).UpdateColumn("task_channel_revision_id", revision.ID).Error
 }

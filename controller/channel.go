@@ -1031,6 +1031,13 @@ func DeleteChannel(c *gin.Context) {
 	channel := model.Channel{Id: id}
 	err = channel.Delete()
 	if err != nil {
+		if errors.Is(err, model.ErrChannelInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "Channel still has non-terminal tasks; drain them before deletion",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1071,6 +1078,13 @@ func DeleteDisabledChannel(c *gin.Context) {
 	}
 	rows, err := model.DeleteDisabledChannel()
 	if err != nil {
+		if errors.Is(err, model.ErrChannelInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "Disabled channels still have non-terminal tasks; drain them before deletion",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1244,6 +1258,13 @@ func DeleteChannelBatch(c *gin.Context) {
 	}
 	deletedCount, err := model.BatchDeleteChannels(channelBatch.Ids)
 	if err != nil {
+		if errors.Is(err, model.ErrChannelInUse) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "One or more channels still have non-terminal tasks; drain them before deletion",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1934,6 +1955,10 @@ func CopyChannel(c *gin.Context) {
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	// The clone is a new channel and owns no revision until its first edit.
+	// Carrying the source's pinned revision would make tasks created against the
+	// clone silently poll the source channel's frozen config.
+	clone.TaskChannelRevisionID = 0
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0

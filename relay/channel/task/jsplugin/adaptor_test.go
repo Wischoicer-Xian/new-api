@@ -2003,6 +2003,31 @@ export function parseTaskResult(){return {status:"SUCCESS"}}
 	assert.JSONEq(t, `{"req_key":"from-submit"}`, string(parsed.PluginState))
 }
 
+func TestTaskAdaptorJSONSubmitFailureStopsRetries(t *testing.T) {
+	source := `
+export const meta = {apiVersion:1,key:"json-submit-no-retry",name:"JSON Submit",version:"1.0.0",author:{name:"Test"},models:["m"],fetchMode:"per_task"};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit",method:"POST",body:{}}}
+export function parseSubmitResponse(){throw new Error("invalid upstream reply")}
+export function buildQueryRequest(ctx){return {url:ctx.baseUrl+"/query"}}
+export function parseTaskResult(){return {status:"SUCCESS"}}
+`
+	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+	adaptor := New(plugin)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+	adaptor.Init(info)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/json-submit-no-retry", nil)
+	c.Set("task_request", map[string]any{"model": "m"})
+	require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+
+	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"task_id":"upstream-1"}`))}
+	parsed, taskErr := adaptor.ParseResponse(c, response, info)
+	require.Nil(t, parsed)
+	require.NotNil(t, taskErr)
+	assert.True(t, taskErr.NoRetry, "an accepted submit with an unreadable result must not be retried")
+}
+
 func TestTaskAdaptorBatchQueryReceivesTaskObjects(t *testing.T) {
 	service.InitHttpClient()
 	var captured map[string]any

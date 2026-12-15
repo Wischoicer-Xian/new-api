@@ -80,6 +80,13 @@ type TaskAdaptor struct {
 func New(plugin *pluginruntime.LoadedPlugin) *TaskAdaptor { return &TaskAdaptor{plugin: plugin} }
 func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo)   { a.info = info }
 
+// MarkSubmitAttempted records that a submit request has been handed to the
+// transport. The provider may bill work whose reply never reaches the
+// gateway, so the controller must not replay the attempt.
+func (a *TaskAdaptor) MarkSubmitAttempted(c *gin.Context) {
+	c.Set(pluginruntime.ContextKeySubmitAttempted, true)
+}
+
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	c.Set(pluginruntime.ContextKeyEffectiveImageRequest, nil)
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
@@ -502,7 +509,6 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	streaming := a.submit != nil && a.submit.ResponseType == "sse"
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	eventStream := mediaType == "text/event-stream"
-	acceptedStream := streaming || eventStream
 	relayed := false
 	defer func() {
 		switch {
@@ -515,7 +521,9 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 			a.keepReservation = true
 			submitted = &channel.TaskSubmitResponse{UpstreamTaskID: info.PublicTaskID, Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: taskcommon.ProgressComplete}}
 			taskErr = nil
-		case acceptedStream:
+		default:
+			// ParseResponse only sees 2xx replies. The provider may already
+			// have accepted billable work even when its reply cannot be used.
 			taskErr.NoRetry = true
 		}
 	}()
@@ -559,7 +567,10 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	maps.Copy(headers, resp.Header)
 	parsed, err := a.plugin.CallParseSubmitResponse(c.Request.Context(), a.submitContext(c, info), pluginkit.SubmitResponse{StatusCode: resp.StatusCode, Headers: headers, Body: responseBody})
 	if errors.Is(err, pluginkit.ErrSubmitClientResponse) {
-		return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_invalid", http.StatusBadGateway)
+		// A definitive 4xx reply means the provider created nothing, so this
+		// is a local rejection that the host can refund. Keep the upstream
+		// status so the caller sees 429 instead of a generic 502.
+		return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_rejected", resp.StatusCode)
 	}
 	var invalid *pluginruntime.ResultError
 	if err != nil && !errors.As(err, &invalid) {
@@ -1246,6 +1257,19 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		Credentialless: descriptor.Credentialless,
 		ContentPath:    descriptor.ContentPath,
 		MimeType:       descriptor.MimeType,
+	}, nil
+}
+
+// BuildArtifactContentRequest adapts the channel artifact contract to the
+// persistence shape service uses when it stores completed task artifacts.
+func (a *TaskAdaptor) BuildArtifactContentRequest(ctx context.Context, task *model.Task, artifactKey, method string, headers map[string]string) (*service.TaskArtifactContentRequest, error) {
+	descriptor, err := a.BuildContentRequest(ctx, task, artifactKey, channel.TaskArtifactClientRequest{Method: method, Headers: headers})
+	if err != nil || descriptor == nil {
+		return nil, err
+	}
+	return &service.TaskArtifactContentRequest{
+		URL: descriptor.URL, Method: descriptor.Method, Headers: descriptor.Headers,
+		Body: descriptor.Body, Credentialless: descriptor.Credentialless,
 	}, nil
 }
 

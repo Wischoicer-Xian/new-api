@@ -376,6 +376,20 @@ func TestTaskContentRequestsUseTheCredential(t *testing.T) {
 	assert.Empty(t, descriptor.Headers, "a credentialless request gets no credential and no signature")
 }
 
+func TestInitTaskFreezesChannelEndpointForPluginTasks(t *testing.T) {
+	info := credentialTaskInfo("https://vendor.example", "sk-plain", constant.ChannelTypeTaskPlugin)
+	info.ChannelMeta.ChannelSetting.Proxy = "http://proxy.example:8080"
+	info.ChannelMeta.ChannelRevisionID = 42
+
+	task := model.InitTask(constant.TaskPlatform("61"), info)
+
+	assert.Equal(t, int64(42), task.PrivateData.ChannelRevisionID)
+
+	legacy := credentialTaskInfo("https://vendor.example", "sk-plain", constant.ChannelTypeVertexAi)
+	legacyTask := model.InitTask(constant.TaskPlatform("vertex"), legacy)
+	assert.Zero(t, legacyTask.PrivateData.ChannelRevisionID, "non-plugin channels keep the legacy behavior")
+}
+
 func TestForeignOrMisplacedCredentialsNeverLeave(t *testing.T) {
 	// The driver reads the plugin config of the channel it runs on.
 	useCredentialTestDB(t, &model.Channel{})

@@ -232,13 +232,20 @@ func initTaskArtifactAdaptor(task *model.Task) (relaychannel.TaskAdaptor, error)
 	if baseURL == "" {
 		baseURL = constant.GetChannelBaseURL(channelModel.Type)
 	}
+	channelSetting := channelModel.GetSetting()
+	if channelModel.Type == constant.ChannelTypeTaskPlugin && task.PrivateData.ChannelRevisionID != 0 {
+		if revision, err := model.GetChannelRevisionByID(task.PrivateData.ChannelRevisionID); err == nil && revision.ChannelID == channelModel.Id {
+			baseURL = revision.Endpoint
+			channelSetting.Proxy = revision.Proxy
+		}
+	}
 	adaptor.Init(&relaycommon.RelayInfo{
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelType:     channelModel.Type,
 			ChannelId:       channelModel.Id,
 			ChannelBaseUrl:  baseURL,
 			ApiKey:          pluginKey,
-			ChannelSetting:  channelModel.GetSetting(),
+			ChannelSetting:  channelSetting,
 			HeadersOverride: channelModel.GetHeaderOverride(),
 		},
 	})

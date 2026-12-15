@@ -137,7 +137,7 @@ func createChannelRevisionInTx(tx *gorm.DB, input ChannelRevisionCreate) (*Chann
 	return &rev, nil
 }
 
-// CountNonTerminalRefs reports how many image task executions in non-terminal
+// CountNonTerminalRefs reports how many image or plugin task executions in non-terminal
 // states reference a revision. It is the gate for revision deletion: a
 // revision may be removed only when nothing in flight still needs the frozen
 // config to finish.
@@ -150,7 +150,30 @@ func countNonTerminalRefs(tx *gorm.DB, revisionID int64) (int64, error) {
 	err := tx.Model(&ImageTaskExecution{}).
 		Where("channel_revision_id = ? AND state NOT IN ?", revisionID, terminalImageTaskStateStrings).
 		Count(&count).Error
-	return count, err
+	if err != nil {
+		return 0, err
+	}
+	var tasks []Task
+	if tx.Migrator().HasTable(&Task{}) {
+		if err := tx.Select("id", "private_data").Where("channel_id = ? AND status NOT IN ?", candidateChannelID(tx, revisionID), []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).Find(&tasks).Error; err != nil {
+			return 0, err
+		}
+	}
+	taskCount := count
+	for i := range tasks {
+		if tasks[i].PrivateData.ChannelRevisionID == revisionID {
+			taskCount++
+		}
+	}
+	return taskCount, nil
+}
+
+func candidateChannelID(tx *gorm.DB, revisionID int64) int {
+	var revision ChannelRevision
+	if err := tx.Select("channel_id").Where("id = ?", revisionID).First(&revision).Error; err != nil {
+		return 0
+	}
+	return revision.ChannelID
 }
 
 // lockImageChannelRevisionFence obtains the same write lock used by revision
