@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,9 +21,11 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
+	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
@@ -88,6 +91,21 @@ func (b *nativeRouteBilling) Reserve(quota int) error {
 // upstream has accepted.
 func (*nativeRouteBilling) ReserveBeforeSubmit(int) error { return nil }
 
+func openNativeRouteTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	// SQLite :memory: databases are private to each connection.
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{}))
+	require.NoError(t, database.AutoMigrate(&model.ChannelRevision{}))
+	require.NoError(t, database.AutoMigrate(&model.TaskArtifactBlob{}))
+	return database
+}
+
 func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()
@@ -98,9 +116,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	previousBatchUpdate := common.BatchUpdateEnabled
 	previousLogConsume := common.LogConsumeEnabled
 	previousRedisEnabled := common.RedisEnabled
-	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{}))
+	database := openNativeRouteTestDB(t)
 	model.DB = database
 	model.LOG_DB = database
 	common.MemoryCacheEnabled = false
@@ -286,9 +302,7 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 	previousLogConsume := common.LogConsumeEnabled
 	previousRedisEnabled := common.RedisEnabled
 	previousDeadline := constant.TaskPluginProtocolTimeoutSeconds
-	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
+	database := openNativeRouteTestDB(t)
 	model.DB = database
 	model.LOG_DB = database
 	common.MemoryCacheEnabled = false
@@ -447,9 +461,7 @@ func TestTaskSubmissionRunsRequestPlugins(t *testing.T) {
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis, previousErrorLog := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled, constant.ErrorLogEnabled
-	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{}))
+	database := openNativeRouteTestDB(t)
 	model.DB, model.LOG_DB = database, database
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled, constant.ErrorLogEnabled = false, false, true, false, true
 	previousPrices := ratio_setting.ModelPrice2JSONString()
@@ -593,9 +605,7 @@ func TestNativeRouteDecodesTheIngressBody(t *testing.T) {
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
-	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
+	database := openNativeRouteTestDB(t)
 	model.DB, model.LOG_DB = database, database
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
 	previousModelRatios := ratio_setting.ModelRatio2JSONString()
@@ -652,4 +662,142 @@ export function ingress(ctx, req) {
 	require.Nil(t, taskErr)
 	assert.Equal(t, "task: mail [email] a lighthouse", gjson.Get(sent, "prompt").Str, sent)
 	assert.Equal(t, "kling-v3", gjson.Get(sent, "model_name").Str)
+}
+
+// TestApiNebulaConnectSubmitPollAndArtifact drives the real builtin plugin
+// through the generic task entry: submit, durable insert, shared polling and
+// artifact projection. The upstream is a local httptest server, so no paid
+// ApiNebula call is made.
+func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
+	previousPluginExpr := billing_setting.GetPluginBillingExprCopy()
+	database := openNativeRouteTestDB(t)
+	model.DB, model.LOG_DB = database, database
+	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
+	// One image costs 0.02 USD, i.e. 10,000 quota units at QuotaPerUnit=500000.
+	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+		"plugin_billing_expr": `{"apinebula-connect::apinebula-gpt-image-2":"0.02"}`,
+	})
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
+		encoded, err := common.Marshal(previousPluginExpr)
+		require.NoError(t, err)
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"plugin_billing_expr": string(encoded)})
+	})
+	require.NoError(t, database.Create(&model.User{Id: 7, Username: "apinebula-user", Group: "default", Quota: 1_000_000}).Error)
+
+	var submitCalls, queryCalls atomic.Int32
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-png-for-persistence-test")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer cdn.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/image-tasks/generations":
+			submitCalls.Add(1)
+			var body struct {
+				Model  string `json:"model"`
+				Prompt string `json:"prompt"`
+			}
+			require.NoError(t, common.DecodeJson(r.Body, &body))
+			assert.Equal(t, "gpt-image-2", body.Model)
+			_, _ = io.WriteString(w, `{"task_id":"apinebula-private-1","status":"queued"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/image-tasks/apinebula-private-1":
+			queryCalls.Add(1)
+			assert.Equal(t, "detail=true", r.URL.RawQuery)
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"status":"completed","detail":{"data":[{"download_url":%q}]}}`, cdn.URL+"/result.png"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	channel := model.Channel{
+		Type: constant.ChannelTypeTaskPlugin, Name: "apinebula-connect", Key: "sk-test",
+		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "apinebula-gpt-image-2", Group: "default",
+	}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "apinebula-connect"})
+	require.NoError(t, database.Create(&channel).Error)
+	restoreArtifactStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	t.Cleanup(restoreArtifactStore)
+	restoreArtifactHTTPClient := service.SetTaskArtifactHTTPClientForTest(cdn.Client())
+	t.Cleanup(restoreArtifactHTTPClient)
+	revision, err := model.CreateChannelRevision(model.ChannelRevisionCreate{
+		ChannelID: channel.Id, Endpoint: upstream.URL, CredentialRef: fmt.Sprintf("channel:%d", channel.Id), AdapterVersion: "task-plugin/v1",
+	})
+	require.NoError(t, err)
+	channel.TaskChannelRevisionID = revision.ID
+	require.NoError(t, database.Model(&channel).UpdateColumn("task_channel_revision_id", revision.ID).Error)
+
+	submitRecorder := httptest.NewRecorder()
+	submitContext, _ := gin.CreateTestContext(submitRecorder)
+	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/apinebula-connect", strings.NewReader(`{"model":"apinebula-gpt-image-2","operation":"generate","prompt":"a quiet mountain lake"}`))
+	submitContext.Request.Header.Set("Content-Type", "application/json")
+	submitContext.Params = gin.Params{{Key: "key", Value: "apinebula-connect"}}
+	common.SetContextKey(submitContext, constant.ContextKeyUserId, 7)
+	common.SetContextKey(submitContext, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(submitContext, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(submitContext, constant.ContextKeyTokenGroup, "default")
+	common.SetContextKey(submitContext, constant.ContextKeyUserQuota, 1_000_000)
+	middleware.PrepareTaskPluginSubmit()(submitContext)
+	require.False(t, submitContext.IsAborted(), submitRecorder.Body.String())
+	require.Equal(t, "apinebula-connect", submitContext.GetString("expected_task_plugin_key"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "apinebula-gpt-image-2"))
+
+	billing := &reservingBilling{nativeRouteBilling{userID: 7}}
+	relayInfo := &relaycommon.RelayInfo{
+		UserId: 7, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
+		OriginModelName: "apinebula-gpt-image-2", Billing: billing,
+		TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: submitContext.GetString("task_action"), PublicTaskID: "task_apinebula_public", LockedChannel: &channel},
+	}
+	outcome, taskErr := executeTaskSubmissionWith(submitContext, relayInfo, relay.RelayTaskSubmit)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	require.Equal(t, int32(1), submitCalls.Load())
+	require.Equal(t, 10_000, outcome.Task.Quota)
+
+	presentTaskSubmission(submitContext, outcome)
+	require.Equal(t, http.StatusOK, submitRecorder.Code)
+	assert.Contains(t, submitRecorder.Body.String(), `"task_id":"task_apinebula_public"`)
+	assert.NotContains(t, submitRecorder.Body.String(), "apinebula-private-1")
+
+	var persisted model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_apinebula_public").First(&persisted).Error)
+	assert.Equal(t, constant.TaskPlatform("apinebula-connect"), persisted.Platform)
+	assert.Equal(t, "apinebula-private-1", persisted.PrivateData.UpstreamTaskID)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusNotStart), persisted.Status)
+
+	previousAdaptorFactory := service.GetTaskAdaptorFunc
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor {
+		return relay.GetTaskAdaptor(platform)
+	}
+	t.Cleanup(func() { service.GetTaskAdaptorFunc = previousAdaptorFactory })
+	service.DispatchPlatformUpdate(
+		context.Background(),
+		persisted.Platform,
+		map[int][]string{channel.Id: {"apinebula-private-1"}},
+		map[string]*model.Task{"apinebula-private-1": &persisted},
+	)
+
+	require.NoError(t, database.Where("task_id = ?", "task_apinebula_public").First(&persisted).Error)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), persisted.Status)
+	assert.Equal(t, "100%", persisted.Progress)
+	assert.Equal(t, int32(1), queryCalls.Load())
+	blob, err := model.GetTaskArtifactBlob("task_apinebula_public", "image")
+	require.NoError(t, err)
+	assert.Equal(t, pngBytes, blob.Content)
+	assert.Equal(t, "image/png", blob.MimeType)
+
+	artifacts, err := relay.GetTaskAdaptor(persisted.Platform).(relaychannel.TaskArtifactProvider).ListArtifacts(&persisted)
+	require.NoError(t, err)
+	require.Len(t, artifacts, 1)
+	assert.Equal(t, "image", artifacts[0].Key)
 }

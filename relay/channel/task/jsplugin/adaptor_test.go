@@ -496,7 +496,7 @@ export function parseSubmitResponse(){return {taskId:"one"}} export function bui
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "plugin_request_invalid", taskErr.Code)
 	assert.True(t, taskErr.LocalError)
-	assert.Contains(t, taskErr.Message, "no such host")
+	assert.Equal(t, "Network connection failed or server not responding", taskErr.Message)
 	assert.NotContains(t, taskErr.Message, "private.example.com")
 	assert.NotContains(t, taskErr.Message, "assets.corp.internal")
 }
@@ -2001,6 +2001,31 @@ export function parseTaskResult(){return {status:"SUCCESS"}}
 	require.Nil(t, taskErr)
 	require.NotNil(t, parsed)
 	assert.JSONEq(t, `{"req_key":"from-submit"}`, string(parsed.PluginState))
+}
+
+func TestTaskAdaptorJSONSubmitFailureStopsRetries(t *testing.T) {
+	source := `
+export const meta = {apiVersion:1,key:"json-submit-no-retry",name:"JSON Submit",version:"1.0.0",author:{name:"Test"},models:["m"],fetchMode:"per_task"};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit",method:"POST",body:{}}}
+export function parseSubmitResponse(){throw new Error("invalid upstream reply")}
+export function buildQueryRequest(ctx){return {url:ctx.baseUrl+"/query"}}
+export function parseTaskResult(){return {status:"SUCCESS"}}
+`
+	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+	adaptor := New(plugin)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+	adaptor.Init(info)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/json-submit-no-retry", nil)
+	c.Set("task_request", map[string]any{"model": "m"})
+	require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+
+	response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"task_id":"upstream-1"}`))}
+	parsed, taskErr := adaptor.ParseResponse(c, response, info)
+	require.Nil(t, parsed)
+	require.NotNil(t, taskErr)
+	assert.True(t, taskErr.NoRetry, "an accepted submit with an unreadable result must not be retried")
 }
 
 func TestTaskAdaptorBatchQueryReceivesTaskObjects(t *testing.T) {

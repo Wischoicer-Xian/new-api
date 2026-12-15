@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -147,6 +149,10 @@ type TaskPrivateData struct {
 	// CredentialAccount is the account of the plugin credential that
 	// submitted the task, which polls the task and fetches its content.
 	CredentialAccount string `json:"credential_account,omitempty"`
+	// ChannelRevisionID references the immutable endpoint, proxy and routing
+	// snapshot. Empty means the task predates snapshots and the current
+	// channel config is used.
+	ChannelRevisionID int64 `json:"channel_revision_id,omitempty"`
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
@@ -225,9 +231,39 @@ func (t *Task) GetUpstreamTaskID() string {
 // 新数据存在 PrivateData.ResultURL 中；旧数据回退到 FailReason（历史兼容）
 func (t *Task) GetResultURL() string {
 	if t.PrivateData.ResultURL != "" {
+		if t.Status == TaskStatusFailure && common.PublicErrorText(t.PrivateData.ResultURL) != t.PrivateData.ResultURL {
+			return ""
+		}
 		return t.PrivateData.ResultURL
 	}
-	return t.FailReason
+	if t.HasLegacyResultURL() {
+		return t.FailReason
+	}
+	return ""
+}
+
+func (t *Task) HasLegacyResultURL() bool {
+	if t.Status == TaskStatusFailure {
+		return false
+	}
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(t.FailReason), ":")
+	return ok && (strings.EqualFold(scheme, "data") || strings.HasPrefix(rest, "//") &&
+		(strings.EqualFold(scheme, "https") || strings.EqualFold(scheme, "http")))
+}
+
+// Older successful tasks use FailReason for their result URL.
+func (t *Task) PublicFailReason() string {
+	if t.Status == TaskStatusSuccess && t.HasLegacyResultURL() {
+		return t.FailReason
+	}
+	return common.PublicErrorText(t.FailReason)
+}
+
+func (t *Task) PublicData() json.RawMessage {
+	if t.Status == TaskStatusFailure && len(t.Data) > 0 {
+		return json.RawMessage(common.PublicErrorFieldsJSON(string(t.Data)))
+	}
+	return t.Data
 }
 
 // GenerateTaskID 生成对外暴露的 task_xxxx 格式 ID
@@ -250,7 +286,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		// The submit presenter and report still have the in-memory result.
 		p.ResultURL = ""
 	}
-	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
+	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" && p.ChannelRevisionID == 0 &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
@@ -293,6 +329,9 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 			if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
 				privateData.CredentialAccount = credential.AccountID
 			}
+			// Refer to the immutable revision instead of copying proxy
+			// credentials into every task row.
+			privateData.ChannelRevisionID = relayInfo.ChannelMeta.ChannelRevisionID
 		}
 		if relayInfo.UpstreamModelName != "" {
 			properties.UpstreamModelName = common.MaskedModelNameIf(relayInfo.TokenHidden, relayInfo.UpstreamModelName)
@@ -419,9 +458,10 @@ func unfinishedTasks(tx *gorm.DB) *gorm.DB {
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 	var tasks []*Task
+	taskPlugins := PollingTaskPluginKeys()
 	err := DB.Scopes(unfinishedTasks).
 		Where("submit_time < ?", cutoffUnix).
-		Where("platform IN ?", constant.LegacyTimeoutPlatformValues()).
+		Where("platform IN ?", constant.TimeoutPlatformValues(taskPlugins)).
 		Order("submit_time").
 		Limit(limit).
 		Find(&tasks).Error
@@ -437,8 +477,9 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 	// Upstream progress can reach 100% before the task enters a terminal state.
 	// The platform allowlist (§7.3) is applied before LIMIT so image/unknown
 	// platforms cannot starve legacy Suno/video work out of the window.
+	taskPlugins := PollingTaskPluginKeys()
 	err = DB.Scopes(unfinishedTasks).
-		Where("platform IN ?", constant.LegacyPollingPlatformValues()).
+		Where("platform IN ?", constant.PollingPlatformValues(taskPlugins)).
 		Limit(limit).
 		Order("id").
 		Find(&tasks).Error
@@ -453,18 +494,32 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 // or a historical named-string task (kling/jimeng) that the timeout sweep still
 // owes failure/finalize. It is a cheap existence check (LIMIT 1) used to decide
 // whether the async_task_poll system task needs to run; the platform superset
-// (LegacyTimeoutPlatformValues, §7.3) is applied so a backlog of only historical
+// (TimeoutPlatformValues, §7.3) is applied so a backlog of only historical
 // rows still spins up the poller long enough to sweep them, instead of
 // silently stranding their timeout convergence. When nothing remains the
 // scheduler skips creating a row entirely.
 func HasUnfinishedSyncTasks() bool {
 	var id int64
+	taskPlugins := PollingTaskPluginKeys()
 	err := DB.Model(&Task{}).
 		Scopes(unfinishedTasks).
-		Where("platform IN ?", constant.LegacyTimeoutPlatformValues()).
+		Where("platform IN ?", constant.TimeoutPlatformValues(taskPlugins)).
 		Limit(1).
 		Pluck("id", &id).Error
 	return err == nil && id != 0
+}
+
+// PollingTaskPluginKeys returns the task plugins the current routing
+// generation can still poll. A disabled or removed plugin leaves the set so
+// its rows need an operator recovery path instead of falling into a Go driver.
+func PollingTaskPluginKeys() []string {
+	var keys []string
+	for _, plugin := range jsplugin.DefaultRegistry.Generation().Plugins() {
+		if plugin.Meta.HasTaskPart() {
+			keys = append(keys, plugin.Meta.Key)
+		}
+	}
+	return keys
 }
 
 func GetByOnlyTaskId(taskId string) (*Task, bool, error) {
@@ -553,12 +608,53 @@ func (Task *Task) Insert() error {
 // InsertWithContext creates the row. omitColumns are left out of the INSERT
 // (for example "data" when the submit route discards the upstream snapshot)
 // while the in-memory task keeps its values for presentation.
+//
+// A task that references an immutable channel revision must serialize with
+// revision deletion. Without this fence a concurrent DeleteChannelRevision
+// can observe zero references, commit, and leave the new task pointing at a
+// snapshot that no longer exists. The same channel write fence used by
+// revision allocation and deletion closes the race on every dialect.
 func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
-	tx := DB.WithContext(ctx)
-	if len(omitColumns) > 0 {
-		tx = tx.Omit(omitColumns...)
+	return Task.InsertWithIntent(ctx, nil, omitColumns...)
+}
+
+func (Task *Task) InsertWithIntent(ctx context.Context, intent *TaskSubmitIntent, omitColumns ...string) error {
+	create := func(tx *gorm.DB) error {
+		if err := tx.Omit(omitColumns...).Create(Task).Error; err != nil || intent == nil {
+			return err
+		}
+		return acceptTaskIntent(tx, intent.ID, Task.TaskID, Task.PrivateData.UpstreamTaskID)
 	}
-	return tx.Create(Task).Error
+	fenceChannelID := Task.ChannelId
+	if Task.PrivateData.ChannelRevisionID != 0 {
+		// Read the candidate outside the transaction so the first statement inside
+		// it is the channel fence UPDATE. A read inside the transaction followed by
+		// that UPDATE is a SQLite read-to-write lock upgrade and deadlocks against
+		// a concurrent revision deletion taking the same fence.
+		var revisionCandidate ChannelRevision
+		if err := DB.WithContext(ctx).Select("id", "channel_id").
+			First(&revisionCandidate, Task.PrivateData.ChannelRevisionID).Error; err != nil {
+			return fmt.Errorf("find channel revision %d: %w", Task.PrivateData.ChannelRevisionID, err)
+		}
+		fenceChannelID = revisionCandidate.ChannelID
+	}
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if fenceChannelID != 0 {
+			if err := lockImageChannelRevisionFence(tx, fenceChannelID); err != nil {
+				return fmt.Errorf("lock channel revision fence: %w", err)
+			}
+		}
+		if Task.PrivateData.ChannelRevisionID == 0 {
+			return create(tx)
+		}
+		if err := lockForUpdate(tx).
+			Where("channel_id = ?", fenceChannelID).
+			Select("id").
+			First(&ChannelRevision{}, Task.PrivateData.ChannelRevisionID).Error; err != nil {
+			return fmt.Errorf("channel revision %d disappeared before the task was stored: %w", Task.PrivateData.ChannelRevisionID, err)
+		}
+		return create(tx)
+	})
 }
 
 type taskSnapshot struct {

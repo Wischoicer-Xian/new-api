@@ -117,7 +117,6 @@ func TestDisableThirdPartyPluginSupportsCascadeAndForce(t *testing.T) {
 	gatewaySetting := `{"task_extend_plugin_keys":["lifecycle-only","other"]}`
 	gateway := model.Channel{Type: constant.ChannelTypeNewAPI, Status: common.ChannelStatusEnabled, Name: "gateway", Models: "doc,gpt", Group: "default", BaseURL: &baseURL, Setting: &gatewaySetting}
 	require.NoError(t, gateway.Insert())
-	require.NoError(t, model.DB.Create(&model.Task{Platform: "lifecycle-only", Status: model.TaskStatusSubmitted}).Error)
 
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
@@ -136,6 +135,33 @@ func TestDisableThirdPartyPluginSupportsCascadeAndForce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusEnabled, updatedGateway.Status, "a gateway channel keeps serving its other traffic")
 	assert.Equal(t, []string{"other"}, updatedGateway.GetSetting().TaskExtendPluginKeys, "only the disabled plugin is unbound")
+}
+
+func TestDisableThirdPartyPluginRejectsInFlightTasksEvenWithForce(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	loaded, err := jsplugin.DefaultRegistry.Register(lifecyclePluginSource, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("lifecycle-only") })
+	require.NoError(t, model.SaveTaskPlugin(&model.TaskPlugin{Key: loaded.Meta.Key, APIVersion: 1, Version: "1", Source: lifecyclePluginSource, SourceHash: "hash", Enabled: true}))
+	baseURL := "https://example.com"
+	setting := `{"task_plugin_key":"lifecycle-only"}`
+	channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: "linked-inflight", Models: "doc", Group: "default", BaseURL: &baseURL, Setting: &setting}
+	require.NoError(t, channel.Insert())
+	require.NoError(t, model.DB.Create(&model.Task{Platform: "lifecycle-only", Status: model.TaskStatusSubmitted}).Error)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Params = gin.Params{{Key: "key", Value: "lifecycle-only"}}
+	context.Request = httptest.NewRequest(http.MethodPost, "/api/plugin/task/lifecycle-only/status?cascade=true&force=true", strings.NewReader(`{"enabled":false}`))
+	context.Request.Header.Set("Content-Type", "application/json")
+	SetTaskPluginStatus(context)
+
+	assert.Equal(t, http.StatusConflict, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Contains(t, recorder.Body.String(), `"in_flight_count":1`)
+	updated, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, updated.Status, "an in-flight task keeps its polling and artifact path")
 }
 
 // klingFactoryVersion returns the version declared in the embedded kling factory

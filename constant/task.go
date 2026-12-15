@@ -1,6 +1,9 @@
 package constant
 
-import "strconv"
+import (
+	"slices"
+	"strconv"
+)
 
 type TaskPlatform string
 
@@ -57,12 +60,25 @@ func LegacyPollingPlatformValues() []string {
 // allowlist. It backs the in-memory secondary guard; the SQL platform-IN
 // filter on the legacy queries is the primary isolation.
 func IsLegacyPollingPlatform(p TaskPlatform) bool {
-	for _, v := range LegacyPollingPlatformValues() {
-		if string(p) == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(LegacyPollingPlatformValues(), string(p))
+}
+
+// PollingPlatformValues returns the closed platform set the shared poller may
+// touch. Registered task plugins are admitted only while their published
+// generation still serves them. Midjourney and Wischoicer image tasks keep
+// their own schedulers.
+func PollingPlatformValues(taskPlugins []string) []string {
+	polling := LegacyPollingPlatformValues()
+	values := make([]string, 0, len(polling)+len(legacyHistoricalPlatformAliases)+len(taskPlugins))
+	values = append(values, polling...)
+	values = append(values, taskPlugins...)
+	return values
+}
+
+// IsPollingPlatform reports whether one platform is in the supplied task
+// plugin set or in the fixed legacy poller set.
+func IsPollingPlatform(p TaskPlatform, taskPlugins []string) bool {
+	return IsLegacyPollingPlatform(p) || slices.Contains(taskPlugins, string(p))
 }
 
 // legacyHistoricalPlatformAliases names the Task.Platform values written before
@@ -74,32 +90,24 @@ func IsLegacyPollingPlatform(p TaskPlatform) bool {
 // branch avoids refunding them). Limited to the two attested aliases.
 var legacyHistoricalPlatformAliases = []string{"kling", "jimeng"}
 
-// LegacyTimeoutPlatformValues is the superset of platforms the legacy timeout
-// sweep may converge: every currently-pollable legacy platform plus the attested
-// historical named-string aliases. Used by GetTimedOutUnfinishedTasks so
-// pre-b3c4d972 kling/jimeng rows are still swept to failure, while wis_image,
-// Midjourney, and unknown platforms remain excluded (§7.3). It is a strict
-// superset of LegacyPollingPlatformValues.
-func LegacyTimeoutPlatformValues() []string {
-	polling := LegacyPollingPlatformValues()
+// TimeoutPlatformValues is the superset of platforms the shared timeout sweep
+// may converge: every currently-pollable platform plus the attested historical
+// named-string aliases. Used by GetTimedOutUnfinishedTasks so pre-b3c4d972
+// kling/jimeng rows are still swept to failure, while wis_image, Midjourney,
+// and unknown platforms remain excluded. It is a strict superset of
+// PollingPlatformValues with the same task plugin set.
+func TimeoutPlatformValues(taskPlugins []string) []string {
+	polling := PollingPlatformValues(taskPlugins)
 	out := make([]string, 0, len(polling)+len(legacyHistoricalPlatformAliases))
 	out = append(out, polling...)
 	out = append(out, legacyHistoricalPlatformAliases...)
 	return out
 }
 
-// IsLegacyTimeoutPlatform reports whether a platform is in the legacy timeout
-// convergence superset (pollable platforms + historical named-string aliases).
-// The timeout sweep's secondary guard uses this — NOT IsLegacyPollingPlatform
-// — so historical kling/jimeng rows fetched by GetTimedOutUnfinishedTasks are
-// still swept to failure rather than re-excluded by the guard.
-func IsLegacyTimeoutPlatform(p TaskPlatform) bool {
-	for _, v := range LegacyTimeoutPlatformValues() {
-		if string(p) == v {
-			return true
-		}
-	}
-	return false
+// IsTimeoutPlatform reports whether a platform is in the timeout convergence
+// superset (pollable platforms + historical named-string aliases).
+func IsTimeoutPlatform(p TaskPlatform, taskPlugins []string) bool {
+	return IsPollingPlatform(p, taskPlugins) || slices.Contains(legacyHistoricalPlatformAliases, string(p))
 }
 
 const (

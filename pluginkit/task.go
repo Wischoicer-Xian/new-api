@@ -161,6 +161,12 @@ type SubmitResult struct {
 // A result of the wrong shape, without a taskId or with clientResponse
 // (ErrSubmitClientResponse) is a *ResultError; other errors are the hook's.
 func (p *LoadedPlugin) CallParseSubmitResponse(ctx context.Context, driver map[string]any, response SubmitResponse) (SubmitResult, error) {
+	// A definitive non-2xx reply means the provider did not create billable
+	// work. Classify it as a client response so the host refunds the
+	// reservation instead of treating the outcome as unknown.
+	if response.StatusCode >= 400 && response.StatusCode < 500 {
+		return SubmitResult{}, &ResultError{err: fmt.Errorf("%w: upstream status %d", ErrSubmitClientResponse, response.StatusCode)}
+	}
 	value, err := p.Engine.Call(ctx, "parseSubmitResponse", driver, map[string]any{"statusCode": response.StatusCode, "headers": response.Headers, "body": response.Body})
 	if err != nil {
 		return SubmitResult{}, err

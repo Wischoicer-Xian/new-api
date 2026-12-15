@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -24,11 +25,23 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+// waitForGopoolIdle blocks until every task scheduled on the global gopool has
+// finished. Test cleanups that restore package-level globals must call this
+// first when the code under test schedules background work (e.g. quota cache
+// updates after RefundUserQuota), otherwise the race detector flags a write in
+// cleanup against a read inside the background goroutine.
+func waitForGopoolIdle(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 },
+		5*time.Second, 5*time.Millisecond, "global gopool still has running workers")
+}
 
 func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	t.Helper()
@@ -77,6 +90,10 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, database.Raw(query).Scan(&version).Error)
 	t.Logf("database version: %s", version)
 	t.Cleanup(func() {
+		// RefundUserQuota schedules cache updates on the global gopool; wait for them
+		// before restoring globals, otherwise the background goroutines race on
+		// common.RedisEnabled / model.DB.
+		waitForGopoolIdle(t)
 		for _, value := range restoreRatios {
 			require.NoError(t, value.restore(value.value))
 		}

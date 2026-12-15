@@ -185,6 +185,10 @@ var RelayHTTP2PingTimeout int     // seconds to wait for a PING acknowledgement
 // ResponseHeaderTimeout only bounds the wait for the response headers; once the
 // headers arrive, streaming is unaffected.
 var RelayResponseHeaderTimeout int // unit is second
+// RelayTLSHandshakeTimeout bounds the TLS handshake with the upstream. The Go
+// default is 10s, which is tight for cross-border links where the handshake
+// alone can take 15s+. 0 falls back to the Go default.
+var RelayTLSHandshakeTimeout int // unit is second
 var RelayMaxIdleConns int
 var RelayMaxIdleConnsPerHost int
 

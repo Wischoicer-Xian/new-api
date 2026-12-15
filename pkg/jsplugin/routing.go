@@ -62,6 +62,10 @@ const (
 	// stored body of a task submission: the task adaptor then runs the
 	// plugin's decoder again on every attempt.
 	ContextKeyRequestRefreshed = "task_plugin_request_refreshed"
+	// ContextKeySubmitAttempted is set immediately before a task plugin's
+	// submit request is written to the transport. The controller consults it
+	// to stop the retry loop from replaying work the provider may have billed.
+	ContextKeySubmitAttempted = "task_plugin_submit_attempted"
 )
 
 type PinnedPlugin struct {

@@ -14,6 +14,7 @@ import (
 
 const (
 	TaskArtifactStoreModeUpstream = "upstream"
+	TaskArtifactStoreModeDatabase = "database"
 	TaskArtifactStoreModeS3       = "s3"
 
 	DefaultTaskArtifactStorePresignTTLSeconds = 900
@@ -36,8 +37,9 @@ var (
 	taskArtifactStoreRegionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
-// TaskArtifactStoreConfig reserves the configuration contract for a future S3
-// implementation. The current release always falls back to upstream proxying.
+// TaskArtifactStoreConfig selects where completed task artifacts are kept.
+// upstream keeps the existing proxy behaviour; database downloads and stores
+// the bytes so retrieval survives upstream URL expiry.
 type TaskArtifactStoreConfig struct {
 	Mode                string
 	S3Endpoint          string
@@ -50,7 +52,7 @@ type TaskArtifactStoreConfig struct {
 }
 
 // LoadTaskArtifactStoreConfig reads and validates startup-only configuration.
-// S3 mode is deliberately disabled until a storage implementation is shipped.
+// S3 mode is rejected until a storage implementation is shipped.
 func LoadTaskArtifactStoreConfig() TaskArtifactStoreConfig {
 	config := TaskArtifactStoreConfig{
 		Mode:                common.GetEnvOrDefaultString(TaskArtifactStoreModeEnv, TaskArtifactStoreModeUpstream),
@@ -77,7 +79,7 @@ func LoadTaskArtifactStoreConfig() TaskArtifactStoreConfig {
 // ValidateTaskArtifactStoreConfig performs syntax checks only. It never
 // resolves hosts, contacts an endpoint, or verifies credentials.
 func ValidateTaskArtifactStoreConfig(config TaskArtifactStoreConfig) error {
-	if config.Mode != TaskArtifactStoreModeUpstream && config.Mode != TaskArtifactStoreModeS3 {
+	if config.Mode != TaskArtifactStoreModeUpstream && config.Mode != TaskArtifactStoreModeDatabase && config.Mode != TaskArtifactStoreModeS3 {
 		return fmt.Errorf("unsupported mode %q", config.Mode)
 	}
 	if config.S3PresignTTLSeconds <= 0 || config.S3PresignTTLSeconds > MaxTaskArtifactStorePresignTTLSeconds {
