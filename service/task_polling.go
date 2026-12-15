@@ -542,6 +542,14 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 		if responseItem.TaskInfo.Url != "" {
 			task.PrivateData.ResultURL = responseItem.TaskInfo.Url
 		}
+		if task.Status == model.TaskStatusSuccess {
+			if err := persistTaskArtifacts(ctx, adaptor, task); err != nil {
+				// Keep the task non-terminal so the next poll retries the download
+				// from the same upstream task. Nothing is regenerated or re-billed.
+				logger.LogWarn(ctx, common.LogText("Batch task %s artifact persistence failed; will retry: %v", task.TaskID, err))
+				continue
+			}
+		}
 
 		isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
 		terminalTransition := isDone && snap.Status != task.Status
