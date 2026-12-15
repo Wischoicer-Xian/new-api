@@ -15,6 +15,7 @@ import (
 	common2 "github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -580,6 +581,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			reason = fmt.Sprintf("%s %s: %v", urlErr.Op, req.URL.Host, urlErr.Err)
 		}
 		logger.LogError(c, common2.LogText("do request failed: %s", reason))
+		// A TLS handshake that never completed proves the HTTP request was
+		// never written to the wire. Preserve the original error chain so the
+		// task submit path can classify it; the generic branch below replaces
+		// the cause with a sanitized message and would hide the handshake.
+		if isTLSHandshakeFailure(err) {
+			return nil, &TLSHandshakeError{err: urlErr}
+		}
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
@@ -643,9 +651,47 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
+		// A TLS handshake that never completed means the HTTP request was
+		// never written to the wire, so the provider cannot have accepted
+		// billable work. Roll the submit-attempt marker back so the intent is
+		// recorded as a retryable local rejection instead of an unknown
+		// acceptance that blocks every same-key replay (WIS-964). Any other
+		// transport failure keeps the marker: the request may have reached
+		// the provider even though its reply did not come back.
+		var handshakeErr *TLSHandshakeError
+		if errors.As(err, &handshakeErr) {
+			c.Set(jsplugin.ContextKeySubmitAttempted, false)
+		}
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
 	return resp, nil
+}
+
+// TLSHandshakeError marks a transport failure that happened before the HTTP
+// request was written. The relay uses it to keep the intent retryable and
+// refund the reservation, while the status code still reflects the upstream
+// timeout.
+type TLSHandshakeError struct {
+	err error
+}
+
+func (e *TLSHandshakeError) Error() string { return e.err.Error() }
+func (e *TLSHandshakeError) Unwrap() error { return e.err }
+
+// isTLSHandshakeFailure reports whether err is net/http's unexported
+// tlsHandshakeTimeoutError. Its message is a stable part of the standard
+// library's transport contract and is the only signal available to callers.
+func isTLSHandshakeFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	// types.NewError may hide the upstream message, so unwrap to the url.Error
+	// net/http returns and inspect its cause rather than the rendered text.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return strings.Contains(urlErr.Err.Error(), "net/http: TLS handshake timeout")
+	}
+	return strings.Contains(err.Error(), "net/http: TLS handshake timeout")
 }
 
 func newTaskAPIRequest(c *gin.Context, fullRequestURL string, requestBody io.Reader) (*http.Request, error) {
