@@ -6,13 +6,18 @@ import (
 
 type TaskError struct {
 	// NoRetry prevents duplicate upstream work after a response has been accepted.
-	NoRetry    bool   `json:"-"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	Data       any    `json:"data"`
-	StatusCode int    `json:"-"`
-	LocalError bool   `json:"-"`
-	Error      error  `json:"-"`
+	NoRetry bool `json:"-"`
+	// ProviderRejected marks a definitive refusal answered by the provider
+	// itself (a 4xx status or an explicit client-response rejection). Such a
+	// reply proves no billable work was created, so it overrides the
+	// submit-attempted flag when the host decides whether to refund.
+	ProviderRejected bool   `json:"-"`
+	Code             string `json:"code"`
+	Message          string `json:"message"`
+	Data             any    `json:"data"`
+	StatusCode       int    `json:"-"`
+	LocalError       bool   `json:"-"`
+	Error            error  `json:"-"`
 }
 
 type TaskData interface {
