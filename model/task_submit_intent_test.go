@@ -3,9 +3,9 @@ package model
 import (
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -38,10 +38,8 @@ func TestCreateOrGetTaskSubmitIntentSameHashReplays(t *testing.T) {
 	assert.Equal(t, TaskSubmitIntentStateRecording, stored.State)
 
 	replayed := &TaskSubmitIntent{OwnerUserID: 1, Operation: "apinebula-gpt-image-2:submit", IdempotencyKey: "key-1", RequestHash: "hash-a"}
-	created, stored, err = CreateOrGetTaskSubmitIntent(replayed)
-	require.NoError(t, err)
-	assert.False(t, created)
-	assert.Equal(t, intent.ID, stored.ID)
+	_, _, err = CreateOrGetTaskSubmitIntent(replayed)
+	require.ErrorIs(t, err, ErrTaskSubmitIntentPending)
 }
 
 func TestCreateOrGetTaskSubmitIntentDifferentHashConflicts(t *testing.T) {
@@ -80,8 +78,8 @@ func TestMarkTaskSubmitIntentAcceptedAndOutcome(t *testing.T) {
 
 	require.NoError(t, MarkTaskSubmitIntentOutcome(stored.ID, TaskSubmitIntentStateUnknown, "upstream_timeout"))
 	require.NoError(t, db.First(&loaded, stored.ID).Error)
-	assert.Equal(t, TaskSubmitIntentStateUnknown, loaded.State)
-	assert.Equal(t, "upstream_timeout", loaded.FailureCategory)
+	assert.Equal(t, TaskSubmitIntentStateAccepted, loaded.State)
+	assert.Empty(t, loaded.FailureCategory)
 }
 
 func TestTaskSubmitIntentAcceptedKeyStaysBoundToOriginalHash(t *testing.T) {
@@ -93,4 +91,46 @@ func TestTaskSubmitIntentAcceptedKeyStaysBoundToOriginalHash(t *testing.T) {
 
 	_, _, err = CreateOrGetTaskSubmitIntent(&TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-1", RequestHash: "hash-b"})
 	assert.ErrorIs(t, err, ErrTaskSubmitIntentConflict)
+}
+
+func TestTaskSubmitIntentRecoverableStates(t *testing.T) {
+	db := setupTaskSubmitIntentTestDB(t)
+	intent := &TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-1", RequestHash: "hash-a"}
+	_, first, err := CreateOrGetTaskSubmitIntent(intent)
+	require.NoError(t, err)
+	require.NoError(t, MarkTaskSubmitIntentOutcome(first.ID, TaskSubmitIntentStateUnknown, "timeout"))
+	_, _, err = CreateOrGetTaskSubmitIntent(intent)
+	require.ErrorIs(t, err, ErrTaskSubmitIntentPending)
+	intent = &TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-2", RequestHash: "hash-b"}
+	_, second, err := CreateOrGetTaskSubmitIntent(intent)
+	require.NoError(t, err)
+	require.NoError(t, MarkTaskSubmitIntentOutcome(second.ID, TaskSubmitIntentStateRejected, "local"))
+	created, rejected, err := CreateOrGetTaskSubmitIntent(intent)
+	require.NoError(t, err)
+	assert.True(t, created)
+	assert.Equal(t, TaskSubmitIntentStateRecording, rejected.State)
+	var count int64
+	require.NoError(t, db.Model(&TaskSubmitIntent{}).Count(&count).Error)
+	assert.Equal(t, int64(2), count)
+}
+
+func TestTaskIntentAndTaskCommitAtomically(t *testing.T) {
+	db := setupTaskSubmitIntentTestDB(t)
+	require.NoError(t, db.AutoMigrate(&Task{}))
+	_, intent, err := CreateOrGetTaskSubmitIntent(&TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-1", RequestHash: "hash-a"})
+	require.NoError(t, err)
+	task := &Task{TaskID: "task_atomic", Status: TaskStatusSubmitted, Platform: "apinebula-connect"}
+	task.PrivateData.UpstreamTaskID = "upstream"
+	require.NoError(t, task.InsertWithIntent(t.Context(), intent))
+	var count int64
+	require.NoError(t, db.Model(&Task{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+	_, replay, err := CreateOrGetTaskSubmitIntent(&TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-1", RequestHash: "hash-a"})
+	require.NoError(t, err)
+	assert.Equal(t, TaskSubmitIntentStateAccepted, replay.State)
+	assert.Equal(t, "task_atomic", replay.PublicTaskID)
+	duplicate := &Task{TaskID: "task_rollback"}
+	require.ErrorIs(t, duplicate.InsertWithIntent(t.Context(), intent), ErrTaskSubmitIntentConflict)
+	require.NoError(t, db.Model(&Task{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
 }

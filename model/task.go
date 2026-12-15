@@ -615,12 +615,22 @@ func (Task *Task) Insert() error {
 // snapshot that no longer exists. The same channel write fence used by
 // revision allocation and deletion closes the race on every dialect.
 func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
+	return Task.InsertWithIntent(ctx, nil, omitColumns...)
+}
+
+func (Task *Task) InsertWithIntent(ctx context.Context, intent *TaskSubmitIntent, omitColumns ...string) error {
+	create := func(tx *gorm.DB) error {
+		if err := tx.Omit(omitColumns...).Create(Task).Error; err != nil || intent == nil {
+			return err
+		}
+		return acceptTaskIntent(tx, intent.ID, Task.TaskID, Task.PrivateData.UpstreamTaskID)
+	}
 	if Task.PrivateData.ChannelRevisionID == 0 {
 		tx := DB.WithContext(ctx)
-		if len(omitColumns) > 0 {
-			tx = tx.Omit(omitColumns...)
+		if intent != nil {
+			return tx.Transaction(create)
 		}
-		return tx.Create(Task).Error
+		return create(tx)
 	}
 	// Read the candidate outside the transaction so the first statement inside
 	// it is the channel fence UPDATE. A read inside the transaction followed by
@@ -641,11 +651,7 @@ func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) 
 			First(&ChannelRevision{}, Task.PrivateData.ChannelRevisionID).Error; err != nil {
 			return fmt.Errorf("channel revision %d disappeared before the task was stored: %w", Task.PrivateData.ChannelRevisionID, err)
 		}
-		createTx := tx
-		if len(omitColumns) > 0 {
-			createTx = tx.Omit(omitColumns...)
-		}
-		return createTx.Create(Task).Error
+		return create(tx)
 	})
 }
 

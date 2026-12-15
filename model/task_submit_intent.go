@@ -38,6 +38,8 @@ const (
 
 var ErrTaskSubmitIntentConflict = errors.New("idempotency key reused with a different request")
 
+var ErrTaskSubmitIntentPending = errors.New("the original request has no confirmed outcome; retry is blocked until it is reviewed")
+
 // CreateOrGetTaskSubmitIntent writes the intent before any upstream call. A
 // concurrent duplicate converges on the unique index; the loser re-reads the
 // winner and reports a replay.
@@ -49,51 +51,78 @@ func CreateOrGetTaskSubmitIntent(intent *TaskSubmitIntent) (created bool, stored
 	if intent.IdempotencyKey == "" || intent.OwnerUserID == 0 || intent.Operation == "" {
 		return false, nil, errors.New("create task submit intent: owner, operation and idempotency key are required")
 	}
-	txErr := DB.Transaction(func(tx *gorm.DB) error {
-		var existing TaskSubmitIntent
-		lookup := tx.Where("owner_user_id = ? AND operation = ? AND idempotency_key = ?",
-			intent.OwnerUserID, intent.Operation, intent.IdempotencyKey).First(&existing)
-		if lookup.Error == nil {
-			stored = &existing
-			if existing.RequestHash != intent.RequestHash {
-				return ErrTaskSubmitIntentConflict
-			}
-			return nil
-		}
-		if !errors.Is(lookup.Error, gorm.ErrRecordNotFound) {
-			return lookup.Error
-		}
+	lookup := func() (*TaskSubmitIntent, error) {
+		var row TaskSubmitIntent
+		err := DB.Where("owner_user_id = ? AND operation = ? AND idempotency_key = ?",
+			intent.OwnerUserID, intent.Operation, intent.IdempotencyKey).Take(&row).Error
+		return &row, err
+	}
+	stored, err = lookup()
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		intent.State = TaskSubmitIntentStateRecording
 		intent.CreatedAt = common.GetTimestamp()
 		intent.UpdatedAt = intent.CreatedAt
-		if err := tx.Create(intent).Error; err != nil {
-			return err
+		insertErr := DB.Create(intent).Error
+		if insertErr == nil {
+			return true, intent, nil
 		}
-		created = true
-		stored = intent
-		return nil
-	})
-	if txErr != nil {
-		return false, stored, txErr
+		// PostgreSQL aborts a transaction on duplicate insert. Read the winner outside it.
+		stored, err = lookup()
+		if err != nil {
+			return false, nil, insertErr
+		}
 	}
-	return created, stored, nil
+	if err != nil {
+		return false, nil, err
+	}
+	if stored.RequestHash != intent.RequestHash {
+		return false, stored, ErrTaskSubmitIntentConflict
+	}
+	if stored.State == TaskSubmitIntentStateUnknown || stored.State == TaskSubmitIntentStateRecording {
+		return false, stored, ErrTaskSubmitIntentPending
+	}
+	if stored.State == TaskSubmitIntentStateRejected {
+		claim := DB.Model(stored).Where("state = ?", TaskSubmitIntentStateRejected).Updates(map[string]any{
+			"state": TaskSubmitIntentStateRecording, "failure_category": "", "updated_at": common.GetTimestamp(),
+		})
+		if claim.Error != nil {
+			return false, nil, claim.Error
+		}
+		if claim.RowsAffected != 1 {
+			return false, stored, ErrTaskSubmitIntentPending
+		}
+		stored.State = TaskSubmitIntentStateRecording
+		return true, stored, nil
+	}
+	return false, stored, nil
 }
 
 // MarkTaskSubmitIntentAccepted attaches the public task id once the task row
 // is durable. The upstream id is private and stays out of client responses.
 func MarkTaskSubmitIntentAccepted(intentID int64, publicTaskID, upstreamTaskID string) error {
-	return DB.Model(&TaskSubmitIntent{}).Where("id = ?", intentID).Updates(map[string]any{
+	return acceptTaskIntent(DB, intentID, publicTaskID, upstreamTaskID)
+}
+
+func acceptTaskIntent(tx *gorm.DB, intentID int64, publicTaskID, upstreamTaskID string) error {
+	result := tx.Model(&TaskSubmitIntent{}).Where("id = ? AND state = ?", intentID, TaskSubmitIntentStateRecording).Updates(map[string]any{
 		"state":            TaskSubmitIntentStateAccepted,
 		"public_task_id":   publicTaskID,
 		"upstream_task_id": upstreamTaskID,
 		"updated_at":       common.GetTimestamp(),
-	}).Error
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrTaskSubmitIntentConflict
+	}
+	return nil
 }
 
 // MarkTaskSubmitIntentOutcome records a non-ambiguous local rejection or an
 // unknown acceptance. Unknown must never be auto-retried or auto-refunded.
 func MarkTaskSubmitIntentOutcome(intentID int64, state, category string) error {
-	return DB.Model(&TaskSubmitIntent{}).Where("id = ?", intentID).Updates(map[string]any{
+	return DB.Model(&TaskSubmitIntent{}).Where("id = ? AND state = ?", intentID, TaskSubmitIntentStateRecording).Updates(map[string]any{
 		"state":            state,
 		"failure_category": category,
 		"updated_at":       common.GetTimestamp(),

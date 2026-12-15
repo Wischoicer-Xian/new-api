@@ -12,10 +12,21 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// waitForGopoolIdle blocks until every task scheduled on the global gopool has
+// finished. Test cleanups that restore package-level globals must call this
+// first when the code under test schedules background work, otherwise the race
+// detector flags a write in cleanup against a read inside the goroutine.
+func waitForGopoolIdle(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 },
+		5*time.Second, 5*time.Millisecond, "global gopool still has running workers")
+}
 
 func TestClassifyRelayOutcome(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
@@ -204,6 +215,9 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			common.SQLitePath, common.IsMasterNode, common.RedisEnabled = filepath.Join(t.TempDir(), "perf.db"), false, false
 			hotBuckets.Clear()
 			t.Cleanup(func() {
+				// Metrics recording schedules recordRedis on the global gopool; wait
+				// for it before restoring common.RedisEnabled to avoid a data race.
+				waitForGopoolIdle(t)
 				model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled = oldDB, oldPath, oldMaster, oldRedis
 				common.SetDatabaseTypes(oldType, oldLogType)
 				hotBuckets.Clear()

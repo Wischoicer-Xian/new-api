@@ -211,7 +211,6 @@ func TestExecuteTaskSubmissionIdempotentReplaySkipsUpstreamAndRefund(t *testing.
 	require.Nil(t, taskErr)
 	require.NotNil(t, outcome)
 	assert.Equal(t, 1, calls)
-	firstEvents := append([]string(nil), events...)
 
 	// Second request: fresh billing session, same key and body.
 	events = nil
@@ -227,7 +226,6 @@ func TestExecuteTaskSubmissionIdempotentReplaySkipsUpstreamAndRefund(t *testing.
 	assert.Equal(t, "task_public", outcome2.Task.TaskID)
 	assert.Zero(t, billing2.refunds, "replay never reserved quota, nothing to refund")
 	assert.Empty(t, events, "replay must not reserve, insert or settle")
-	_ = firstEvents
 }
 
 // The same key carrying a different body is a client error, never a second
@@ -290,7 +288,8 @@ func TestExecuteTaskSubmissionUnknownOutcomeBlocksReplay(t *testing.T) {
 	c.Request.Header.Set("Idempotency-Key", "unknown-key")
 	_, taskErr := executeTaskSubmissionWith(c, info, submit)
 	require.NotNil(t, taskErr)
-	assert.GreaterOrEqual(t, calls, 1)
+	assert.Equal(t, 1, calls)
+	assert.Zero(t, billing.refunds)
 
 	var stored model.TaskSubmitIntent
 	require.NoError(t, database.Where("idempotency_key = ?", "unknown-key").First(&stored).Error)
@@ -662,6 +661,40 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	}
 	t.Logf("database: %s %s", dialect, version)
 	return db, dialect
+}
+
+func TestTaskIntentAndBlobDatabase(t *testing.T) {
+	db, dialect := openTaskDialectDatabase(t, &model.TaskSubmitIntent{}, &model.TaskArtifactBlob{})
+	old := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = old })
+	if dialect != common.DatabaseTypeSQLite {
+		pool, err := db.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(8)
+	}
+	results := make(chan error, 16)
+	for range 16 {
+		go func() {
+			_, _, err := model.CreateOrGetTaskSubmitIntent(&model.TaskSubmitIntent{OwnerUserID: 1, Operation: "generate", IdempotencyKey: "request", RequestHash: "abc"})
+			results <- err
+		}()
+	}
+	winners := 0
+	for range 16 {
+		if err := <-results; err == nil {
+			winners++
+		} else {
+			assert.ErrorIs(t, err, model.ErrTaskSubmitIntentPending)
+		}
+	}
+	require.Equal(t, 1, winners)
+	content := make([]byte, 1<<20)
+	_, _, err := model.CreateTaskArtifactBlob(&model.TaskArtifactBlob{TaskID: "task_db", ArtifactKey: "image", Content: content})
+	require.NoError(t, err)
+	blob, err := model.GetTaskArtifactBlob("task_db", "image")
+	require.NoError(t, err)
+	require.Len(t, blob.Content, len(content))
 }
 
 func TestImmediateTaskSettlementDatabase(t *testing.T) {

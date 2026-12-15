@@ -551,47 +551,54 @@ func BatchInsertChannels(channels []Channel) error {
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
+	return deleteChannels(ids, nil)
+}
+
+func deleteChannels(ids []int, statuses []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	// Serialize with revision allocation and task creation so a submission
-	// cannot insert a task that references a channel this delete removes.
-	for _, id := range ids {
-		if err := lockImageChannelRevisionFence(DB, id); err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	var deleted int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for _, chunk := range lo.Chunk(slices.Compact(ids), 200) {
+			// Take the same write fence as task creation before reading references.
+			if err := tx.Model(&Channel{}).Where("id IN ?", chunk).UpdateColumn("image_revision_number", gorm.Expr("COALESCE(image_revision_number, 0)")).Error; err != nil {
+				return err
+			}
+			query := lockForUpdate(tx).Model(&Channel{}).Where("id IN ?", chunk)
+			if len(statuses) > 0 {
+				query = query.Where("status IN ?", statuses)
+			}
+			var selected []int
+			if err := query.Pluck("id", &selected).Error; err != nil {
+				return err
+			}
+			if len(selected) == 0 {
 				continue
 			}
-			return 0, err
+			if count, err := countChannelTasks(tx, selected); err != nil {
+				return err
+			} else if count > 0 {
+				return ErrChannelInUse
+			}
+			result := tx.Where("id IN ?", selected).Delete(&Channel{})
+			if result.Error != nil {
+				return result.Error
+			}
+			deleted += result.RowsAffected
+			if err := tx.Where("channel_id IN ?", selected).Delete(&Ability{}).Error; err != nil {
+				return err
+			}
 		}
-	}
-	if count, err := CountNonTerminalTasksByChannelIDs(ids); err != nil {
-		return 0, err
-	} else if count > 0 {
-		return 0, ErrChannelInUse
-	}
-	// 使用事务 分批删除channel表和abilities表
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return 0, tx.Error
-	}
-	var deletedCount int64
-	for _, chunk := range lo.Chunk(ids, 200) {
-		result := tx.Where("id in (?)", chunk).Delete(&Channel{})
-		if result.Error != nil {
-			tx.Rollback()
-			return 0, result.Error
-		}
-		deletedCount += result.RowsAffected
-		if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
-			tx.Rollback()
-			return 0, err
-		}
-	}
-	if err := tx.Commit().Error; err != nil {
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 	BumpSyncTopic(SyncTopicChannels)
-	return deletedCount, nil
+	return deleted, nil
 }
 
 func (channel *Channel) GetPriority() int64 {
@@ -713,18 +720,7 @@ func (channel *Channel) UpdateBalance(balance float64) {
 }
 
 func (channel *Channel) Delete() error {
-	if count, err := CountNonTerminalTasksByChannelIDs([]int{channel.Id}); err != nil {
-		return err
-	} else if count > 0 {
-		return ErrChannelInUse
-	}
-	var err error
-	err = DB.Delete(channel).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.DeleteAbilities()
+	_, err := deleteChannels([]int{channel.Id}, nil)
 	return err
 }
 
@@ -739,16 +735,20 @@ var ErrChannelInUse = errors.New("channel is referenced by a non-terminal task")
 // those tasks without a polling owner, a plugin binding, or a credential
 // reference, so every delete entry point must check this first.
 func CountNonTerminalTasksByChannelIDs(ids []int) (int64, error) {
+	return countChannelTasks(DB, ids)
+}
+
+func countChannelTasks(tx *gorm.DB, ids []int) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
 	// Some legacy test fixtures migrate only channel tables. The production
 	// startup migration always creates tasks, so this guard is a no-op there.
-	if !DB.Migrator().HasTable(&Task{}) {
+	if !tx.Migrator().HasTable(&Task{}) {
 		return 0, nil
 	}
 	var count int64
-	err := DB.Model(&Task{}).
+	err := tx.Model(&Task{}).
 		Where("channel_id IN ? AND status NOT IN ?", ids, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
 		Count(&count).Error
 	return count, err
@@ -1207,32 +1207,19 @@ func updateChannelUsedQuota(id int, quota int) {
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {
-	result := DB.Where("status = ?", status).Delete(&Channel{})
-	return result.RowsAffected, result.Error
+	return deleteChannelsByStatus([]int64{status})
 }
 
 func DeleteDisabledChannel() (int64, error) {
+	return deleteChannelsByStatus([]int64{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled})
+}
+
+func deleteChannelsByStatus(statuses []int64) (int64, error) {
 	var ids []int
-	if err := DB.Model(&Channel{}).
-		Where("status = ? OR status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
-		Pluck("id", &ids).Error; err != nil {
+	if err := DB.Model(&Channel{}).Where("status IN ?", statuses).Pluck("id", &ids).Error; err != nil {
 		return 0, err
 	}
-	for _, id := range ids {
-		if err := lockImageChannelRevisionFence(DB, id); err != nil {
-			return 0, err
-		}
-	}
-	if count, err := CountNonTerminalTasksByChannelIDs(ids); err != nil {
-		return 0, err
-	} else if count > 0 {
-		return 0, ErrChannelInUse
-	}
-	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
-	if result.Error == nil {
-		BumpSyncTopic(SyncTopicChannels)
-	}
-	return result.RowsAffected, result.Error
+	return deleteChannels(ids, statuses)
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
