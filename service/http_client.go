@@ -97,6 +97,14 @@ func newRelayHTTPTransport() *http.Transport {
 	transport.MaxIdleConns = common.RelayMaxIdleConns
 	transport.MaxIdleConnsPerHost = common.RelayMaxIdleConnsPerHost
 	transport.IdleConnTimeout = time.Duration(common.RelayIdleConnTimeout) * time.Second
+	// Raise the TLS handshake budget for upstreams on high-latency links. The
+	// Go default (10s) is kept when the env var is unset or 0.
+	if seconds := common.RelayTLSHandshakeTimeout; seconds > 0 {
+		if seconds > maxTimeoutSeconds {
+			seconds = maxTimeoutSeconds
+		}
+		transport.TLSHandshakeTimeout = time.Duration(seconds) * time.Second
+	}
 	if seconds := common.RelayHTTP2PingIdleTimeout; seconds > 0 {
 		if transport.HTTP2 == nil {
 			transport.HTTP2 = &http.HTTP2Config{}
