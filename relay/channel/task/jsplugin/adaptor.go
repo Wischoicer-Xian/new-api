@@ -567,7 +567,10 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	maps.Copy(headers, resp.Header)
 	parsed, err := a.plugin.CallParseSubmitResponse(c.Request.Context(), a.submitContext(c, info), pluginkit.SubmitResponse{StatusCode: resp.StatusCode, Headers: headers, Body: responseBody})
 	if errors.Is(err, pluginkit.ErrSubmitClientResponse) {
-		return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_invalid", http.StatusBadGateway)
+		// A definitive 4xx reply means the provider created nothing, so this
+		// is a local rejection that the host can refund. Keep the upstream
+		// status so the caller sees 429 instead of a generic 502.
+		return nil, service.TaskErrorWrapperLocal(err, "plugin_submit_response_rejected", resp.StatusCode)
 	}
 	var invalid *pluginruntime.ResultError
 	if err != nil && !errors.As(err, &invalid) {

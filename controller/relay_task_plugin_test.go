@@ -309,6 +309,50 @@ func TestExecuteTaskSubmissionUnknownOutcomeBlocksReplay(t *testing.T) {
 	assert.Zero(t, calls, "unknown outcome must block automatic resubmission")
 }
 
+// A definitive 4xx from the provider means no billable work was created, so
+// the reservation must be refunded and the same key may be retried.
+func TestExecuteTaskSubmissionProviderRejectedRefunds(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return nil, &dto.TaskError{Code: "plugin_submit_response_rejected", Message: "rate limited", StatusCode: http.StatusTooManyRequests, LocalError: true}
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "rejected-key")
+	_, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, billing.refunds, "a provider rejection must refund the reservation")
+
+	var stored model.TaskSubmitIntent
+	require.NoError(t, database.Where("idempotency_key = ?", "rejected-key").First(&stored).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateRejected, stored.State)
+
+	// The rejected intent can be reclaimed by the same key.
+	submitOK := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_retry", Platform: constant.TaskPlatform("plugin")}, nil
+	}
+	c2 := taskSubmissionTestContext()
+	c2.Request.Header.Set("Idempotency-Key", "rejected-key")
+	info2 := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info2.Action = "submit"
+	_, taskErr = executeTaskSubmissionWith(c2, info2, submitOK)
+	assert.Nil(t, taskErr)
+	assert.Equal(t, 2, calls)
+}
+
 func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, true, &events)
