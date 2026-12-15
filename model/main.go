@@ -389,6 +389,8 @@ func migrateDB() error {
 		&TaskBillingLedger{},
 		&ChannelRevision{},
 		&ImageTaskResultBlob{},
+		&TaskArtifactBlob{},
+		&TaskSubmitIntent{},
 		&UserAccessToken{},
 	)
 	if err != nil {

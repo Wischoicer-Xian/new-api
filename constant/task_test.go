@@ -70,7 +70,7 @@ func TestLegacyPollingPlatformAllowlist(t *testing.T) {
 // attested pre-b3c4d972 named aliases kling/jimeng, so those rows are still
 // swept to failure; image, MJ, and unknown stay excluded from both.
 func TestLegacyTimeoutSuperset(t *testing.T) {
-	timeout := LegacyTimeoutPlatformValues()
+	timeout := TimeoutPlatformValues(nil)
 	// superset of the polling set
 	for _, v := range LegacyPollingPlatformValues() {
 		assert.Contains(t, timeout, v)
@@ -79,12 +79,12 @@ func TestLegacyTimeoutSuperset(t *testing.T) {
 	for _, alias := range []string{"kling", "jimeng"} {
 		assert.Contains(t, timeout, alias, "%s historical alias must be in the timeout set", alias)
 		assert.False(t, IsLegacyPollingPlatform(TaskPlatform(alias)), "%s is not pollable", alias)
-		assert.True(t, IsLegacyTimeoutPlatform(TaskPlatform(alias)), "%s is timeout-convergable", alias)
+		assert.True(t, IsTimeoutPlatform(TaskPlatform(alias), nil), "%s is timeout-convergable", alias)
 	}
 
 	// image / MJ / unknown stay excluded from the timeout set too
 	for _, p := range []TaskPlatform{TaskPlatformWischoicerImage, TaskPlatformMidjourney, TaskPlatform("999"), TaskPlatform("")} {
-		assert.False(t, IsLegacyTimeoutPlatform(p), "%s must NOT be timeout-convergable", p)
+		assert.False(t, IsTimeoutPlatform(p, nil), "%s must NOT be timeout-convergable", p)
 	}
 }
 

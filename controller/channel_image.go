@@ -2,8 +2,10 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 )
@@ -51,6 +53,16 @@ func validateImageExecutionConfig(channel *model.Channel) error {
 // no executable adapter and no revision).
 func imageChannelRevisionBuilder() model.ChannelRevisionBuilder {
 	return func(channel *model.Channel) (*model.ChannelRevisionCreate, error) {
+		if channel.Type == constant.ChannelTypeTaskPlugin {
+			if strings.TrimSpace(channel.GetSetting().TaskPluginKey) == "" {
+				return nil, fmt.Errorf("task plugin binding is required")
+			}
+			input, err := channel.BuildImageChannelRevision("task-plugin/v1")
+			if err != nil {
+				return nil, err
+			}
+			return &input, nil
+		}
 		if len(channel.ImageExecutionConfigBytes()) == 0 {
 			return nil, nil
 		}

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -579,6 +581,91 @@ func executeTaskSubmission(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*t
 	return executeTaskSubmissionWith(c, relayInfo, relay.RelayTaskSubmit)
 }
 
+// reserveTaskSubmitIntent persists the business request before it can reach
+// the upstream. Only requests carrying an Idempotency-Key opt in; callers that
+// do not send one keep the existing behaviour. A replay returns the original
+// accepted task and never sends a second provider request.
+func reserveTaskSubmitIntent(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*model.TaskSubmitIntent, *model.TaskSubmitIntent, *taskdto.TaskError) {
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if key == "" {
+		return nil, nil, nil
+	}
+	// The caller has already attached the reusable body storage to the
+	// request; read the hash from the cached copy and restore the offset so
+	// the submission still sees the full body.
+	bodyStorage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, nil, service.TaskErrorWrapperLocal(err, "read_request_body_failed", http.StatusBadRequest)
+	}
+	raw, err := io.ReadAll(bodyStorage)
+	if err != nil {
+		return nil, nil, service.TaskErrorWrapperLocal(err, "read_request_body_failed", http.StatusBadRequest)
+	}
+	if _, err := bodyStorage.Seek(0, io.SeekStart); err != nil {
+		return nil, nil, service.TaskErrorWrapperLocal(err, "read_request_body_failed", http.StatusBadRequest)
+	}
+	digest := sha256.Sum256(raw)
+	operation := strings.TrimSpace(relayInfo.Action)
+	if operation == "" {
+		// The legacy /v1/tasks/:key entry does not resolve an action before
+		// the relay; fall back to the path so the intent still has a stable
+		// idempotency namespace per operation.
+		operation = common.NormalizeRelayPath(c.Request.URL.Path)
+	}
+	intent := &model.TaskSubmitIntent{
+		OwnerUserID: relayInfo.UserId, Operation: relayInfo.OriginModelName + ":" + operation,
+		IdempotencyKey: key, RequestHash: hex.EncodeToString(digest[:]),
+	}
+	created, stored, err := model.CreateOrGetTaskSubmitIntent(intent)
+	if err != nil {
+		if errors.Is(err, model.ErrTaskSubmitIntentConflict) {
+			return nil, nil, service.TaskErrorWrapperLocal(err, "idempotency_conflict", http.StatusConflict)
+		}
+		return nil, nil, service.TaskErrorWrapperLocal(err, "task_intent_store_failed", http.StatusInternalServerError)
+	}
+	if created {
+		return stored, nil, nil
+	}
+	if stored.State != model.TaskSubmitIntentStateAccepted || stored.PublicTaskID == "" {
+		return nil, nil, service.TaskErrorWrapperLocal(
+			errors.New("the original request has no confirmed outcome; retry is blocked until it is reviewed"),
+			"idempotency_pending", http.StatusConflict)
+	}
+	return nil, stored, nil
+}
+
+// markTaskSubmitIntentOutcome records the terminal classification of an intent
+// that did not reach the durable task barrier. A local rejection is safe to
+// retry with the same key. An attempt that may have reached the provider is
+// recorded as unknown and blocks automatic replays until it is reviewed.
+func markTaskSubmitIntentOutcome(intent *model.TaskSubmitIntent, taskErr *taskdto.TaskError) {
+	if intent == nil || taskErr == nil {
+		return
+	}
+	state := model.TaskSubmitIntentStateRejected
+	if taskErr.NoRetry || !taskErr.LocalError {
+		state = model.TaskSubmitIntentStateUnknown
+	}
+	if err := model.MarkTaskSubmitIntentOutcome(intent.ID, state, taskErr.Code); err != nil {
+		common.SysError(common.LogText("task submit intent %d outcome mark failed: %s", intent.ID, err.Error()))
+	}
+}
+
+func presentTaskSubmitIntentReplay(c *gin.Context, relayInfo *relaycommon.RelayInfo, intent *model.TaskSubmitIntent) (*taskSubmissionOutcome, *taskdto.TaskError) {
+	task, exists, err := model.GetByTaskId(relayInfo.UserId, intent.PublicTaskID)
+	if err != nil || !exists || task == nil {
+		return nil, service.TaskErrorWrapperLocal(errors.New("the original task is unavailable"), "task_replay_unavailable", http.StatusConflict)
+	}
+	c.Header("Idempotency-Replayed", "true")
+	return &taskSubmissionOutcome{
+		Result: &relay.TaskSubmitResult{
+			Platform: task.Platform, UpstreamTaskID: task.PrivateData.UpstreamTaskID,
+			Quota: task.Quota, TaskData: task.Data,
+		},
+		Task: task, RelayInfo: relayInfo,
+	}, nil
+}
+
 type taskSubmitAttempt func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError)
 
 func executeTaskSubmissionWith(
@@ -591,9 +678,17 @@ func executeTaskSubmissionWith(
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
 	var taskErr *taskdto.TaskError
+	var submitIntent *model.TaskSubmitIntent
 	durable := false
+	replayed := false
 	stage := "start"
 	defer func() {
+		if replayed {
+			// A replayed request never reserved quota, so there is nothing
+			// to refund; skipping also avoids marking a healthy session as
+			// refunded for diagnostics.
+			return
+		}
 		// The client of a relayed event stream already holds the vendor's
 		// work, so the submission is billed instead of refunded.
 		if !durable && relayInfo.Billing != nil && !c.Writer.Written() {
@@ -692,6 +787,16 @@ func executeTaskSubmissionWith(
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		intent, intentReplay, intentErr := reserveTaskSubmitIntent(c, relayInfo)
+		if intentErr != nil {
+			return nil, intentErr
+		}
+		if intentReplay != nil {
+			replayed = true
+			return presentTaskSubmitIntentReplay(c, relayInfo, intentReplay)
+		}
+		submitIntent = intent
+
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -735,11 +840,13 @@ func executeTaskSubmissionWith(
 
 	if taskErr != nil {
 		diagnostics.failed(stage, "task_error", taskErr, false)
+		markTaskSubmitIntentOutcome(submitIntent, taskErr)
 		return nil, taskErr
 	}
 	if result == nil {
 		taskErr = service.TaskErrorWrapperLocal(errors.New("task submission returned no result"), "task_submit_failed", http.StatusInternalServerError)
 		diagnostics.failed("submit", "missing_result", taskErr, false)
+		markTaskSubmitIntentOutcome(submitIntent, taskErr)
 		return nil, taskErr
 	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
@@ -832,6 +939,7 @@ func executeTaskSubmissionWith(
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
+		markTaskSubmitIntentOutcome(submitIntent, taskErr)
 		// The client of a relayed event stream already holds the vendor's
 		// work, so it is settled and logged without a task row.
 		if c.Writer.Written() {
@@ -844,6 +952,11 @@ func executeTaskSubmissionWith(
 		return nil, taskErr
 	}
 	durable = true
+	if submitIntent != nil {
+		if intentErr := model.MarkTaskSubmitIntentAccepted(submitIntent.ID, task.TaskID, task.PrivateData.UpstreamTaskID); intentErr != nil {
+			common.SysError(common.LogText("task %s submit intent accept mark failed: %s", task.TaskID, intentErr.Error()))
+		}
+	}
 	requestplugin.TaskCreated(c)
 	if immediateTerminal {
 		// Reported once settled, whatever the settlement did.
@@ -975,6 +1088,11 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 	case taskErr == nil:
 		stop.Reason = "request_completed"
 	case taskErr.NoRetry:
+		stop.Reason = "task_accepted"
+	case c.GetBool(pluginruntime.ContextKeySubmitAttempted):
+		// The submit request already reached the transport. The provider may
+		// have accepted billable work whose reply never arrived, so this
+		// attempt must not be replayed on another channel.
 		stop.Reason = "task_accepted"
 	case requestplugin.Stopped(taskErr):
 		stop.Reason, stop.Source = "local_rejection", "plugin"

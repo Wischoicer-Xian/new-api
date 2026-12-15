@@ -69,6 +69,9 @@ type Channel struct {
 	// excluded from the image task candidate pool. Additive column with no
 	// GORM default tag, so the migration is dialect-neutral.
 	ImageExecutionConfig *string `json:"image_execution_config,omitempty" gorm:"type:text"`
+	// TaskChannelRevisionID references the immutable transport and routing
+	// configuration used by plugin tasks created from this channel version.
+	TaskChannelRevisionID int64 `json:"task_channel_revision_id,omitempty" gorm:"column:task_channel_revision_id"`
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
@@ -551,6 +554,21 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
+	// Serialize with revision allocation and task creation so a submission
+	// cannot insert a task that references a channel this delete removes.
+	for _, id := range ids {
+		if err := lockImageChannelRevisionFence(DB, id); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			return 0, err
+		}
+	}
+	if count, err := CountNonTerminalTasksByChannelIDs(ids); err != nil {
+		return 0, err
+	} else if count > 0 {
+		return 0, ErrChannelInUse
+	}
 	// 使用事务 分批删除channel表和abilities表
 	tx := DB.Begin()
 	if tx.Error != nil {
@@ -695,6 +713,11 @@ func (channel *Channel) UpdateBalance(balance float64) {
 }
 
 func (channel *Channel) Delete() error {
+	if count, err := CountNonTerminalTasksByChannelIDs([]int{channel.Id}); err != nil {
+		return err
+	} else if count > 0 {
+		return ErrChannelInUse
+	}
 	var err error
 	err = DB.Delete(channel).Error
 	if err != nil {
@@ -706,6 +729,30 @@ func (channel *Channel) Delete() error {
 }
 
 var channelStatusLock sync.Mutex
+
+// ErrChannelInUse is returned when a channel cannot be deleted because a
+// non-terminal task still needs its frozen routing and polling path.
+var ErrChannelInUse = errors.New("channel is referenced by a non-terminal task")
+
+// CountNonTerminalTasksByChannelIDs reports how many tasks in non-terminal
+// states still belong to the given channels. Deleting a channel would leave
+// those tasks without a polling owner, a plugin binding, or a credential
+// reference, so every delete entry point must check this first.
+func CountNonTerminalTasksByChannelIDs(ids []int) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	// Some legacy test fixtures migrate only channel tables. The production
+	// startup migration always creates tasks, so this guard is a no-op there.
+	if !DB.Migrator().HasTable(&Task{}) {
+		return 0, nil
+	}
+	var count int64
+	err := DB.Model(&Task{}).
+		Where("channel_id IN ? AND status NOT IN ?", ids, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
+		Count(&count).Error
+	return count, err
+}
 
 // channelPollingLocks stores locks for each channel.id to ensure thread-safe polling
 var channelPollingLocks sync.Map
@@ -1116,7 +1163,15 @@ func EditChannelByTagWithImageRevision(tag string, newTag *string, modelMapping 
 				if err := validateRevisionSettings(revision.Settings); err != nil {
 					return err
 				}
-				if _, err := createChannelRevisionInTx(tx, *revision); err != nil {
+				created, err := createChannelRevisionInTx(tx, *revision)
+				if err != nil {
+					return err
+				}
+				// A Task Plugin channel routes new submissions through its
+				// current revision pointer. Leaving it on the previous revision
+				// would make the tag edit invisible to new tasks while old
+				// tasks keep their own frozen snapshot.
+				if err := setTaskChannelRevision(tx, &channel, created); err != nil {
 					return err
 				}
 			}
@@ -1157,6 +1212,22 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 }
 
 func DeleteDisabledChannel() (int64, error) {
+	var ids []int
+	if err := DB.Model(&Channel{}).
+		Where("status = ? OR status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if err := lockImageChannelRevisionFence(DB, id); err != nil {
+			return 0, err
+		}
+	}
+	if count, err := CountNonTerminalTasksByChannelIDs(ids); err != nil {
+		return 0, err
+	} else if count > 0 {
+		return 0, ErrChannelInUse
+	}
 	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
 	if result.Error == nil {
 		BumpSyncTopic(SyncTopicChannels)

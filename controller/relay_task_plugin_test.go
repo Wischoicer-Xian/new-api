@@ -186,6 +186,127 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	assert.False(t, c.Writer.Written())
 }
 
+// A replay of an accepted intent returns the original task without touching
+// the upstream or the billing session again.
+func TestExecuteTaskSubmissionIdempotentReplaySkipsUpstreamAndRefund(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin")}, nil
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "replay-key")
+	outcome, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	assert.Equal(t, 1, calls)
+	firstEvents := append([]string(nil), events...)
+
+	// Second request: fresh billing session, same key and body.
+	events = nil
+	billing2 := &taskSubmissionTestBilling{events: &events}
+	info2 := taskSubmissionRelayInfo(billing2)
+	info2.Action = "submit"
+	c2 := taskSubmissionTestContext()
+	c2.Request.Header.Set("Idempotency-Key", "replay-key")
+	outcome2, taskErr := executeTaskSubmissionWith(c2, info2, submit)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome2)
+	assert.Equal(t, 1, calls, "replay must not submit to upstream again")
+	assert.Equal(t, "task_public", outcome2.Task.TaskID)
+	assert.Zero(t, billing2.refunds, "replay never reserved quota, nothing to refund")
+	assert.Empty(t, events, "replay must not reserve, insert or settle")
+	_ = firstEvents
+}
+
+// The same key carrying a different body is a client error, never a second
+// provider request.
+func TestExecuteTaskSubmissionIdempotencyConflictRejectsDifferentBody(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin")}, nil
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "conflict-key")
+	_, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.Nil(t, taskErr)
+	assert.Equal(t, 1, calls)
+
+	c2 := taskSubmissionTestContext()
+	c2.Request = httptest.NewRequest(http.MethodPost, "/plugin/submit", strings.NewReader(`{"prompt":"different"}`))
+	c2.Request.Header.Set("Idempotency-Key", "conflict-key")
+	info2 := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info2.Action = "submit"
+	_, taskErr = executeTaskSubmissionWith(c2, info2, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "idempotency_conflict", taskErr.Code)
+	assert.Equal(t, 1, calls, "conflict must not submit to upstream")
+}
+
+// An intent whose submit may have reached the provider is recorded as unknown;
+// a replay with the same key must stay blocked instead of creating a second
+// billable task.
+func TestExecuteTaskSubmissionUnknownOutcomeBlocksReplay(t *testing.T) {
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	events := make([]string, 0, 4)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	billing := &taskSubmissionTestBilling{events: &events}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(billing)
+	info.Action = "submit"
+
+	calls := 0
+	submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		calls++
+		return nil, &dto.TaskError{Code: "upstream_timeout", Message: "timeout", StatusCode: http.StatusGatewayTimeout, LocalError: false}
+	}
+
+	c.Request.Header.Set("Idempotency-Key", "unknown-key")
+	_, taskErr := executeTaskSubmissionWith(c, info, submit)
+	require.NotNil(t, taskErr)
+	assert.GreaterOrEqual(t, calls, 1)
+
+	var stored model.TaskSubmitIntent
+	require.NoError(t, database.Where("idempotency_key = ?", "unknown-key").First(&stored).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateUnknown, stored.State)
+
+	c2 := taskSubmissionTestContext()
+	c2.Request.Header.Set("Idempotency-Key", "unknown-key")
+	info2 := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info2.Action = "submit"
+	calls = 0
+	_, taskErr = executeTaskSubmissionWith(c2, info2, submit)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "idempotency_pending", taskErr.Code)
+	assert.Zero(t, calls, "unknown outcome must block automatic resubmission")
+}
+
 func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, true, &events)
@@ -655,6 +776,15 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
 	c := taskSubmissionTestContext()
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}, 3))
+}
+
+// A submit request that reached the transport may have been billed even when
+// its reply never arrived, so an unset NoRetry must not replay the attempt.
+func TestAttemptedSubmitNeverRetries(t *testing.T) {
+	c := taskSubmissionTestContext()
+	c.Set(pluginruntime.ContextKeySubmitAttempted, true)
+	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"},
+		decideTaskRetry(c, &dto.TaskError{StatusCode: http.StatusBadGateway}, 3))
 }
 
 // Local task rejections carry a message but no cause; the response and the

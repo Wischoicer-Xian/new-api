@@ -24,6 +24,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(imageTaskProcessorHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(taskArtifactCleanupHandler{})
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks
@@ -41,6 +42,30 @@ func (systemTaskCleanupHandler) NewPayload() any { return nil }
 func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	days := max(operation_setting.GetSystemTaskSetting().RetentionDays, 1)
 	deleted, err := model.DeleteFinishedSystemTasks(ctx, common.GetTimestamp()-int64(days)*24*60*60)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
+}
+
+// taskArtifactCleanupHandler deletes, once a day, the stored artifacts of
+// terminal tasks older than the configured retention. Artifact bytes are the
+// largest rows this subsystem owns, so unbounded retention would turn the
+// database into an object store.
+type taskArtifactCleanupHandler struct{}
+
+func (taskArtifactCleanupHandler) Type() string { return model.SystemTaskTypeArtifactCleanup }
+
+func (taskArtifactCleanupHandler) Enabled() bool { return true }
+
+func (taskArtifactCleanupHandler) Interval() time.Duration { return 24 * time.Hour }
+
+func (taskArtifactCleanupHandler) NewPayload() any { return nil }
+
+func (taskArtifactCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	days := max(operation_setting.GetSystemTaskSetting().RetentionDays, 1)
+	deleted, err := model.DeleteExpiredTaskArtifacts(ctx, common.GetTimestamp()-int64(days)*24*60*60)
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {
 		status = model.SystemTaskStatusFailed

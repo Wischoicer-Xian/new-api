@@ -3,9 +3,12 @@ package model
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -80,6 +83,130 @@ func TestInsertChannelWithImageRevision_NilBuilderSkipsRevision(t *testing.T) {
 	require.NoError(t, InsertChannelWithImageRevision(&ch, nil))
 	require.NotZero(t, ch.Id)
 	assert.Equal(t, countRevisions(t, ch.Id), int64(0))
+}
+
+func TestTaskPluginRevisionReferencesImmutableTransport(t *testing.T) {
+	truncateChannelRevisions(t)
+	baseURL := "https://img-api.apinebula.cc"
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Name: "plugin-revision", Key: "test-key", BaseURL: &baseURL, Models: "apinebula-gpt-image-2.6"}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "test-plugin", Proxy: "http://proxy.example:8080"})
+	require.NoError(t, DB.Create(&channel).Error)
+	builder := func(ch *Channel) (*ChannelRevisionCreate, error) {
+		input, err := ch.BuildImageChannelRevision("task-plugin/v1")
+		if err != nil {
+			return nil, err
+		}
+		return &input, nil
+	}
+	require.NoError(t, UpdateChannelWithImageRevision(&channel, nil, builder))
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	require.NotZero(t, stored.TaskChannelRevisionID)
+	revision, err := GetChannelRevisionByID(stored.TaskChannelRevisionID)
+	require.NoError(t, err)
+	assert.Equal(t, baseURL, revision.Endpoint)
+	assert.Equal(t, "http://proxy.example:8080", revision.Proxy)
+	assert.NotContains(t, string(revision.Settings), "test-key")
+
+	channel.BaseURL = func() *string { value := "https://new.example"; return &value }()
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "test-plugin"})
+	require.NoError(t, UpdateChannelWithImageRevision(&channel, nil, builder))
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	newRevision, err := GetChannelRevisionByID(stored.TaskChannelRevisionID)
+	require.NoError(t, err)
+	assert.NotEqual(t, revision.ID, newRevision.ID)
+	oldRevision, err := GetChannelRevisionByID(revision.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "http://proxy.example:8080", oldRevision.Proxy)
+}
+
+func TestTaskPluginTagEditAdvancesCurrentRevisionPointer(t *testing.T) {
+	truncateChannelRevisions(t)
+	channel := Channel{
+		Type: constant.ChannelTypeTaskPlugin, Name: "plugin-tag-edit", Key: "test-key",
+		Models: "apinebula-gpt-image-2.6", Tag: func() *string { value := "wis964-tag"; return &value }(),
+	}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "test-plugin"})
+	require.NoError(t, DB.Create(&channel).Error)
+	builder := func(ch *Channel) (*ChannelRevisionCreate, error) {
+		input, err := ch.BuildImageChannelRevision("task-plugin/v1")
+		if err != nil {
+			return nil, err
+		}
+		return &input, nil
+	}
+	require.NoError(t, UpdateChannelWithImageRevision(&channel, nil, builder))
+	var before Channel
+	require.NoError(t, DB.First(&before, channel.Id).Error)
+
+	mapping := `{"apinebula-gpt-image-2.6":"gpt-image-2.6"}`
+	require.NoError(t, EditChannelByTagWithImageRevision("wis964-tag", nil, &mapping, nil, nil, nil, nil, nil, nil, builder))
+
+	var after Channel
+	require.NoError(t, DB.First(&after, channel.Id).Error)
+	assert.NotEqual(t, before.TaskChannelRevisionID, after.TaskChannelRevisionID,
+		"the tag edit must move the current revision pointer so new submissions use the new mapping")
+	var oldRevision ChannelRevision
+	require.NoError(t, DB.First(&oldRevision, before.TaskChannelRevisionID).Error)
+	assert.NotContains(t, string(oldRevision.Settings), "gpt-image-2.6",
+		"the old revision keeps the mapping that in-flight tasks were accepted with")
+}
+
+func TestTaskInsertAndRevisionDeleteAreSerialized(t *testing.T) {
+	useConcurrentSQLiteDB(t, "task_revision_delete_race", &Channel{}, &ChannelRevision{}, &Task{}, &ImageTaskExecution{})
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "task-revision-race"}
+	require.NoError(t, DB.Create(&channel).Error)
+	revision, err := CreateChannelRevision(ChannelRevisionCreate{
+		ChannelID: channel.Id, Endpoint: "https://example.com", CredentialRef: "channel:" + string(rune('0'+channel.Id%10)), AdapterVersion: "task-plugin/v1",
+	})
+	require.NoError(t, err)
+	task := &Task{
+		TaskID: "task_revision_race", Platform: "apinebula-connect", UserId: 1, ChannelId: channel.Id,
+		Status: TaskStatusQueued, SubmitTime: 1, Action: "generate",
+		PrivateData: TaskPrivateData{ChannelRevisionID: revision.ID, UpstreamTaskID: "upstream-1"},
+	}
+
+	start := make(chan struct{})
+	var insertErr, deleteErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		insertErr = task.Insert()
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		deleteErr = DeleteChannelRevision(revision.ID)
+	}()
+	close(start)
+	wg.Wait()
+
+	if insertErr == nil {
+		require.ErrorIs(t, deleteErr, ErrChannelRevisionInUse)
+		return
+	}
+	require.NoError(t, deleteErr)
+}
+
+func TestChannelDeleteBlocksOnNonTerminalTask(t *testing.T) {
+	truncateChannelRevisions(t)
+	channel := Channel{Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "channel-delete-guard"}
+	require.NoError(t, DB.Create(&channel).Error)
+	task := &Task{
+		TaskID: "task_channel_delete_guard", Platform: "apinebula-connect", UserId: 1, ChannelId: channel.Id,
+		Status: TaskStatusQueued, SubmitTime: 1, Action: "generate",
+	}
+	require.NoError(t, DB.Create(task).Error)
+
+	err := channel.Delete()
+	require.ErrorIs(t, err, ErrChannelInUse)
+	_, err = BatchDeleteChannels([]int{channel.Id})
+	require.ErrorIs(t, err, ErrChannelInUse)
+
+	require.NoError(t, DB.Model(task).Update("status", TaskStatusSuccess).Error)
+	require.NoError(t, channel.Delete())
 }
 
 func TestInsertChannelWithImageRevision_BuilderErrorRollsBackSave(t *testing.T) {

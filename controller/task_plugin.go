@@ -636,8 +636,12 @@ func DeleteTaskPluginVersion(c *gin.Context) {
 			common.ApiError(c, usageErr)
 			return
 		}
-		if (len(channels) > 0 || inFlight > 0) && c.Query("force") != "true" {
+		if len(channels) > 0 && c.Query("force") != "true" {
 			c.JSON(200, gin.H{"success": false, "message": "task plugin is still in use", "data": gin.H{"channels": channels, "in_flight_count": inFlight}})
+			return
+		}
+		if inFlight > 0 {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "message": "task plugin still has non-terminal tasks; drain them before deletion", "data": gin.H{"in_flight_count": inFlight}})
 			return
 		}
 	}
@@ -730,7 +734,14 @@ func SetTaskPluginStatus(c *gin.Context) {
 		}
 		cascade := c.Query("cascade") == "true"
 		force := c.Query("force") == "true"
-		if (len(channels) > 0 && !cascade) || (inFlight > 0 && !force) {
+		if inFlight > 0 {
+			// A disabled plugin cannot poll or serve artifacts for the tasks
+			// it accepted. Force only bypasses channel-binding cleanup, never
+			// the in-flight task guard.
+			c.JSON(http.StatusConflict, gin.H{"success": false, "message": "task plugin still has non-terminal tasks; drain them before disabling", "data": gin.H{"channels": channels, "in_flight_count": inFlight}})
+			return
+		}
+		if len(channels) > 0 && !cascade && !force {
 			c.JSON(200, gin.H{"success": false, "message": "task plugin is still in use", "data": gin.H{"channels": channels, "in_flight_count": inFlight}})
 			return
 		}
