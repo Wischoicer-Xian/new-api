@@ -1990,3 +1990,25 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 		})
 	}
 }
+
+// PR-B 回归：受限子 Key 的异步任务终态只退不追，RecalculateTaskQuota 不把余额扣成负数。
+func TestRecalculateTaskQuota_StrictCapOnlyRefunds(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+	const userID, tokenID, channelID = 990, 990, 990
+	const preConsumed, actualQuota = 80, 130
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-task-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+
+	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("strict cap overrun"))
+
+	assert.Equal(t, 20, getTokenRemainQuota(t, tokenID), "不得追扣 50")
+	assert.Equal(t, preConsumed, getTokenUsedQuota(t, tokenID))
+	assert.Equal(t, preConsumed, task.Quota)
+}

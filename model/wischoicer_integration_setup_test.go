@@ -263,7 +263,7 @@ func closeSilently(db *gorm.DB) {
 // aggregate funding matrix: token deduction + funding source choice requires these
 // tables on every database. The default subscription_first path queries
 // user_subscriptions, so the integration DB must migrate these for the concurrency matrix.
-// TokenQuotaAdjustment 是令牌幂等调额流水，随 Token 一起建。
+// TokenQuotaAdjustment 是令牌幂等调额流水，TokenQuotaHold 是在途预占，随 Token 一起建。
 var wischoicerIntegrationModels = []any{
 	&User{},
 	&TopUp{},
@@ -276,6 +276,7 @@ var wischoicerIntegrationModels = []any{
 	&Task{},
 	&Token{},
 	&TokenQuotaAdjustment{},
+	&TokenQuotaHold{},
 	&Log{},
 	&UserSubscription{},
 	&SubscriptionPlan{},

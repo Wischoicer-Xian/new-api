@@ -122,6 +122,17 @@ func EnsureToken(req EnsureTokenRequest) (*EnsureTokenResult, error) {
 				existing.ModelLimitsEnabled != req.ModelLimitsEnabled || existing.ModelLimits != req.ModelLimits {
 				return ErrTokenEnsureConflict
 			}
+			if !existing.StrictQuotaCap {
+				// 存量同名 ensure Key 幂等升级；写前清缓存，避免旧元数据留在 Redis。
+				if err := invalidateTokenCacheForMutation(existing.Key); err != nil {
+					return err
+				}
+				if err := tx.Model(&Token{}).Where("id = ?", existing.Id).
+					Update("strict_quota_cap", true).Error; err != nil {
+					return err
+				}
+				existing.StrictQuotaCap = true
+			}
 			result = EnsureTokenResult{Token: existing}
 			return nil
 		}
@@ -150,6 +161,7 @@ func EnsureToken(req EnsureTokenRequest) (*EnsureTokenResult, error) {
 			ExpiredTime:        -1,
 			ModelLimitsEnabled: req.ModelLimitsEnabled,
 			ModelLimits:        req.ModelLimits,
+			StrictQuotaCap:     true,
 		}
 		if err := tx.Create(&token).Error; err != nil {
 			return err

@@ -34,6 +34,7 @@ type BillingSession struct {
 	extraReserved    int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool // 是否命中信任额度旁路
 	fundingSettled   bool // funding.Settle 已成功，资金来源已提交
+	settleQuota      int  // 本次实际消费，受限子 Key 结算时从已释放的 hold 里扣回
 	settled          bool // Settle 全部完成（资金 + 令牌）
 	refunded         bool // Refund 已调用
 	mu               sync.Mutex
@@ -47,6 +48,29 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	defer s.mu.Unlock()
 	if s.settled {
 		return nil
+	}
+	// 受限子 Key 已按最大可能费用全额预扣：终态只退不追，绝不扣成负余额。
+	if s.relayInfo.StrictQuotaHoldID != "" {
+		s.settleQuota = actualQuota
+		_, _, err := model.ReleaseTokenQuotaHold(s.relayInfo.StrictQuotaHoldID, model.TokenQuotaHoldReleasedBySettle)
+		if err != nil {
+			common.SysError("failed to settle token quota hold: " + err.Error())
+		}
+		if s.tokenConsumed > 0 && s.preConsumedQuota > 0 {
+			// hold 已退还全部在途额度；只扣实际消费（不会超过预扣），差额留在子 Key。
+			charge := min(s.preConsumedQuota, s.settleQuota)
+			if err := model.AdjustTokenQuotaForStrictCap(s.relayInfo.TokenId, charge); err != nil {
+				common.SysError("failed to charge strict token cap: " + err.Error())
+			}
+			s.tokenConsumed = 0
+		}
+		s.settled = true
+		return nil
+	}
+	if s.relayInfo.TokenStrictQuotaCap && actualQuota > s.preConsumedQuota {
+		logger.LogWarn(nil, fmt.Sprintf("strict token quota cap: settle %d exceeds reserve %d, tokenId=%d userId=%d",
+			actualQuota, s.preConsumedQuota, s.relayInfo.TokenId, s.relayInfo.UserId))
+		actualQuota = s.preConsumedQuota
 	}
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
@@ -92,6 +116,13 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	s.refunded = true
 	s.mu.Unlock()
 
+	if s.relayInfo.StrictQuotaHoldID != "" {
+		_, _, err := model.ReleaseTokenQuotaHold(s.relayInfo.StrictQuotaHoldID, model.TokenQuotaHoldReleasedByRefund)
+		if err != nil {
+			common.SysError("failed to refund token quota hold: " + err.Error())
+		}
+		return
+	}
 	logger.LogInfo(c, fmt.Sprintf("用户 %d 请求失败, 返还预扣费（token_quota=%s, funding=%s）",
 		s.relayInfo.UserId,
 		logger.FormatQuota(s.tokenConsumed),
@@ -329,7 +360,7 @@ func (s *BillingSession) reserveToken(delta int) error {
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume {
+	if s.relayInfo.ForcePreConsume || s.relayInfo.TokenStrictQuotaCap {
 		return false
 	}
 

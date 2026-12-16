@@ -1176,3 +1176,41 @@ func TestSamePriceCacheReadsRemainInInput(t *testing.T) {
 		})
 	}
 }
+
+// PR-B 回归：受限子 Key「预扣 80、结算 130」不再打成负余额；非受限 Key 保持旧行为。
+func TestBillingSessionSettle_StrictCapOnlyRefunds(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	seedUser(t, 901, 500_000)
+	for _, tc := range []struct {
+		name       string
+		strict     bool
+		wantRemain int
+	}{
+		{"strict key", true, 20},
+		{"plain key", false, -30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := &model.Token{
+				UserId: 901, Key: "settle-" + tc.name, Status: common.TokenStatusEnabled,
+				RemainQuota: 20, StrictQuotaCap: tc.strict, // 预扣 80 后的余额
+			}
+			require.NoError(t, model.DB.Create(token).Error)
+			session := &BillingSession{
+				relayInfo: &relaycommon.RelayInfo{
+					UserId: 901, TokenId: token.Id, TokenKey: token.Key,
+					TokenStrictQuotaCap: tc.strict,
+				},
+				funding:          &WalletFunding{userId: 901, consumed: 80},
+				preConsumedQuota: 80,
+				tokenConsumed:    80,
+			}
+			require.NoError(t, session.Settle(130))
+			var remain int
+			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", token.Id).
+				Pluck("remain_quota", &remain).Error)
+			assert.Equal(t, tc.wantRemain, remain)
+		})
+	}
+}

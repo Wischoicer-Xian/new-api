@@ -352,7 +352,9 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		BillingStage: common.WischoicerStageRefund,
 	})
 
-	// 5. 资金退款完成后再清除持久化标记。
+	// 5. 释放受限子 Key 的在途预占，避免重复退款与永久占额。
+	releaseStrictTaskHold(task, model.TokenQuotaHoldReleasedByRefund, quota)
+	// 6. 资金退款完成后再清除持久化标记。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
 	if err := task.UpdateQuota(); err != nil {
@@ -370,6 +372,12 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		return
 	}
 	preConsumedQuota := task.Quota
+	// 受限子 Key 已按最大可能费用全额预扣：终态只退不追，禁止把余额扣成负数。
+	if model.TokenHasStrictQuotaCap(task.PrivateData.TokenId) && actualQuota > preConsumedQuota {
+		logger.LogWarn(ctx, fmt.Sprintf("strict token quota cap: task %s actual %d exceeds reserve %d, tokenId=%d",
+			task.TaskID, actualQuota, preConsumedQuota, task.PrivateData.TokenId))
+		actualQuota = preConsumedQuota
+	}
 	quotaDelta := actualQuota - preConsumedQuota
 
 	if quotaDelta == 0 {
@@ -400,6 +408,8 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
 	}
 
+	// 受限子 Key 的终态只退不追：释放 hold 后按实际消费扣回，差额留在子 Key。
+	releaseStrictTaskHold(task, model.TokenQuotaHoldReleasedBySettle, actualQuota)
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量，不能再次增加请求次数。
 	model.UpdateUserUsedQuota(task.UserId, quotaDelta)
 	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
@@ -506,4 +516,29 @@ func EvaluateTaskCompletionUsage(snap *billingexpr.BillingSnapshot, facts map[st
 		err = fmt.Errorf("task completion expression produced an invalid cost")
 	}
 	return result, usage, err
+}
+
+// releaseStrictTaskHold 释放异步任务的在途预占；成功时按实际消费扣回，
+// 不重复扣子 Key，也不让终态追扣把余额打成负数。
+func releaseStrictTaskHold(task *model.Task, reason string, charge int) {
+	if task == nil || !model.TokenHasStrictQuotaCap(task.PrivateData.TokenId) {
+		return
+	}
+	holdID := task.TaskID
+	if holdID == "" {
+		holdID = task.PrivateData.SubmitRequestId
+	}
+	if holdID == "" {
+		return
+	}
+	quota, released, err := model.ReleaseTokenQuotaHold(holdID, reason)
+	if err != nil || !released {
+		return
+	}
+	if charge <= 0 {
+		return
+	}
+	if err := model.AdjustTokenQuotaForStrictCap(task.PrivateData.TokenId, min(charge, quota)); err != nil {
+		logger.LogWarn(nil, "failed to charge strict token quota hold: "+err.Error())
+	}
 }

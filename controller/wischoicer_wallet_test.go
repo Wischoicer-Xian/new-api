@@ -318,7 +318,7 @@ func setupWalletMachineTestDB(t *testing.T) *gorm.DB {
 	dbFile := filepath.Join(t.TempDir(), "wallet-machine.db")
 	db, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.WischoicerRechargeCredit{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.TokenQuotaHold{}, &model.WischoicerRechargeCredit{}))
 	db.Exec("PRAGMA busy_timeout = 5000")
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
@@ -911,4 +911,71 @@ func TestGetTokenUsageSummary_ReturnsNetConsumptionOnlyForOwnToken(t *testing.T)
 		"", GetTokenUsageSummary)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
 	assert.Equal(t, "USAGE_LOGS_DISABLED", decodeWalletBody(t, w)["code"])
+}
+
+// 在途预占只读查询：平铺信封、camelCase、停用/软删仍可查、越权被拒、无明文 Key。
+func TestGetTokenInFlight_ReturnsOnlyOwnActiveHolds(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TokenQuotaHold{}))
+	own := model.Token{UserId: 42, Name: "hold-own", Key: "{{SECRET_p9pml54x}}", Status: common.TokenStatusEnabled}
+	other := model.Token{UserId: 43, Name: "hold-other", Key: "{{SECRET_zv9cdwbd}}", Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&own).Error)
+	require.NoError(t, db.Create(&other).Error)
+	for _, hold := range []*model.TokenQuotaHold{
+		{HoldID: "hold:one", UserId: 42, TokenId: own.Id, Quota: 30, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusActive, ReservedAt: 100},
+		{HoldID: "hold:two", UserId: 42, TokenId: own.Id, Quota: 20, Source: model.TokenQuotaHoldSourceTask, Status: model.TokenQuotaHoldStatusActive, ReservedAt: 101},
+		{HoldID: "hold:done", UserId: 42, TokenId: own.Id, Quota: 999, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusReleased, ReservedAt: 99, ReleasedAt: 102, ReleasedBy: model.TokenQuotaHoldReleasedBySettle},
+		{HoldID: "hold:foreign", UserId: 43, TokenId: other.Id, Quota: 700, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusActive, ReservedAt: 100},
+	} {
+		require.NoError(t, db.Create(hold).Error)
+	}
+	caller := machineCaller
+	caller.params = map[string]string{"id": strconv.Itoa(own.Id)}
+	w := callWalletMachine(t, caller, "GET", fmt.Sprintf("/api/token/%d/in-flight", own.Id), "", GetTokenInFlight)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	body := decodeWalletBody(t, w)
+	assert.NotContains(t, body, "success")
+	assert.NotContains(t, body, "data")
+	assert.Equal(t, float64(own.Id), body["tokenId"])
+	assert.Equal(t, float64(50), body["inFlightQuota"])
+	assert.Equal(t, float64(2), body["activeCount"])
+	items, ok := body["items"].([]any)
+	require.True(t, ok)
+	require.Len(t, items, 2)
+	first, ok := items[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "hold:one", first["holdId"])
+	assert.Equal(t, model.TokenQuotaHoldSourceSync, first["source"])
+	assert.Equal(t, float64(30), first["quota"])
+	assert.Equal(t, float64(100), first["reservedAt"])
+	assert.Equal(t, model.TokenQuotaHoldStatusActive, first["status"])
+	assert.NotContains(t, w.Body.String(), "{{SECRET_p9pml54x}}")
+
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", own.Id).Update("status", common.TokenStatusDisabled).Error)
+	require.NoError(t, db.Delete(&own).Error)
+	w = callWalletMachine(t, caller, "GET", fmt.Sprintf("/api/token/%d/in-flight", own.Id), "", GetTokenInFlight)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, float64(50), decodeWalletBody(t, w)["inFlightQuota"])
+
+	foreign := caller
+	foreign.params = map[string]string{"id": strconv.Itoa(other.Id)}
+	foreignUser := caller
+	foreignUser.userID = 43
+	badID := caller
+	badID.params = map[string]string{"id": "abc"}
+	for name, tc := range map[string]struct {
+		caller walletMachineCaller
+		status int
+		code   string
+	}{
+		"foreign token":     {foreign, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"other user's view": {foreignUser, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"bad id":            {badID, http.StatusBadRequest, "INVALID_ARGUMENT"},
+	} {
+		w := callWalletMachine(t, tc.caller, "GET", "/api/token/"+tc.caller.params["id"]+"/in-flight", "", GetTokenInFlight)
+		require.Equal(t, tc.status, w.Code, "%s: %s", name, w.Body.String())
+		assert.Equal(t, tc.code, decodeWalletBody(t, w)["code"], name)
+	}
+	w = callWalletMachine(t, walletMachineCaller{}, "GET", "/api/token/1/in-flight", "", GetTokenInFlight)
+	assert.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
 }

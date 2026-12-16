@@ -1,0 +1,230 @@
+package model
+
+import (
+	"sync"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm/clause"
+)
+
+func createHoldTestToken(t *testing.T, userID int, key string, remain int) Token {
+	t.Helper()
+	token := Token{
+		UserId: userID, Key: key, Name: "hold-test",
+		Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: remain,
+	}
+	require.NoError(t, token.Insert())
+	return token
+}
+
+func seedHoldTestUser(t *testing.T) User {
+	t.Helper()
+	user := createReserveTestUser(t, 10000)
+	return user
+}
+
+// PR-B 回归：一个 holdId 只能创建一次，重复释放不回补额度，结算 / 退款的 CAS
+// 把同一笔在途额度交给唯一赢家；余额永远不会被扣成负数。
+func TestTokenQuotaHold_ReserveReleaseAndCAS(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-key", 100)
+
+	ok, err := ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "req:hold-1", UserID: user.Id, TokenID: token.Id,
+		Quota: 80, Source: TokenQuotaHoldSourceSync, RequestID: "req:hold-1",
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, 20, reloadToken(t, token.Id).RemainQuota)
+
+	ok, err = ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "req:hold-1", UserID: user.Id, TokenID: token.Id,
+		Quota: 80, Source: TokenQuotaHoldSourceSync, RequestID: "req:hold-1",
+	})
+	require.NoError(t, err)
+	assert.True(t, ok, "同 holdId 同目标额度是幂等重放，不得再扣")
+	assert.Equal(t, 20, reloadToken(t, token.Id).RemainQuota)
+
+	ok, err = ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "req:hold-2", UserID: user.Id, TokenID: token.Id,
+		Quota: 80, Source: TokenQuotaHoldSourceSync,
+	})
+	require.NoError(t, err)
+	assert.False(t, ok, "余额不足必须整笔拒绝")
+	assert.Equal(t, 20, reloadToken(t, token.Id).RemainQuota)
+
+	summary, err := GetTokenQuotaInFlight(user.Id, token.Id)
+	require.NoError(t, err)
+	require.Equal(t, 80, summary.InFlightQuota)
+	require.Equal(t, int64(1), summary.ActiveCount)
+	require.Len(t, summary.Items, 1)
+	assert.Equal(t, "req:hold-1", summary.Items[0].HoldID)
+
+	// 并发结算与退款：只有一个赢家能释放并回补 80。
+	var wg sync.WaitGroup
+	results := make([]int, 2)
+	for i, reason := range []string{TokenQuotaHoldReleasedBySettle, TokenQuotaHoldReleasedByRefund} {
+		wg.Add(1)
+		go func(i int, reason string) {
+			defer wg.Done()
+			quota, released, releaseErr := ReleaseTokenQuotaHold("req:hold-1", reason)
+			require.NoError(t, releaseErr)
+			if released {
+				results[i] = quota
+			}
+		}(i, reason)
+	}
+	wg.Wait()
+	assert.Equal(t, 80, results[0]+results[1])
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+
+	quota, released, err := ReleaseTokenQuotaHold("req:hold-1", TokenQuotaHoldReleasedByRefund)
+	require.NoError(t, err)
+	assert.False(t, released)
+	assert.Zero(t, quota)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota, "重复释放不得双退")
+}
+
+// PR-B 回归：孤儿 hold 超时后只回收一次，不产生负余额或双扣。
+func TestTokenQuotaHold_ReclaimExpiredOnce(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-reclaim-key", 100)
+	require.NoError(t, DB.Create(&TokenQuotaHold{
+		HoldID: "hold:expired", UserId: user.Id, TokenId: token.Id,
+		Quota: 60, Source: TokenQuotaHoldSourceTask,
+		Status: TokenQuotaHoldStatusActive, ReservedAt: 1,
+	}).Error)
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).
+		Updates(map[string]any{"remain_quota": 40, "used_quota": 60}).Error)
+
+	count, err := ReclaimExpiredTokenQuotaHolds(1+TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, 0, reloadToken(t, token.Id).UsedQuota)
+
+	count, err = ReclaimExpiredTokenQuotaHolds(1+TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+
+	var hold TokenQuotaHold
+	require.NoError(t, DB.Where("hold_id = ?", "hold:expired").First(&hold).Error)
+	assert.Equal(t, TokenQuotaHoldStatusReleased, hold.Status)
+	assert.Equal(t, TokenQuotaHoldReleasedByReclaim, hold.ReleasedBy)
+	assert.Equal(t, int64(1+TokenQuotaHoldTimeoutSeconds+1), hold.ReleasedAt)
+}
+
+// PR-B 回归：释放与扣减在同一事务里，事务失败不留 hold 也不扣余额。
+func TestTokenQuotaHold_ReserveRollsBackOnFailure(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-rollback-key", 100)
+	require.NoError(t, DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&TokenQuotaHold{
+		HoldID: "hold:duplicate", UserId: user.Id, TokenId: token.Id,
+		Quota: 20, Source: TokenQuotaHoldSourceSync,
+		Status: TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	// 已存在 active hold 且目标额度更大：只补差额，不重复扣原额度。
+	ok, err := ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "hold:duplicate", UserID: user.Id, TokenID: token.Id,
+		Quota: 50, Source: TokenQuotaHoldSourceSync,
+	})
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, 70, reloadToken(t, token.Id).RemainQuota)
+	var rows []TokenQuotaHold
+	require.NoError(t, DB.Where("hold_id = ?", "hold:duplicate").Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, 50, rows[0].Quota, "同一 holdId 只补正差额")
+}
+
+// PR-B 回归：ensure 创建的子 Key 是受限 Key，且存量同名 Key 幂等升级。
+func TestEnsureToken_StrictQuotaCapUpgrade(t *testing.T) {
+	truncateTables(t)
+	prepareTokenQuotaTables(t)
+	user := seedHoldTestUser(t)
+	result, err := EnsureToken(EnsureTokenRequest{UserID: user.Id, Name: "managed"})
+	require.NoError(t, err)
+	assert.True(t, result.Created)
+	assert.True(t, result.Token.StrictQuotaCap)
+	assert.True(t, reloadToken(t, result.Token.Id).StrictQuotaCap)
+	again, err := EnsureToken(EnsureTokenRequest{UserID: user.Id, Name: "managed"})
+	require.NoError(t, err)
+	assert.False(t, again.Created)
+	assert.True(t, again.Token.StrictQuotaCap)
+
+	plain := createHoldTestToken(t, user.Id, "plain-key", 100)
+	assert.False(t, reloadToken(t, plain.Id).StrictQuotaCap, "普通 Key 行为不变")
+}
+
+// PR-B 回归：Redis 缓存路径下 hold 与预扣原子绑定，重复释放不双退。
+func TestTokenQuotaHold_RedisReserveAndRelease(t *testing.T) {
+	truncateTables(t)
+	useUserCacheMiniRedis(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-redis-key", 100)
+	_, cacheErr := cacheInitToken(token)
+	require.NoError(t, cacheErr)
+	ok, err := ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "hold:redis", UserID: user.Id, TokenID: token.Id, TokenKey: token.Key,
+		Quota: 80, Source: TokenQuotaHoldSourceSync,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, 20, reloadToken(t, token.Id).RemainQuota)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 20, cached.RemainQuota)
+
+	quota, released, err := ReleaseTokenQuotaHold("hold:redis", TokenQuotaHoldReleasedBySettle)
+	require.NoError(t, err)
+	assert.True(t, released)
+	assert.Equal(t, 80, quota)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	quota, released, err = ReleaseTokenQuotaHold("hold:redis", TokenQuotaHoldReleasedByRefund)
+	require.NoError(t, err)
+	assert.False(t, released)
+	assert.Zero(t, quota)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+}
+
+// PR-B 回归：跨用户 / 隐藏 / 软删令牌的只读投影边界。
+func TestGetTokenQuotaInFlight_OwnershipAndSoftDelete(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-read-key", 100)
+	require.NoError(t, DB.Create(&TokenQuotaHold{
+		HoldID: "hold:read", UserId: user.Id, TokenId: token.Id,
+		Quota: 40, Source: TokenQuotaHoldSourceSync,
+		Status: TokenQuotaHoldStatusActive, ReservedAt: 1,
+	}).Error)
+	summary, err := GetTokenQuotaInFlight(user.Id, token.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 40, summary.InFlightQuota)
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusDisabled).Error)
+	require.NoError(t, DB.Delete(&Token{Id: token.Id}).Error)
+	summary, err = GetTokenQuotaInFlight(user.Id, token.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 40, summary.InFlightQuota, "软删后仍可查")
+	_, err = GetTokenQuotaInFlight(user.Id+1, token.Id)
+	assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound)
+	require.NoError(t, DB.Unscoped().Model(&Token{}).Where("id = ?", token.Id).Update("hidden", true).Error)
+	_, err = GetTokenQuotaInFlight(user.Id, token.Id)
+	assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound)
+}

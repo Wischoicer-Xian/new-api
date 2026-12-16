@@ -83,17 +83,21 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
-	TokenId           int
-	TokenKey          string
-	TokenGroup        string
-	UserId            int
-	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
-	UserGroup         string // 用户所在分组
-	TokenUnlimited    bool
-	TokenHidden       bool
-	StartTime         time.Time
-	FirstResponseTime time.Time
-	isFirstResponse   bool
+	TokenId                int
+	TokenKey               string
+	TokenGroup             string
+	UserId                 int
+	UsingGroup             string // 使用的分组，当auto跨分组重试时，会变动
+	UserGroup              string // 用户所在分组
+	TokenUnlimited         bool
+	TokenStrictQuotaCap    bool   // 受限子 Key：单次调用按最大可能费用预扣，终态只退不追
+	StrictTokenRemainQuota int    // 受限子 Key 的剩余余额，按余额反推 max_tokens
+	StrictQuotaHoldID      string // 受限子 Key 在途预占的关联标识
+	strictPromptTokens     int
+	TokenHidden            bool
+	StartTime              time.Time
+	FirstResponseTime      time.Time
+	isFirstResponse        bool
 	//SendLastReasoningResponse bool
 	IsStream               bool
 	IsGeminiBatchEmbedding bool
@@ -650,11 +654,13 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 		OriginModelName: originModelName,
 
-		TokenId:        common.GetContextKeyInt(c, constant.ContextKeyTokenId),
-		TokenKey:       common.GetContextKeyString(c, constant.ContextKeyTokenKey),
-		TokenUnlimited: common.GetContextKeyBool(c, constant.ContextKeyTokenUnlimited),
-		TokenHidden:    common.GetContextKeyBool(c, constant.ContextKeyTokenHidden),
-		TokenGroup:     tokenGroup,
+		TokenId:                common.GetContextKeyInt(c, constant.ContextKeyTokenId),
+		TokenKey:               common.GetContextKeyString(c, constant.ContextKeyTokenKey),
+		TokenUnlimited:         common.GetContextKeyBool(c, constant.ContextKeyTokenUnlimited),
+		TokenStrictQuotaCap:    common.GetContextKeyBool(c, constant.ContextKeyTokenStrictQuotaCap),
+		StrictTokenRemainQuota: c.GetInt("token_quota"),
+		TokenHidden:            common.GetContextKeyBool(c, constant.ContextKeyTokenHidden),
+		TokenGroup:             tokenGroup,
 
 		isFirstResponse: true,
 		RelayMode:       relayconstant.Path2RelayMode(c.Request.URL.Path),
@@ -1345,4 +1351,19 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 		}
 	}
 	return doc.Bytes(), nil
+}
+
+// SetStrictPromptTokens records the counted prompt tokens for the strict cap estimate.
+func (info *RelayInfo) SetStrictPromptTokens(tokens int) {
+	if info != nil {
+		info.strictPromptTokens = tokens
+	}
+}
+
+// GetStrictPromptTokens returns the counted prompt tokens for the strict cap estimate.
+func (info *RelayInfo) GetStrictPromptTokens() int {
+	if info == nil {
+		return 0
+	}
+	return info.strictPromptTokens
 }

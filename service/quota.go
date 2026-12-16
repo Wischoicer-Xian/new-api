@@ -414,6 +414,40 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	if relayInfo.IsPlayground {
 		return nil
 	}
+	if relayInfo.TokenStrictQuotaCap && !relayInfo.TokenUnlimited {
+		holdID := relayInfo.RequestId
+		if holdID == "" {
+			return errors.New("strict token quota cap requires a request id")
+		}
+		source := model.TokenQuotaHoldSourceSync
+		if relayInfo.ForcePreConsume || relayInfo.TaskRelayInfo != nil && relayInfo.PublicTaskID != "" {
+			source = model.TokenQuotaHoldSourceTask
+			if relayInfo.TaskRelayInfo != nil && relayInfo.PublicTaskID != "" {
+				holdID = relayInfo.PublicTaskID
+			}
+		}
+		// 同一 holdId 的累计目标预扣额；ReserveBeforeSubmit 补扣时复用它只补差额。
+		target := quota + relayInfo.FinalPreConsumedQuota
+		reserved, err := model.ReserveTokenQuotaHold(model.ReserveTokenQuotaHoldRequest{
+			HoldID: holdID, UserID: relayInfo.UserId, TokenID: relayInfo.TokenId,
+			TokenKey: relayInfo.TokenKey, Quota: target, Source: source,
+			RequestID: relayInfo.RequestId,
+		})
+		if err != nil {
+			return err
+		}
+		if reserved {
+			relayInfo.StrictQuotaHoldID = holdID
+		}
+		if !reserved {
+			remainQuota := 0
+			if token, tokenErr := model.GetTokenByKey(relayInfo.TokenKey, false); tokenErr == nil && token != nil {
+				remainQuota = token.RemainQuota
+			}
+			return fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(remainQuota), logger.FormatQuota(quota))
+		}
+		return nil
+	}
 	// 原子预扣：检查与扣减在同一操作中完成，并发请求不可能同时通过检查后超扣。
 	reserved, err := model.TryReserveTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota, relayInfo.TokenUnlimited)
 	if err != nil {
