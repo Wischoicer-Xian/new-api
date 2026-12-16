@@ -1,8 +1,10 @@
 package common
 
 import (
+	"encoding/hex"
 	"net/http"
 	"strings"
+	"unicode"
 )
 
 // Wischoicer 业务归因协议（WIS-499 RFC §2）。
@@ -11,6 +13,19 @@ import (
 // header 承载业务归因，new-api 收敛为 logs.other.wischoicer 嵌套对象，并由 new-api 自身
 // 补 schema_version 与 billing_stage。本结构对应 other.wischoicer 中除 billing_stage 外
 // 的全部字段；billing_stage 由日志记录阶段（同步/异步）注入，不持久化在本结构里。
+//
+// 纯企业模型下的两个身份头（wischoicer-workspace#28）：
+//   - X-Wischoicer-Account-Id 是企业 ID（租户边界，资源归属与数据隔离的单位）。
+//   - X-Wischoicer-App-User-Id 是发起操作的登录身份（主账号或成员）。
+//
+// 主账号自己发起时两者相等，成员发起时不等。effective_account_id 必须是企业 ID：
+// ParseWischoicerAttribution 只在企业头非空时给出它；企业头缺失时 AccountID 留空，
+// 由 model.ResolveWischoicerAttribution 确认「付费 Key 属主是托管主账号，且其
+// cloud_id 就是该 app_user_id」之后才回退为 app_user_id，否则整条归因拒绝落库。
+// 成员的登录 ID 在任何情况下都不得被记成企业 ID。
+//
+// 主账号确认时先归一 X-Wischoicer-App-User-Id 再与 cloud_id 比较（见
+// NormalizeWischoicerAppUserID）：回写方是 CW 还是网关不改变判定。
 //
 // 铁律（RFC §2.3）：聚合主键是 biz_task_id + feature_code；feature/operation 的 code 才是
 // 事实源，name 仅为展示快照；禁止记录 prompt / 签名 URL / 图片 URL / 敏感输入。
@@ -26,9 +41,11 @@ type WischoicerAttribution struct {
 	BizTaskID        string `json:"biz_task_id"`
 	BizTaskTitle     string `json:"biz_task_title,omitempty"`
 	SubTaskID        string `json:"sub_task_id,omitempty"`
-	// AccountID 落库写归一化后的 effective_account_id = account_id || app_user_id
-	// （RFC 回炉 delta：app_user_id 必填，account_id v1 optional，当前 MVP 同值）。
+	// AccountID 是企业 ID，落库为 effective_account_id。取值只有两个来源：
+	// X-Wischoicer-Account-Id，或已确认主账号后的 app_user_id；空串表示尚未确认，
+	// 此时 IsAttributed 为 false，不得落库。
 	AccountID string `json:"account_id"`
+	// AppUserID 是发起操作的登录身份，不是企业 ID。
 	AppUserID string `json:"app_user_id"`
 }
 
@@ -60,6 +77,35 @@ const (
 	HeaderWischoicerAccountID        = "X-Wischoicer-Account-Id"
 	HeaderWischoicerAppUserID        = "X-Wischoicer-App-User-Id"
 )
+
+// NormalizeWischoicerAppUserID 把登录身份 ID 归一成可与托管 cloud_id 比较的规范写法。
+//
+// 同一个 Wischoicer 用户 ID 在链路上有两种写法：网关注入的 user_id 与托管身份的
+// cloud_id 是 16 位十六进制；content-workstation 用 auth.ParseUserID 把它补零成 UUID
+// （后 16 位全为 0）再发成 X-Wischoicer-App-User-Id。规则：
+//
+//  1. 去掉连字符与大括号，转小写；
+//  2. 得到 32 位十六进制且后 16 位全为 0 时，取前 16 位（CW auth.ShortUserID 的逆）；
+//  3. 其余输入在第 1 步之后原样返回，不截断。
+//
+// 后 16 位非 0 的真 UUID、含非十六进制字符的字符串因此永远不会等于一个合法的
+// cloud_id（恒为 16 位十六进制），归一不会把别的 ID 折叠到主账号上。
+func NormalizeWischoicerAppUserID(id string) string {
+	normalized := strings.Map(func(r rune) rune {
+		switch r {
+		case '-', '{', '}':
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, id)
+	if len(normalized) != 32 || normalized[16:] != "0000000000000000" {
+		return normalized
+	}
+	if _, err := hex.DecodeString(normalized[:16]); err != nil {
+		return normalized
+	}
+	return normalized[:16]
+}
 
 // 已启用的 feature_code（RFC §3.1）。预留枚举也收录，便于未来扩展时不被误判为 uncategorized。
 var wischoicerFeatureCodes = map[string]string{
@@ -100,8 +146,12 @@ func WischoicerIsValidBillingStage(stage string) bool {
 //
 // 仅当 SourceService=content-workstation 且 InternalFunction=true，且 RFC §2.1 必填键
 // biz_task_id / app_user_id 均非空时返回非 nil；否则返回 nil（普通 API Key 调用、或
-// partial rollout 缺键的请求都不进入归因统计）。AccountID 写归一化后的
-// effective_account_id（account_id 优先，空则 app_user_id）。
+// partial rollout 缺键的请求都不进入归因统计）。
+//
+// AccountID 只取 X-Wischoicer-Account-Id。企业头缺失或全空白时 AccountID 为空串、
+// IsAttributed 为 false：纯函数不回退 app_user_id，因为那可能是成员的登录 ID。
+// 需要落库的调用方必须改用 model.ResolveWischoicerAttribution，由它在确认付费 Key
+// 属主是托管主账号后完成回退。
 func ParseWischoicerAttribution(h http.Header) *WischoicerAttribution {
 	if h == nil {
 		return nil
@@ -116,14 +166,9 @@ func ParseWischoicerAttribution(h http.Header) *WischoicerAttribution {
 	appUserID := strings.TrimSpace(h.Get(HeaderWischoicerAppUserID))
 	bizTaskID := strings.TrimSpace(h.Get(HeaderWischoicerBizTaskID))
 	// 必填键卡死：缺 biz_task_id 会把同 feature 脏日志折成空任务；缺 app_user_id 会让
-	// effective_account_id 归一化失效。二者缺一即不落库、不当有效归因。
+	// 归因失去操作者。二者缺一即不落库、不当有效归因。
 	if bizTaskID == "" || appUserID == "" {
 		return nil
-	}
-	accountID := strings.TrimSpace(h.Get(HeaderWischoicerAccountID))
-	effectiveAccountID := accountID
-	if effectiveAccountID == "" {
-		effectiveAccountID = appUserID
 	}
 	return &WischoicerAttribution{
 		SchemaVersion:    WischoicerSchemaVersion,
@@ -136,15 +181,17 @@ func ParseWischoicerAttribution(h http.Header) *WischoicerAttribution {
 		BizTaskID:        bizTaskID,
 		BizTaskTitle:     strings.TrimSpace(h.Get(HeaderWischoicerBizTaskTitle)),
 		SubTaskID:        strings.TrimSpace(h.Get(HeaderWischoicerSubTaskID)),
-		AccountID:        effectiveAccountID,
+		AccountID:        strings.TrimSpace(h.Get(HeaderWischoicerAccountID)),
 		AppUserID:        appUserID,
 	}
 }
 
-// IsAttributed 该归因是否进入功能计费统计（source_service=content-workstation && internal_function）。
-// 解析阶段已保证这两条，这里作为防御性断言供聚合层复用。
+// IsAttributed 该归因是否进入功能计费统计（source_service=content-workstation &&
+// internal_function），且企业 ID 已经确定。AccountID 为空表示企业归属尚未确认
+// （企业头缺失且付费 Key 属主未通过确认），这种归因不得落库。这里作为防御性断言
+// 供日志、快照与聚合层复用。
 func (a *WischoicerAttribution) IsAttributed() bool {
-	return a != nil && a.SourceService == WischoicerSourceContentWorkstation && a.InternalFunction
+	return a != nil && a.SourceService == WischoicerSourceContentWorkstation && a.InternalFunction && a.AccountID != ""
 }
 
 // IsKnownFeature 归因的 feature_code 是否属于已定义枚举。false 表示该条日志应归入 uncategorized。

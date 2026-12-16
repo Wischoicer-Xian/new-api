@@ -307,6 +307,59 @@ func TestTaskBillingOtherOmitsEmptyUsageFacts(t *testing.T) {
 	assert.NotContains(t, other, "usage_facts")
 }
 
+// TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution pins the async
+// submit call site (service.SnapshotTaskAttribution): the submit-time freeze
+// goes through the managed-owner confirmation, and settle/refund keep reading
+// the frozen snapshot without validating again.
+func TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution(t *testing.T) {
+	require.NoError(t, model.DB.AutoMigrate(&model.WischoicerIdentity{}))
+	t.Cleanup(func() { model.DB.Where("1 = 1").Delete(&model.WischoicerIdentity{}) })
+	const ownerID = 7151
+	require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
+		CloudID: "abdef12345678951", UserID: ownerID, TokenID: 8151,
+	}).Error)
+
+	submit := func(enterpriseID, appUserID string) *model.Task {
+		gin.SetMode(gin.TestMode)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Request.Header.Set(common.HeaderWischoicerSourceService, common.WischoicerSourceContentWorkstation)
+		c.Request.Header.Set(common.HeaderWischoicerInternalFunction, "true")
+		c.Request.Header.Set(common.HeaderWischoicerBizTaskID, "biz-video-1")
+		c.Request.Header.Set(common.HeaderWischoicerAppUserID, appUserID)
+		if enterpriseID != "" {
+			c.Request.Header.Set(common.HeaderWischoicerAccountID, enterpriseID)
+		}
+		c.Set("id", ownerID)
+		c.Set("token_id", 8151)
+		task := &model.Task{TaskID: "task_attr_1", UserId: ownerID}
+		SnapshotTaskAttribution(task, c)
+		return task
+	}
+
+	member := submit("", "abdef1234567member")
+	assert.Nil(t, member.PrivateData.Wischoicer, "a member's login id must not be frozen as the enterprise id")
+
+	primary := submit("", "abdef12345678951")
+	require.NotNil(t, primary.PrivateData.Wischoicer)
+	assert.Equal(t, "abdef12345678951", primary.PrivateData.Wischoicer.AccountID)
+	assert.Equal(t, "abdef12345678951", primary.PrivateData.Wischoicer.AppUserID)
+
+	split := submit("ent-0000000000000051", "member-000000000051")
+	require.NotNil(t, split.PrivateData.Wischoicer)
+	assert.Equal(t, "ent-0000000000000051", split.PrivateData.Wischoicer.AccountID)
+	assert.Equal(t, "member-000000000051", split.PrivateData.Wischoicer.AppUserID)
+
+	// settle/refund reuse the submit-time snapshot even after the owner mapping
+	// is revoked: no re-validation happens on the settlement path.
+	require.NoError(t, model.DB.Model(&model.WischoicerIdentity{}).Where("user_id = ?", ownerID).Update("revoked_at", 1).Error)
+	other := taskBillingOther(primary).Snapshot()
+	w, ok := other["wischoicer"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "abdef12345678951", w["account_id"])
+	assert.Equal(t, "abdef12345678951", w["app_user_id"])
+}
+
 func callLogTaskConsumption(t *testing.T, info *relaycommon.RelayInfo, task *model.Task) *model.Log {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
