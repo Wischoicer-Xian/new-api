@@ -2002,6 +2002,10 @@ func TestAdjustTokenQuota_DecreaseReplayReturnsAppliedAmountWithoutDecreasingAga
 
 // 减额是收紧，对已停用、已过期的令牌照常生效，且不改写它们的原状态；
 // 被管理员隐藏或不限额的令牌仍然拒绝。
+//
+// 这个与加额不对称是有意的（#26 PR-A 裁决 3）：成员停用、移除后仍要能把子 Key 余额
+// 追平到目标值，A2 也要求停用或软删的 Key 仍可查询实际净消费；加额反而不能进一把
+// 用不了的令牌。测试同时在两类令牌上钉住「减额放行、加额拒绝」这两个方向。
 func TestAdjustTokenQuota_DecreaseAppliesToDisabledAndExpiredTokens(t *testing.T) {
 	prepareTokenQuotaTables(t)
 	seedWischoicerUser(t, 70001, 0)
@@ -2019,8 +2023,18 @@ func TestAdjustTokenQuota_DecreaseAppliesToDisabledAndExpiredTokens(t *testing.T
 		assert.Equal(t, token.Status, result.Status, "exhaustion must not overwrite the token's own status")
 		assert.Equal(t, token.Status, reloadToken(t, token.Id).Status)
 		assert.Equal(t, 0, reloadToken(t, token.Id).RemainQuota)
+
+		// 同一把令牌换方向加额：409 TOKEN_UNAVAILABLE，余额仍是减额后的 0。
+		_, err = AdjustTokenQuota(AdjustTokenQuotaRequest{
+			UserID: 70001, TokenID: token.Id, Delta: 30,
+			IdempotencyKey: fmt.Sprintf("quota:STATE-ADD-%d", i), MaxRemainQuota: testMaxTokenQuota,
+		})
+		require.ErrorIs(t, err, ErrTokenQuotaAdjustmentUnavailable, "adds still reject %d", token.Status)
+		assert.Equal(t, 0, reloadToken(t, token.Id).RemainQuota)
+		assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, fmt.Sprintf("quota:STATE-ADD-%d", i)))
 	}
-	_, err := AdjustTokenQuota(decreaseRequest(70001, hidden.Id, 30, "quota:STATE-hidden"))
+	var err error
+	_, err = AdjustTokenQuota(decreaseRequest(70001, hidden.Id, 30, "quota:STATE-hidden"))
 	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound)
 	_, err = AdjustTokenQuota(decreaseRequest(70001, unlimited.Id, 30, "quota:STATE-unlimited"))
 	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid)
@@ -2733,4 +2747,34 @@ func TestAdjustTokenQuota_DecreaseHydratesColdCacheWithPendingBatchDeltas(t *tes
 	assert.Equal(t, -40, result.AppliedDelta, "the pending reservation is not available to take")
 	assert.Equal(t, 0, result.RemainQuota)
 	assert.Equal(t, 60, reloadToken(t, token.Id).RemainQuota, "the decrease itself still reaches the database")
+}
+
+// 停用阶段先把余额追平，再软删：软删后 A2 仍可用同一个 token_id 查到净消费，
+// 而减额按不存在处理（软删是终态，不需要再往已删除的 Key 里写）。
+// 这是 #26 PR-A 裁决 3 的完整链条「停用 / 软删后仍要能追平余额，且 A2 仍可查询」。
+func TestAdjustTokenQuota_DecreaseBeforeSoftDeleteAndUsageStaysQueryable(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	t.Cleanup(func() { DB.Exec("DELETE FROM logs") })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "soft-deleted", "decrease-state-00000000000000000000006", common.TokenStatusDisabled, 70)
+	const start = int64(1_750_000_000)
+	seedTokenLog(t, 70001, token.Id, LogTypeConsume, 40, start)
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 50, "quota:STATE-SOFT-DELETE"))
+	require.NoError(t, err)
+	assert.Equal(t, -50, result.AppliedDelta)
+	assert.Equal(t, common.TokenStatusDisabled, result.Status, "a decrease must not look like re-enabling")
+	assert.Equal(t, 20, result.RemainQuota)
+	require.NoError(t, DB.Delete(token).Error)
+
+	_, err = AdjustTokenQuota(decreaseRequest(70001, token.Id, 10, "quota:STATE-AFTER-SOFT-DELETE"))
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound)
+	var stored Token
+	require.NoError(t, DB.Unscoped().Where("id = ?", token.Id).First(&stored).Error)
+	assert.Equal(t, 20, stored.RemainQuota, "the balance was already reconciled before the soft delete")
+	assert.Equal(t, common.TokenStatusDisabled, stored.Status)
+
+	summary, err := GetTokenUsageSummary(70001, token.Id, start, start+3600)
+	require.NoError(t, err)
+	assert.Equal(t, 40, summary.NetConsumedQuota)
 }
