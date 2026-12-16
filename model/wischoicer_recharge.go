@@ -702,9 +702,25 @@ func isSQLiteBusyOrLockedError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// 生产 SQLite 走 sqliteDialector.Translate，错误被包成 *databaseError，
+	// Error() 只返回固定文案。必须检查被包装的原因，否则 BUSY 重试永不触发。
+	for _, cause := range unwrapDatabaseError(err) {
+		if isSQLiteBusyOrLockedError(cause) {
+			return true
+		}
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "database is locked") ||
 		strings.Contains(msg, "database table is locked") ||
 		strings.Contains(msg, "SQLITE_BUSY") ||
 		strings.Contains(msg, "cannot start a transaction within a transaction")
+}
+
+// unwrapDatabaseError 返回 *databaseError 包装的原因；未包装时返回 nil。
+func unwrapDatabaseError(err error) []error {
+	var wrapped *databaseError
+	if !errors.As(err, &wrapped) {
+		return nil
+	}
+	return wrapped.Unwrap()
 }

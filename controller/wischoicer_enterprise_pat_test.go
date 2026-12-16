@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	sqlmysql "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -117,7 +118,7 @@ func newEnterprisePATEnv(t *testing.T, db *gorm.DB) *enterprisePATEnv {
 
 	router := gin.New()
 	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
-	internal := router.Group("/api", middleware.WischoicerIdentityAuth())
+	internal := router.Group("/api", middleware.NoStore(), middleware.WischoicerIdentityAuth())
 	internal.POST("/internal/wischoicer/identity/scoped-pat/ensure", EnsureEnterprisePAT)
 	internal.POST("/internal/wischoicer/identity/scoped-pat/rotate", RotateEnterprisePAT)
 	internal.POST("/internal/wischoicer/identity/scoped-pat/revoke", RevokeEnterprisePAT)
@@ -364,6 +365,7 @@ func TestEnterprisePATRejectsUntrustedAndInvalidRequests(t *testing.T) {
 		for _, action := range []string{"ensure", "rotate", "revoke"} {
 			response := env.scopedPat(action, token, body)
 			assert.Equal(t, http.StatusUnauthorized, response.Code, action)
+			assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), "401 must not be cached: "+action)
 			assert.Empty(t, response.Body.String(), action)
 		}
 	}
@@ -390,6 +392,7 @@ func TestEnterprisePATRejectsUntrustedAndInvalidRequests(t *testing.T) {
 		for _, action := range []string{"ensure", "rotate", "revoke"} {
 			response := env.scopedPat(action, enterprisePATIdentityToken, request)
 			assert.Equal(t, http.StatusForbidden, response.Code, action)
+			assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), "403 for "+action)
 			assert.Empty(t, response.Body.String(), action)
 		}
 	}
@@ -411,6 +414,7 @@ func TestEnterprisePATRejectsUntrustedAndInvalidRequests(t *testing.T) {
 		for _, action := range []string{"ensure", "rotate", "revoke"} {
 			response := env.scopedPat(action, enterprisePATIdentityToken, request)
 			assert.Equal(t, http.StatusBadRequest, response.Code, name+" "+action)
+			assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), "400 for "+name+" "+action)
 			assert.Empty(t, response.Body.String(), name)
 		}
 	}
@@ -662,4 +666,108 @@ func TestEnterprisePATAuthorizesMachineTokenPrimitives(t *testing.T) {
 	code, response := env.dashboard(http.MethodPost, "/api/token/ensure", "Bearer "+raw, "", `{"name":"member-key"}`)
 	assert.Equal(t, http.StatusUnauthorized, code)
 	assert.Contains(t, response, `"code":"AUTH_UNAUTHORIZED"`)
+}
+
+// TestEnterprisePATInternalError 注入一个消息内联「密钥原文」的驱动错误，断言 500
+// 是空响应体、带 no-store，且 DEBUG 开关两种状态下服务端日志都只保留脱敏后的
+// 错误码，不出现明文 PAT、内部令牌或驱动错误原文。
+func TestEnterprisePATInternalError(t *testing.T) {
+	for _, debug := range []bool{false, true} {
+		t.Run(fmt.Sprintf("debug=%v", debug), func(t *testing.T) {
+			env := setupEnterprisePAT(t, "sqlite")
+			previous := common.DebugEnabled
+			common.DebugEnabled = debug
+			t.Cleanup(func() { common.DebugEnabled = previous })
+			const leak = "nap_SECRET_PAT_PLAINTEXT_inline_in_driver_error"
+			const hook = "test:enterprise_pat_internal_error"
+			require.NoError(t, env.db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+				if tx.Statement.Table == "user_access_tokens" {
+					tx.AddError(&sqlmysql.MySQLError{Number: 1062, Message: "Duplicate entry '" + leak + "' for key 'token_hash'"})
+				}
+			}))
+			t.Cleanup(func() { _ = env.db.Callback().Query().Remove(hook) })
+
+			for _, action := range []string{"ensure", "rotate", "revoke"} {
+				response := env.scopedPat(action, enterprisePATIdentityToken, env.body())
+				assert.Equal(t, http.StatusInternalServerError, response.Code, action)
+				assert.Empty(t, response.Body.String(), action)
+				assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), action)
+			}
+			assert.NotContains(t, env.auditContent(t), leak)
+			assert.NotContains(t, env.logs.String(), leak)
+			assert.NotContains(t, env.logs.String(), enterprisePATIdentityToken)
+			assert.Contains(t, env.logs.String(), "mysql error 1062", "the sanitized driver error code is still loggable")
+		})
+	}
+}
+
+// TestEnterprisePATIsolationAndIdempotentAudit 覆盖三处回归守卫：rotate/revoke
+// 不得删同用户的个人 PAT、不得删其他用户的专用 PAT，重复 ensure 不得重复记
+// access_token.generate 审计；scopes 空串时响应必须是 [] 而不是 null。
+func TestEnterprisePATIsolationAndIdempotentAudit(t *testing.T) {
+	env := setupEnterprisePAT(t, "sqlite")
+	issued := decodeEnterprisePAT(t, env.scopedPat("ensure", enterprisePATIdentityToken, env.body()))
+	require.NotNil(t, issued.AccessToken)
+	_, personal := createScopedAccessToken(t, env.identity.UserID, 0, "profile:read")
+
+	other := &model.User{Username: "pat-other-owner", Password: "placeholder", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "pat-other-aff"}
+	require.NoError(t, env.db.Create(other).Error)
+	otherPurpose := model.EnterprisePATPurposeAdmin
+	otherToken := &model.UserAccessToken{UserId: other.Id, Name: "other-enterprise", TokenHash: "other-ent-hash",
+		TokenHint: "othe", Purpose: &otherPurpose}
+	require.NoError(t, otherToken.SetScopes(enterprisePATFixedScopes))
+	require.NoError(t, model.CreateUserAccessToken(other.Id, otherToken, service.AccessTokenMaxPerUser))
+
+	rotated := decodeEnterprisePAT(t, env.scopedPat("rotate", enterprisePATIdentityToken, env.body()))
+	assert.NotEqual(t, issued.AccessTokenID, rotated.AccessTokenID)
+	_, err := model.GetUserAccessToken(env.identity.UserID, personal.Id)
+	require.NoError(t, err, "rotate must not delete a personal PAT of the same user")
+	var otherStored model.UserAccessToken
+	require.NoError(t, env.db.Where("id = ?", otherToken.Id).First(&otherStored).Error,
+		"rotate must not delete another user's dedicated PAT")
+
+	decodeEnterprisePAT(t, env.scopedPat("revoke", enterprisePATIdentityToken, env.body()))
+	_, err = model.GetUserAccessToken(env.identity.UserID, personal.Id)
+	require.NoError(t, err, "revoke must not delete a personal PAT of the same user")
+	require.NoError(t, env.db.Where("id = ?", otherToken.Id).First(&otherStored).Error,
+		"revoke must not delete another user's dedicated PAT")
+	assert.Empty(t, env.dedicatedTokens(t))
+
+	// 二次 ensure 只在首次创建时记一条 generate。
+	decodeEnterprisePAT(t, env.scopedPat("ensure", enterprisePATIdentityToken, env.body()))
+	decodeEnterprisePAT(t, env.scopedPat("ensure", enterprisePATIdentityToken, env.body()))
+	var generated int64
+	require.NoError(t, env.db.Model(&model.AuditLog{}).
+		Where("auth_method = ? AND action = ?", "wischoicer_identity", "access_token.generate").Count(&generated).Error)
+	assert.EqualValues(t, 3, generated, "first ensure + rotate + reissue after revoke; repeat ensure adds none")
+
+	// 库内 scopes 损坏/为空时，响应仍应是 [] 而不是 null。
+	require.NoError(t, env.db.Model(&model.UserAccessToken{}).Where("purpose = ?", model.EnterprisePATPurposeAdmin).
+		Update("scopes", "").Error)
+	idempotent := decodeEnterprisePAT(t, env.scopedPat("ensure", enterprisePATIdentityToken, env.body()))
+	assert.Equal(t, []string{}, idempotent.Scopes)
+	assert.Contains(t, env.scopedPat("ensure", enterprisePATIdentityToken, env.body()).Body.String(), `"scopes":[]`)
+}
+
+// TestEnterprisePATDoesNotConsumePersonalLimit 覆盖 L7：企业专用 PAT 不占个人
+// 20 把配额。主账号已有一把专用 PAT 时，仍可建满 20 把个人 PAT，第 21 把被拒。
+func TestEnterprisePATDoesNotConsumePersonalLimit(t *testing.T) {
+	env := setupEnterprisePAT(t, "sqlite")
+	decodeEnterprisePAT(t, env.scopedPat("ensure", enterprisePATIdentityToken, env.body()))
+	require.Len(t, env.dedicatedTokens(t), 1)
+	for i := range service.AccessTokenMaxPerUser {
+		_, created := createScopedAccessToken(t, env.identity.UserID, 0, "profile:read")
+		require.NotNil(t, created, "personal PAT %d of %d", i+1, service.AccessTokenMaxPerUser)
+	}
+	var personal int64
+	require.NoError(t, env.db.Model(&model.UserAccessToken{}).
+		Where("user_id = ? AND purpose IS NULL", env.identity.UserID).Count(&personal).Error)
+	assert.EqualValues(t, service.AccessTokenMaxPerUser, personal)
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	extra := &model.UserAccessToken{Name: "over-limit", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	assert.ErrorIs(t, model.CreateUserAccessToken(env.identity.UserID, extra, service.AccessTokenMaxPerUser), model.ErrAccessTokenLimit)
+	assert.Len(t, env.dedicatedTokens(t), 1, "the dedicated PAT is untouched")
 }

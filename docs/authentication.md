@@ -167,7 +167,7 @@ Redis 限流使用原子 Lua 固定窗口，替代旧的近似滑动窗口 List 
 
 调用方拿这把 PAT 调 `POST /api/token/ensure`、`POST /api/token/:id/quota` 等接口时，用 `Authorization: Bearer nap_<43 位>`（也兼容单值 `Authorization: nap_<43 位>`），不需要其它请求头；`New-Api-User` 不参与鉴权。`POST /api/token/ensure` 返回子 Key 明文，处理函数还要求 PAT 持有 `api_key:reveal`。路由规则按 `middleware/access_token_routes.go` 声明，鉴权失败：无凭据或指纹不存在 401 `AUTH_UNAUTHORIZED`、过期 401 `ACCESS_TOKEN_EXPIRED`、scope 不足 403 `ACCESS_TOKEN_SCOPE_DENIED`、用户被禁用 401 `AUTH_USER_DISABLED`。
 
-**不变量与风险**：同一 `(user_id, purpose)` 至多一把生效中的专用 PAT，由事务内的行锁顺序（身份行 → 用户行 → 系统令牌行 → PAT 行）加 `(user_id, purpose)` 查重保证，另有提交前的同事务计数断言，超过一把即回滚。**没有数据库级唯一索引**：GORM 复合 `uniqueIndex` tag 在 MySQL / PostgreSQL 旧库升级时会触发 `AutoMigrate` 失败（试图 DROP 推断出的 `uni_<table>_<column>` 外键），因此只加 `purpose` 列和普通索引。代价是绕过该事务直接写库不会被告警；三库并发 `ensure` / `rotate` 用例覆盖锁与计数断言。
+**不变量与风险**：同一 `(user_id, purpose)` 至多一把生效中的专用 PAT，由事务内的行锁顺序（身份行 → 用户行 → 系统令牌行 → PAT 行）加 `(user_id, purpose)` 查重保证，另有提交前的同事务计数断言，超过一把即回滚。**没有数据库级唯一索引**：GORM 复合 `uniqueIndex` tag 在 MySQL / PostgreSQL 旧库升级时会触发 `AutoMigrate` 失败（试图 DROP 推断出的 `uni_<table>_<column>` 外键），因此只加 `purpose` 列和普通索引，且该表不进 `migrateDB()` 的 `AutoMigrate` 列表，改由 `migrateEnterprisePATPurpose`（`HasColumn` + 显式 `ADD COLUMN` / `CREATE INDEX`，幂等）迁移。代价是绕过该事务直接写库不会被告警；三库并发 `ensure` / `rotate` 用例覆盖锁与计数断言，`TestEnterprisePATRevokeLocksTokenRows` 断言读 existing 的 `FOR UPDATE`。个人 PAT 上限统计排除 `purpose IS NOT NULL`，专用 PAT 不占个人 20 把配额。
 
 ## 临时鉴权流程与二次验证
 

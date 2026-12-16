@@ -35,10 +35,10 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
 	ssoRouter.POST("/internal/wischoicer/identity", middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
 	// #31 企业专用 Scoped PAT：供 wischoicer-user 为主账号自动签发、轮换、撤销固定属性的
-	// PAT。三元组核验归属；同样只认独立服务令牌，响应带明文时为 no-store。
-	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)
-	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/rotate", middleware.WischoicerIdentityAuth(), controller.RotateEnterprisePAT)
-	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/revoke", middleware.WischoicerIdentityAuth(), controller.RevokeEnterprisePAT)
+	// PAT。三元组核验归属；只认独立服务令牌。NoStore 在鉴权中间件之前，401 也带 no-store。
+	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)
+	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/rotate", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RotateEnterprisePAT)
+	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RevokeEnterprisePAT)
 	ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
 	// RFC v4 §2 N1: SSO v2 浏览器入口。仅在 WischoicerSsoEnabled=true（boot 已校验 origin/
 	// authorize-url 合法）时挂载；SsoRateLimit 先于 handler（429 不建 flow，不写 auth_flows）。

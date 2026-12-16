@@ -290,5 +290,8 @@ func TestManagedRoutesRejectDashboardCredentials(t *testing.T) {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		assert.Equal(t, 401, w.Code, route)
+		if strings.Contains(route, "/scoped-pat/") {
+			assert.Equal(t, "no-store", w.Header().Get("Cache-Control"), route)
+		}
 	}
 }

@@ -67,7 +67,7 @@ func enterprisePATRejection(c *gin.Context, err error) {
 	if errors.Is(err, model.ErrInvalidIdentity) {
 		code = http.StatusBadRequest
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, model.ErrIdentityConflict) {
-		common.SysError("enterprise scoped pat rejected: " + model.SanitizedDBErrorText(err))
+		common.SysError("enterprise scoped pat rejected: " + model.SanitizeDBError(err).Error())
 		code = http.StatusInternalServerError
 	}
 	c.Status(code)
@@ -86,7 +86,11 @@ func enterprisePATSuccess(c *gin.Context, req enterprisePATRequest, result *mode
 	if result != nil {
 		if result.Token != nil {
 			body["access_token_id"] = result.Token.Id
-			body["scopes"] = result.Token.GetScopes()
+			scopes := result.Token.GetScopes()
+			if scopes == nil {
+				scopes = []string{}
+			}
+			body["scopes"] = scopes
 		}
 		if result.Created {
 			body["access_token"] = result.Plaintext

@@ -134,7 +134,8 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 			return err
 		}
 		var count int64
-		if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
+		// 企业专用 PAT 由内部接口签发，不占个人 20 把配额。
+		if err := tx.Model(&UserAccessToken{}).Where("user_id = ? AND purpose IS NULL", userID).Count(&count).Error; err != nil {
 			return err
 		}
 		if count >= int64(limit) {

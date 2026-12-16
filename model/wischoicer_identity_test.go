@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,7 +143,12 @@ func testEnterprisePATSchema(t *testing.T, db *gorm.DB, upgrade bool) {
 			require.NoError(t, db.Create(&releasedUserAccessToken{UserId: 7, Name: hash, TokenHash: hash, TokenHint: "ease"}).Error)
 		}
 	}
-	require.NoError(t, db.AutoMigrate(&UserAccessToken{}))
+	// 走仓内显式迁移，而不是 AutoMigrate(&UserAccessToken{})：后者在已有无名
+	// uniqueIndex 的旧表上会让 GORM 尝试 DROP 推断出的 uni_<table>_<column> 外键。
+	// 连跑两次对应「重复启动迁移幂等」。
+	for range 2 {
+		require.NoError(t, migrateEnterprisePATPurpose(db), "startup migration must be idempotent")
+	}
 	assert.True(t, db.Migrator().HasColumn(&UserAccessToken{}, "purpose"))
 	assert.True(t, db.Migrator().HasIndex(&UserAccessToken{}, "idx_user_access_tokens_purpose"))
 	assert.False(t, db.Migrator().HasIndex(&UserAccessToken{}, "uk_user_access_tokens_user_purpose"),
@@ -203,12 +210,248 @@ func TestEnterprisePATDuplicateGuardRollsBack(t *testing.T) {
 	assert.Empty(t, rows, "the guard rolls back the injected token too")
 }
 
+// TestEnterprisePATStartupMigration 走完整的 migrateDB() 启动迁移（显式 purpose
+// 迁移 + 全表 AutoMigrate），验证新库与旧库都不触发 GORM 对旧表无名 uniqueIndex
+// 的推断外键删除，且旧数据保留。SQLite 用独立的临时文件库，MySQL / PostgreSQL 用
+// TEST_MYSQL_DSN / TEST_POSTGRES_DSN 指向实例里的隔离库。
+func TestEnterprisePATStartupMigration(t *testing.T) {
+	for _, tc := range []struct {
+		kind, env string
+		typ       common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "TEST_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dsn := strings.TrimSpace(os.Getenv(tc.env))
+			if tc.env != "" && dsn == "" {
+				t.Skip(tc.env + " is not configured")
+			}
+			for _, upgrade := range []bool{false, true} {
+				t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+					db := enterprisePATMigrationDB(t, tc.kind, dsn)
+					previousDB, previousMain := DB, common.MainDatabaseType()
+					DB = db
+					common.SetDatabaseTypes(tc.typ, tc.typ)
+					t.Cleanup(func() { DB = previousDB; common.SetDatabaseTypes(previousMain, previousMain) })
+					if upgrade {
+						require.NoError(t, db.AutoMigrate(&releasedUserAccessToken{}))
+						require.NoError(t, db.Create(&releasedUserAccessToken{UserId: 7, Name: "legacy", TokenHash: "legacy-hash", TokenHint: "hint"}).Error)
+					}
+					// 一次完整启动迁移。连跑两次 migrateDB() 会撞上基线既有的
+					// 其它表重复迁移缺陷（MySQL uni_tokens_key、PG insufficient
+					// arguments），与本 PR 无关；本 PR 迁移自身的重复执行幂等由
+					// testEnterprisePATSchema 连跑两次 migrateEnterprisePATPurpose 覆盖。
+					require.NoError(t, migrateDB())
+					assert.True(t, db.Migrator().HasColumn(&UserAccessToken{}, "purpose"))
+					assert.True(t, db.Migrator().HasIndex(&UserAccessToken{}, enterprisePATPurposeIndex))
+					if upgrade {
+						var legacy UserAccessToken
+						require.NoError(t, db.Where("token_hash = ?", "legacy-hash").First(&legacy).Error)
+						assert.Nil(t, legacy.Purpose, "legacy rows get NULL purpose")
+					}
+				})
+			}
+		})
+	}
+}
+
+// enterprisePATMigrationDB 开一个一次性隔离库，供启动迁移测试连跑两次使用。
+func enterprisePATMigrationDB(t *testing.T, kind, dsn string) *gorm.DB {
+	t.Helper()
+	if kind == "sqlite" {
+		path := filepath.Join(t.TempDir(), "startup.db")
+		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+		require.NoError(t, err)
+		return db
+	}
+	name := fmt.Sprintf("newapi_pat_startup_%d", time.Now().UnixNano())
+	var admin, isolated *gorm.DB
+	var err error
+	if kind == "mysql" {
+		admin, err = gorm.Open(mysql.Open(dsn), &gorm.Config{})
+		require.NoError(t, err)
+		require.NoError(t, admin.Exec("CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)
+		base, _, _ := strings.Cut(dsn, "?")
+		suffix := ""
+		if _, query, ok := strings.Cut(dsn, "?"); ok {
+			suffix = "?" + query
+		}
+		isolated, err = gorm.Open(mysql.Open(base[:strings.LastIndex(base, "/")+1]+name+suffix), &gorm.Config{})
+	} else {
+		admin, err = gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+		require.NoError(t, err)
+		require.NoError(t, admin.Exec("CREATE DATABASE "+name).Error)
+		parsed, err := url.Parse(dsn)
+		require.NoError(t, err)
+		parsed.Path = "/" + name
+		isolated, err = gorm.Open(postgres.New(postgres.Config{DSN: parsed.String(), PreferSimpleProtocol: true}), &gorm.Config{})
+	}
+	require.NoError(t, err)
+	adminSQL, err := admin.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = adminSQL.Close() })
+	conn, err := isolated.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return isolated
+}
+
 func TestEnterprisePATSchemaSQLite(t *testing.T) {
 	for _, upgrade := range []bool{false, true} {
 		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
 			db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 			require.NoError(t, err)
 			testEnterprisePATSchema(t, db, upgrade)
+		})
+	}
+}
+
+// TestEnterprisePATConcurrentDeleteVsRevoke 在行锁库上让控制台删除与内部撤销
+// 并发。删除事务持锁期间发起撤销，断言撤销最终只报告真实删掉的行。
+// 本用例覆盖两路径真并发时不留悬空审计与返回值。
+// TestEnterprisePATRevokeLocksTokenRows 在行锁库上断言读取 existing 的 SELECT
+// 带 FOR UPDATE。这是并发锁缺口的确定性守卫，不依赖 goroutine 调度时序。
+func TestEnterprisePATRevokeLocksTokenRows(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_MYSQL_DSN is not configured")
+	}
+	db := enterprisePATMigrationDB(t, "mysql", dsn)
+	previousDB, previousMain := DB, common.MainDatabaseType()
+	DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeMySQL, common.DatabaseTypeSQLite)
+	t.Cleanup(func() { DB = previousDB; common.SetDatabaseTypes(previousMain, previousMain) })
+	require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
+	const cloudID = "abdef12345678901"
+	systemToken, err := ProvisionWischoicer(cloudID, "sql-lock-owner", "sql-lock-password")
+	require.NoError(t, err)
+	identity := WischoicerIdentity{CloudID: cloudID, UserID: systemToken.UserId, TokenID: systemToken.Id}
+
+	recorder := &migrationSQLRecorder{}
+	_, err = EnsureEnterprisePAT(identity, EnterprisePATPurposeAdmin)
+	require.NoError(t, err)
+	recorder.reset()
+	recording := db.Session(&gorm.Session{Logger: recorder})
+	previousRecording := DB
+	DB = recording
+	_, err = RevokeEnterprisePAT(identity, EnterprisePATPurposeAdmin)
+	DB = previousRecording
+	require.NoError(t, err)
+
+	var lockedSelect string
+	for _, statement := range recorder.statements {
+		normalized := strings.ToUpper(statement)
+		if strings.Contains(normalized, "FROM `USER_ACCESS_TOKENS`") && strings.Contains(normalized, "PURPOSE") && strings.Contains(normalized, "FOR UPDATE") {
+			lockedSelect = statement
+		}
+	}
+	assert.NotEmpty(t, lockedSelect, "the existing-token lookup must take FOR UPDATE: %v", recorder.statements)
+}
+
+func TestEnterprisePATConcurrentDeleteVsRevoke(t *testing.T) {
+	for _, tc := range []struct {
+		kind, env string
+		typ       common.DatabaseType
+	}{
+		{"mysql", "TEST_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dsn := strings.TrimSpace(os.Getenv(tc.env))
+			if dsn == "" {
+				t.Skip(tc.env + " is not configured")
+			}
+			var db *gorm.DB
+			if tc.kind == "mysql" {
+				admin, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+				require.NoError(t, err)
+				name := fmt.Sprintf("newapi_pat_lock_%d", time.Now().UnixNano())
+				require.NoError(t, admin.Exec("CREATE DATABASE "+name+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)
+				base, _, _ := strings.Cut(dsn, "?")
+				suffix := ""
+				if _, query, ok := strings.Cut(dsn, "?"); ok {
+					suffix = "?" + query
+				}
+				db, err = gorm.Open(mysql.Open(base[:strings.LastIndex(base, "/")+1]+name+suffix), &gorm.Config{})
+				require.NoError(t, err)
+				sqlDB, err := admin.DB()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = sqlDB.Close() })
+			} else {
+				admin, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+				require.NoError(t, err)
+				name := fmt.Sprintf("newapi_pat_lock_%d", time.Now().UnixNano())
+				require.NoError(t, admin.Exec("CREATE DATABASE "+name).Error)
+				parsed, err := url.Parse(dsn)
+				require.NoError(t, err)
+				parsed.Path = "/" + name
+				db, err = gorm.Open(postgres.New(postgres.Config{DSN: parsed.String(), PreferSimpleProtocol: true}), &gorm.Config{})
+				require.NoError(t, err)
+				sqlDB, err := admin.DB()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = sqlDB.Close() })
+			}
+			conn, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			previousDB, previousMain := DB, common.MainDatabaseType()
+			DB = db
+			common.SetDatabaseTypes(tc.typ, tc.typ)
+			t.Cleanup(func() { DB = previousDB; common.SetDatabaseTypes(previousMain, previousMain) })
+			require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
+
+			const cloudID = "abdef12345678901"
+			systemToken, err := ProvisionWischoicer(cloudID, "lock-race-owner", "lock-race-password")
+			require.NoError(t, err)
+			identity := WischoicerIdentity{CloudID: cloudID, UserID: systemToken.UserId, TokenID: systemToken.Id}
+			created, err := EnsureEnterprisePAT(identity, EnterprisePATPurposeAdmin)
+			require.NoError(t, err)
+			require.True(t, created.Created)
+
+			// 确定性同步，不用 sleep：删除事务持锁后等「撤销已经开始读 existing」
+			// 的信号再提交。有 FOR UPDATE 时撤销会阻塞在锁上（信号由尝试读取发出，
+			// 删除随后提交，撤销读到 0 行）；没有则读到旧行并报告 revoked_count=1。
+			locked := make(chan struct{})
+			revokeAttempted := make(chan struct{})
+			var once sync.Once
+			const deleteHook = "test:enterprise_pat_delete_locked"
+			const queryHook = "test:enterprise_pat_revoke_query"
+			require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register(deleteHook, func(tx *gorm.DB) {
+				if tx.Statement.Table == "user_access_tokens" {
+					close(locked)
+					<-revokeAttempted
+				}
+			}))
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register(queryHook, func(tx *gorm.DB) {
+				if tx.Statement.Table == "user_access_tokens" {
+					once.Do(func() { close(revokeAttempted) })
+				}
+			}))
+			t.Cleanup(func() {
+				_ = db.Callback().Delete().Remove(deleteHook)
+				_ = db.Callback().Query().Remove(queryHook)
+			})
+
+			var wg sync.WaitGroup
+			deleted := make(chan error, 1)
+			revoked := make(chan []UserAccessToken, 1)
+			revokeErr := make(chan error, 1)
+			wg.Go(func() {
+				_, err := DeleteUserAccessToken(identity.UserID, created.Token.Id)
+				deleted <- err
+			})
+			<-locked
+			wg.Go(func() {
+				rows, err := RevokeEnterprisePAT(identity, EnterprisePATPurposeAdmin)
+				revokeErr <- err
+				revoked <- rows
+			})
+			wg.Wait()
+			require.NoError(t, <-deleted)
+			require.NoError(t, <-revokeErr)
+			assert.Empty(t, <-revoked, "the token was already deleted, so revoke reports nothing")
 		})
 	}
 }
@@ -274,6 +517,25 @@ func TestEnterprisePATSchemaPostgreSQL(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, conn.Close()) })
 			testEnterprisePATSchema(t, db, upgrade)
+		})
+	}
+}
+
+// TestIsSQLiteBusyOrLockedErrorUnwrapsProtectedErrors 覆盖生产 sqliteDialector
+// 对 BUSY 错误的包装：runWischoicerTx 必须能识别并重试，否则超时后直接 500。
+func TestIsSQLiteBusyOrLockedErrorUnwrapsProtectedErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"bare busy", fmt.Errorf("database is locked (SQLITE_BUSY)"), true},
+		{"protected busy", protectDatabaseError(fmt.Errorf("database is locked (SQLITE_BUSY)")), true},
+		{"protected other", protectDatabaseError(fmt.Errorf("constraint failed: UNIQUE")), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isSQLiteBusyOrLockedError(tc.err))
 		})
 	}
 }

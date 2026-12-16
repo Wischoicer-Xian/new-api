@@ -121,6 +121,7 @@ Inside `relaykit/`, use `kitutil.*` from `relaykit/relayconvert/kitutil/json.go`
 - Do not use database-specific features without cross-DB fallback, including MySQL-only functions, PostgreSQL-only operators, SQLite-unsupported `ALTER COLUMN`, or database-specific JSON column types without a `TEXT` fallback.
 - Migrations must work on all three databases. For SQLite, use `ALTER TABLE ... ADD COLUMN` instead of `ALTER COLUMN` (see `model/main.go` for patterns).
 - Avoid GORM boolean default tags such as `gorm:"default:true"` when the default is a business rule already enforced by code. MySQL and PostgreSQL can normalize boolean defaults differently, causing GORM `AutoMigrate` to repeatedly issue `ALTER TABLE` on restart. Prefer setting these defaults in request/model normalization, hooks, constructors, or service logic; do not replace `default:true` with `default:1` unless the behavior is verified across SQLite, MySQL, and PostgreSQL.
+- `user_access_tokens.purpose` is migrated by `migrateEnterprisePATPurpose` (explicit `HasColumn` + `ALTER TABLE ... ADD COLUMN`, see `model/enterprise_pat_migration.go`), not by `AutoMigrate(&UserAccessToken{})`. GORM's `AutoMigrate` on a legacy table with an unnamed `uniqueIndex` tries to drop an inferred `uni_<table>_<column>` foreign key and fails on MySQL / PostgreSQL. Add new columns to that table through the same explicit idempotent path, and keep the model out of the `migrateDB()` `AutoMigrate` list.
 
 **Relay and provider behavior:**
 
@@ -150,8 +151,9 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **外部充值额度：** billing 的 reserve/credit 协议允许单笔充值 quota 超过 `common.MaxQuota`（单请求消费的 int32 饱和值），但不得超过 `common.WischoicerMaxUserQuota`；`wischoicer_recharge_credits.quota` 必须保持 `BIGINT`，以支持 ¥100000 对应的 500 亿 quota。
 
-**Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
+**企业专用 Scoped PAT：** `/api/internal/wischoicer/identity/scoped-pat/*` 只认 `X-Wischoicer-Identity-Token`，挂在 `middleware.NoStore()` 之后，响应平铺字段（不套 `success/data`）、失败只有状态码。固定 grant 为 `api_key:read` / `api_key:write` / `api_key:reveal`；`purpose` 列是专用 PAT 的标记，个人 PAT 为 NULL。同一 `(user_id, purpose)` 至多一把由事务内行锁 + 提交前计数断言保证，**故意不建数据库唯一索引**（复合 `uniqueIndex` tag 会让 MySQL / PostgreSQL 旧库升级失败）；`CreateUserAccessToken` 的个人上限统计排除 `purpose IS NOT NULL`。明文只在创建那次响应里出现，审计只留 SHA-256 指纹。
 
+**Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
 - **Do not scatter tests for a small change:** For a focused feature or fix, extend an existing suitable test file first. If a new test file is necessary, add at most one and consolidate the key regression cases there. MUST NOT create separate test files for the same small feature across `controller/`, `service/`, `setting/`, or other layers merely because its call chain crosses those layers. Do not repeat fixtures and assertions at each layer. Keep the cases compact and focused on observable behavior; the number of production files touched is not a reason to add more test files.
 - Do not add tests that only improve coverage numbers, prove that code happens to run, or lock in implementation details without a user-visible or cross-module contract.
 - Avoid fake fuzz/stress/smoke/performance tests built from random inputs, large loop counts, sleeps, timing comparisons, or log-only assertions.

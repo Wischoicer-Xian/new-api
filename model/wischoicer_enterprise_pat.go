@@ -100,8 +100,11 @@ func enterprisePAT(identity WischoicerIdentity, purpose string, op enterprisePAT
 		if err := resolveManagedIdentityForUpdate(tx, identity); err != nil {
 			return err
 		}
+		// 专用 PAT 行也要上锁：控制台 DeleteUserAccessToken 只锁 user_access_tokens
+		// 的行，不加锁的话 revoke/rotate 会读到正被删的行，返回偏高的 revoked_count
+		// 并多写撤销审计，ensure 还会返回已不存在的 access_token_id。
 		var existing []UserAccessToken
-		if err := tx.Where("user_id = ? AND purpose = ?", identity.UserID, purpose).Order("id").Find(&existing).Error; err != nil {
+		if err := lockForUpdate(tx).Where("user_id = ? AND purpose = ?", identity.UserID, purpose).Order("id").Find(&existing).Error; err != nil {
 			return err
 		}
 		if op == enterprisePATEnsure && len(existing) > 0 {
