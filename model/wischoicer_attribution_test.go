@@ -228,6 +228,35 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 	}
 }
 
+func TestResolveWischoicerAttribution_BlankCloudIDOrNormalizedOperatorIsRejected(t *testing.T) {
+	useWischoicerAttributionIdentityTable(t)
+	cases := []struct {
+		name      string
+		cloudID   string
+		appUserID string
+	}{
+		// 手工脏行：空 cloud_id 不能与归一后为空的 operator 判为同一个主账号。
+		{"blank cloud id with separators-only operator", "", "---"},
+		{"blank cloud id with braced-only operator", "", "{}"},
+		{"blank cloud id with real operator", "", "abdef12345678932"},
+		{"non-blank cloud id with blank normalized operator", "abdef12345678932", "{}"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := captureWarnLines(t)
+			c := newAttributionContext(t, 7132, fmt.Sprintf("req-blank-owner-%d", i), attributionHeaders("", tc.appUserID))
+			require.NoError(t, DB.Create(&WischoicerIdentity{
+				CloudID: tc.cloudID, UserID: 7132, TokenID: 8132,
+			}).Error)
+			t.Cleanup(func() { DB.Where("user_id = ?", 7132).Delete(&WischoicerIdentity{}) })
+
+			assert.Nil(t, ResolveWischoicerAttribution(c))
+			assert.Contains(t, out.String(), "reason=owner_cloud_id_mismatch")
+			assert.Empty(t, c.Request.Header.Get(common.HeaderWischoicerAccountID))
+		})
+	}
+}
+
 func TestResolveWischoicerAttribution_OwnerLookupErrorIsUnconfirmed(t *testing.T) {
 	useWischoicerAttributionIdentityTable(t)
 	require.NoError(t, DB.Create(&WischoicerIdentity{CloudID: "abdef12345678931", UserID: 7131, TokenID: 8131}).Error)

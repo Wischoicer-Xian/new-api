@@ -8,11 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -358,6 +361,115 @@ func TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "abdef12345678951", w["account_id"])
 	assert.Equal(t, "abdef12345678951", w["app_user_id"])
+}
+
+// TestAsyncSubmitResolvesAttributionOnce pins the whole submit chain
+// (SnapshotTaskAttribution -> LogTaskConsumption -> RecordConsumeLog): the
+// managed-owner decision is made once per request and shared by the frozen
+// snapshot and the submit consume log, including a rejected decision and a
+// transient lookup error that recovers before the consume log is written.
+func TestAsyncSubmitResolvesAttributionOnce(t *testing.T) {
+	cases := []struct {
+		name           string
+		cloudID        string
+		appUserID      string
+		failFirstQuery bool
+	}{
+		{name: "rejected member", cloudID: "abdef12345678961", appUserID: "abdef1234567member"},
+		{name: "first lookup fails then recovers", cloudID: "abdef12345678962", appUserID: "abdef12345678962", failFirstQuery: true},
+		{name: "confirmed primary account", cloudID: "abdef12345678963", appUserID: "abdef12345678963"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.WischoicerIdentity{}))
+			t.Cleanup(func() { model.DB.Where("1 = 1").Delete(&model.WischoicerIdentity{}) })
+			const ownerID, channelID = 7161, 7162
+			seedUser(t, ownerID, 10_000)
+			seedChannel(t, channelID)
+			require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
+				CloudID: tc.cloudID, UserID: ownerID, TokenID: 8161,
+			}).Error)
+
+			var queries atomic.Int32
+			const hook = "test:count_attribution_owner_lookups"
+			require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Dest.(*model.WischoicerIdentity); ok {
+					if n := queries.Add(1); tc.failFirstQuery && n == 1 {
+						tx.AddError(assert.AnError)
+					}
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, model.DB.Callback().Query().Remove(hook)) })
+
+			var logLines strings.Builder
+			common.LogWriterMu.Lock()
+			previousErrorWriter := gin.DefaultErrorWriter
+			previousInfoWriter := gin.DefaultWriter
+			gin.DefaultErrorWriter = &logLines
+			gin.DefaultWriter = &logLines
+			common.LogWriterMu.Unlock()
+			t.Cleanup(func() {
+				common.LogWriterMu.Lock()
+				gin.DefaultErrorWriter = previousErrorWriter
+				gin.DefaultWriter = previousInfoWriter
+				common.LogWriterMu.Unlock()
+			})
+
+			gin.SetMode(gin.TestMode)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			c.Request.Header.Set(common.HeaderWischoicerSourceService, common.WischoicerSourceContentWorkstation)
+			c.Request.Header.Set(common.HeaderWischoicerInternalFunction, "true")
+			c.Request.Header.Set(common.HeaderWischoicerFeatureCode, "video_creation")
+			c.Request.Header.Set(common.HeaderWischoicerBizTaskID, "biz-video-chain")
+			c.Request.Header.Set(common.HeaderWischoicerAppUserID, tc.appUserID)
+			c.Set("id", ownerID)
+			c.Set("token_id", 8161)
+			c.Set("token_name", "test_token")
+			c.Set(common.RequestIdKey, "req-async-chain")
+			info := &relaycommon.RelayInfo{
+				UserId: ownerID, TokenId: 8161, OriginModelName: "test-model", UsingGroup: "default",
+				ChannelMeta:   &relaycommon.ChannelMeta{ChannelId: channelID},
+				TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+				PriceData:     types.PriceData{ModelPrice: 0.02, Quota: 100, GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1}},
+			}
+			task := makeTask(ownerID, channelID, 100, 8161, BillingSourceWallet, 0)
+
+			SnapshotTaskAttribution(task, c)
+			LogTaskConsumption(c, info, task)
+
+			assert.EqualValues(t, 1, queries.Load(), "the owner lookup must happen once per request")
+			warns := strings.Count(logLines.String(), "wischoicer attribution rejected")
+			assert.LessOrEqual(t, warns, 1, "at most one rejection Warn per request")
+
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			w, hasAttribution := other["wischoicer"].(map[string]any)
+			frozen := task.PrivateData.Wischoicer
+
+			switch tc.name {
+			case "confirmed primary account":
+				require.NotNil(t, frozen)
+				require.True(t, hasAttribution)
+				assert.Equal(t, tc.cloudID, frozen.AccountID)
+				assert.Equal(t, tc.cloudID, w["account_id"])
+				assert.Equal(t, tc.appUserID, w["app_user_id"])
+				assert.Equal(t, common.WischoicerStageSubmit, w["billing_stage"])
+				assert.Equal(t, 0, warns)
+			default:
+				assert.Nil(t, frozen, "submit-time snapshot must stay empty")
+				assert.False(t, hasAttribution, "submit consume log must not diverge from the snapshot")
+				assert.Equal(t, 1, warns)
+			}
+
+			// The log path remains usable even when the lookup failed.
+			logger.LogInfo(c, "submit log continues")
+			assert.Contains(t, logLines.String(), "submit log continues")
+		})
+	}
 }
 
 func callLogTaskConsumption(t *testing.T, info *relaycommon.RelayInfo, task *model.Task) *model.Log {
