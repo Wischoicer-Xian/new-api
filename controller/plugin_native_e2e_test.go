@@ -3,6 +3,8 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -736,6 +738,11 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	require.NoError(t, err)
 	channel.TaskChannelRevisionID = revision.ID
 	require.NoError(t, database.Model(&channel).UpdateColumn("task_channel_revision_id", revision.ID).Error)
+	bananaAdaptorFactory := service.GetTaskAdaptorFunc
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor {
+		return relay.GetTaskAdaptor(platform)
+	}
+	t.Cleanup(func() { service.GetTaskAdaptorFunc = bananaAdaptorFactory })
 
 	submitRecorder := httptest.NewRecorder()
 	submitContext, _ := gin.CreateTestContext(submitRecorder)
@@ -792,6 +799,125 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	assert.Equal(t, "100%", persisted.Progress)
 	assert.Equal(t, int32(1), queryCalls.Load())
 	blob, err := model.GetTaskArtifactBlob("task_apinebula_public", "image")
+	require.NoError(t, err)
+	assert.Equal(t, pngBytes, blob.Content)
+	assert.Equal(t, "image/png", blob.MimeType)
+
+	artifacts, err := relay.GetTaskAdaptor(persisted.Platform).(relaychannel.TaskArtifactProvider).ListArtifacts(&persisted)
+	require.NoError(t, err)
+	require.Len(t, artifacts, 1)
+	assert.Equal(t, "image", artifacts[0].Key)
+}
+
+// TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact pins the
+// synchronous chat image path: one submission returns the finished picture,
+// the task completes immediately, and the picture is stored as the artifact
+// the downstream locator downloads. Nothing polls this task afterwards.
+func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
+	previousPluginExpr := billing_setting.GetPluginBillingExprCopy()
+	database := openNativeRouteTestDB(t)
+	model.DB, model.LOG_DB = database, database
+	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
+	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+		"plugin_billing_expr": `{"apinebula-connect::gemini-nano-banana-3":"0.02"}`,
+	})
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
+		encoded, err := common.Marshal(previousPluginExpr)
+		require.NoError(t, err)
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"plugin_billing_expr": string(encoded)})
+	})
+	require.NoError(t, database.Create(&model.User{Id: 7, Username: "banana-user", Group: "default", Quota: 1_000_000}).Error)
+
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-png-for-inline-persistence")
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+	var submitCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+			submitCalls.Add(1)
+			var body struct {
+				Model      string `json:"model"`
+				Modalities []string `json:"modalities"`
+			}
+			require.NoError(t, common.DecodeJson(r.Body, &body))
+			assert.Equal(t, "gemini-nano-banana-3", body.Model)
+			assert.Equal(t, []string{"image", "text"}, body.Modalities)
+			reply := map[string]any{"id": "chatcmpl-banana-1", "model": body.Model, "choices": []any{map[string]any{
+				"message": map[string]any{"role": "assistant", "content": "![image](" + imageURL + ")"},
+			}}}
+			encoded, err := common.Marshal(reply)
+			require.NoError(t, err)
+			_, _ = w.Write(encoded)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	channel := model.Channel{
+		Type: constant.ChannelTypeTaskPlugin, Name: "apinebula-connect-banana", Key: "sk-test",
+		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "wis-image-banana", Group: "default",
+	}
+	modelMapping := `{"wis-image-banana":"gemini-nano-banana-3"}`
+	channel.ModelMapping = &modelMapping
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "apinebula-connect"})
+	channel.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: json.RawMessage(`{"chat_base_url":"` + upstream.URL + `"}`)})
+	require.NoError(t, database.Create(&channel).Error)
+	restoreArtifactStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	t.Cleanup(restoreArtifactStore)
+	revision, err := model.CreateChannelRevision(model.ChannelRevisionCreate{
+		ChannelID: channel.Id, Endpoint: upstream.URL, CredentialRef: fmt.Sprintf("channel:%d", channel.Id), AdapterVersion: "task-plugin/v1",
+	})
+	require.NoError(t, err)
+	channel.TaskChannelRevisionID = revision.ID
+	require.NoError(t, database.Model(&channel).UpdateColumn("task_channel_revision_id", revision.ID).Error)
+
+	submitRecorder := httptest.NewRecorder()
+	submitContext, _ := gin.CreateTestContext(submitRecorder)
+	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/apinebula-connect", strings.NewReader(`{"model":"wis-image-banana","operation":"generate","prompt":"a quiet mountain lake"}`))
+	submitContext.Request.Header.Set("Content-Type", "application/json")
+	submitContext.Params = gin.Params{{Key: "key", Value: "apinebula-connect"}}
+	common.SetContextKey(submitContext, constant.ContextKeyUserId, 7)
+	common.SetContextKey(submitContext, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(submitContext, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(submitContext, constant.ContextKeyTokenGroup, "default")
+	common.SetContextKey(submitContext, constant.ContextKeyUserQuota, 1_000_000)
+	middleware.PrepareTaskPluginSubmit()(submitContext)
+	require.False(t, submitContext.IsAborted(), submitRecorder.Body.String())
+	require.Equal(t, "apinebula-connect", submitContext.GetString("expected_task_plugin_key"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "wis-image-banana"))
+
+	billing := &reservingBilling{nativeRouteBilling{userID: 7}}
+	relayInfo := &relaycommon.RelayInfo{
+		UserId: 7, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
+		OriginModelName: "wis-image-banana", Billing: billing,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-nano-banana-3"},
+		TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: submitContext.GetString("task_action"), PublicTaskID: "task_banana_public", LockedChannel: &channel},
+	}
+	outcome, taskErr := executeTaskSubmissionWith(submitContext, relayInfo, relay.RelayTaskSubmit)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	assert.Equal(t, int32(1), submitCalls.Load())
+	assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), outcome.Task.Status)
+	assert.Equal(t, 10_000, outcome.Task.Quota)
+
+	presentTaskSubmission(submitContext, outcome)
+	require.Equal(t, http.StatusOK, submitRecorder.Code)
+	assert.Contains(t, submitRecorder.Body.String(), `"task_id":"task_banana_public"`)
+
+	var persisted model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_banana_public").First(&persisted).Error)
+	assert.Equal(t, constant.TaskPlatform("apinebula-connect"), persisted.Platform)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), persisted.Status)
+	blob, err := model.GetTaskArtifactBlob("task_banana_public", "image")
 	require.NoError(t, err)
 	assert.Equal(t, pngBytes, blob.Content)
 	assert.Equal(t, "image/png", blob.MimeType)
