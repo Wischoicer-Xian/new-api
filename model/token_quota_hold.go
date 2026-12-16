@@ -108,10 +108,11 @@ func logTokenQuotaHold(f tokenQuotaHoldLogFields) {
 }
 
 // ReserveTokenQuotaHold 把子 Key 预扣与 active hold 写入同一个事务。
-// Quota 是累计目标值：同 holdId 只补正差额；已释放的 holdId 返回 false 且不改状态。
-// 返回 false 也表示余额不足，两种情形调用方都应当作「本次没有新增预扣」。
+// Quota 是累计目标值：同 holdId 只补正差额；已释放的 holdId 再次预扣时整笔重新预占
+// （同一请求里钱包不足回退订阅等重试），上一笔既然已全额退回，就不会双扣。
+// 返回 false 表示余额不足，调用方应当作「本次没有新增预扣」。
 func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
-	if req.HoldID == "" || len(req.HoldID) > 128 || req.UserID <= 0 || req.TokenID <= 0 ||
+	if req.HoldID == "" || len(req.HoldID) > tokenQuotaIdempotencyKeyMaxLen || req.UserID <= 0 || req.TokenID <= 0 ||
 		req.Quota < 0 || req.Source == "" {
 		return false, fmt.Errorf("invalid token quota hold request")
 	}
@@ -121,13 +122,17 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
 
-	var reserved bool
-	var cacheTaken int
+	var (
+		reserved     bool
+		tokenKey     string
+		appliedDelta int
+		// cachePending 是已写入 Redis、还没等到数据库提交的净增量（预扣为负），失败时取反补回。
+		cachePending int
+	)
 	err := runWischoicerTx(func(tx *gorm.DB) error {
 		// SQLite BUSY 重试整段事务时，先补回上次 Lua 里已扣但未落库的量。
-		rollbackCacheHoldReserve(req.TokenID, req.TokenKey, cacheTaken)
-		cacheTaken = 0
-		reserved = false
+		undoCacheHoldDelta(req.TokenID, tokenKey, cachePending)
+		cachePending, reserved, appliedDelta = 0, false, 0
 
 		var token Token
 		if err := lockForUpdate(tx).Unscoped().Where("id = ? AND user_id = ?", req.TokenID, req.UserID).
@@ -137,6 +142,8 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 			}
 			return err
 		}
+		// 缓存补偿只能用锁定行上的 Key：请求方传入的 TokenKey 允许为空。
+		tokenKey = token.Key
 		if token.Hidden || token.UnlimitedQuota {
 			return nil
 		}
@@ -146,20 +153,19 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 			return err
 		}
 		existing := err == nil
-		if existing && (hold.Status != TokenQuotaHoldStatusActive ||
-			hold.TokenId != req.TokenID || hold.UserId != req.UserID || hold.Source != req.Source) {
+		if existing && (hold.TokenId != req.TokenID || hold.UserId != req.UserID || hold.Source != req.Source) {
 			return nil
 		}
+		reopen := existing && hold.Status != TokenQuotaHoldStatusActive
 		target := req.Quota
-		if existing && hold.Quota >= target {
+		if existing && !reopen && hold.Quota >= target {
 			reserved = true
 			return nil
 		}
 		delta := target
-		if existing {
+		if existing && !reopen {
 			delta = target - hold.Quota
 		}
-		cacheHit := false
 		if common.RedisEnabled {
 			result, cacheErr := cacheTryReserveTokenQuota(req.TokenID, token.Key, int64(delta))
 			if cacheErr == nil && result == cacheQuotaMiss {
@@ -167,19 +173,18 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 					result, cacheErr = cacheTryReserveTokenQuota(req.TokenID, token.Key, int64(delta))
 				}
 			}
-			if cacheErr != nil || result == cacheQuotaMiss {
-				if cacheErr != nil {
-					common.SysLog(common.LogText("token quota hold cache unavailable, failing closed: %s", cacheErr.Error()))
-				}
+			switch {
+			case cacheErr != nil:
+				return fmt.Errorf("token quota hold cache unavailable: %w", cacheErr)
+			case result == cacheQuotaMiss:
 				return fmt.Errorf("token quota hold cache unavailable: no authoritative balance")
-			} else if result == cacheQuotaInsufficient {
+			case result == cacheQuotaInsufficient:
 				return nil
-			} else if result == cacheQuotaOK {
-				cacheHit, cacheTaken = true, delta
 			}
+			cachePending = -delta
 		}
 		base := tx.Model(&Token{})
-		if !cacheHit {
+		if cachePending == 0 {
 			base = base.Where("remain_quota >= ?", delta)
 		}
 		result := base.Where("id = ? AND user_id = ?", req.TokenID, req.UserID).Updates(map[string]any{
@@ -193,7 +198,8 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 		if result.RowsAffected != 1 {
 			return nil
 		}
-		if !existing {
+		switch {
+		case !existing:
 			hold = TokenQuotaHold{
 				HoldID: req.HoldID, UserId: req.UserID, TokenId: req.TokenID,
 				Quota: target, Source: req.Source, Status: TokenQuotaHoldStatusActive,
@@ -202,7 +208,24 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&hold).Error; err != nil {
 				return err
 			}
-		} else {
+		case reopen:
+			reopened := tx.Model(&TokenQuotaHold{}).
+				Where("id = ? AND status = ?", hold.Id, TokenQuotaHoldStatusReleased).
+				Updates(map[string]any{
+					"status":      TokenQuotaHoldStatusActive,
+					"quota":       target,
+					"reserved_at": common.GetTimestamp(),
+					"released_at": 0,
+					"released_by": "",
+					"request_id":  req.RequestID,
+				})
+			if reopened.Error != nil {
+				return reopened.Error
+			}
+			if reopened.RowsAffected != 1 {
+				return nil
+			}
+		default:
 			if err := tx.Model(&TokenQuotaHold{}).Where("id = ? AND status = ?", hold.Id, TokenQuotaHoldStatusActive).
 				Update("quota", gorm.Expr("quota + ?", delta)).Error; err != nil {
 				return err
@@ -216,47 +239,77 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 			stored.Status != TokenQuotaHoldStatusActive || stored.Quota != target {
 			return fmt.Errorf("token quota hold conflict: hold_id=%s", req.HoldID)
 		}
-		reserved = true
+		reserved, appliedDelta = true, delta
 		return nil
 	})
-	if err != nil {
-		rollbackCacheHoldReserve(req.TokenID, req.TokenKey, cacheTaken)
+	if err != nil || !reserved {
+		undoCacheHoldDelta(req.TokenID, tokenKey, cachePending)
 		return false, err
 	}
-	if reserved {
-		logTokenQuotaHold(tokenQuotaHoldLogFields{
-			TokenID: req.TokenID, UserID: req.UserID, HoldID: req.HoldID,
-			Quota: req.Quota, Delta: -req.Quota, Status: TokenQuotaHoldStatusActive,
-			Reason: req.Source, Source: req.Source,
-		})
-	}
+	logTokenQuotaHold(tokenQuotaHoldLogFields{
+		TokenID: req.TokenID, UserID: req.UserID, HoldID: req.HoldID,
+		Quota: req.Quota, Delta: -appliedDelta, Status: TokenQuotaHoldStatusActive,
+		Reason: req.Source, Source: req.Source,
+	})
 	return reserved, nil
 }
 
-func rollbackCacheHoldReserve(tokenID int, key string, taken int) {
-	if taken <= 0 || key == "" {
+// undoCacheHoldDelta 撤销事务里已写入 Redis、却没等到数据库提交的净增量；
+// 退不回去就作废整个缓存，绝不让缓存留着数据库不认的增量。
+func undoCacheHoldDelta(tokenID int, key string, pending int) {
+	if pending == 0 || key == "" || !common.RedisEnabled {
 		return
 	}
-	if _, err := cacheApplyTokenQuotaDelta(tokenID, key, int64(taken)); err != nil {
+	if _, err := cacheApplyTokenQuotaDelta(tokenID, key, -int64(pending)); err != nil {
 		common.SysError(common.LogText("failed to compensate cached token quota hold: %s", err.Error()))
+		if fenceErr := invalidateTokenCacheForMutation(key); fenceErr != nil {
+			common.SysError(common.LogText("failed to invalidate token cache after hold compensation: %s", fenceErr.Error()))
+		}
 	}
 }
 
-// ReleaseTokenQuotaHold 用 CAS 把 active hold 释放掉并回补唯一一次额度。
+// ReleaseTokenQuotaHold 用 CAS 把 active hold 释放掉并全额回补，只回补一次。
 // 返回的 quota 只有赢家非零；重复释放、结算 / 退款重放都是 no-op。
 func ReleaseTokenQuotaHold(holdID, reason string) (int, bool, error) {
-	return releaseTokenQuotaHoldAt(holdID, reason, common.GetTimestamp())
+	holdQuota, _, released, err := settleTokenQuotaHoldAt(holdID, 0, reason, common.GetTimestamp())
+	return holdQuota, released, err
 }
 
-func releaseTokenQuotaHoldAt(holdID, reason string, releasedAt int64) (int, bool, error) {
+// SettleTokenQuotaHold 用 CAS 释放 active hold，并在同一事务里只把实际消费留在子 Key 上：
+// 净回补 hold.Quota - min(charge, hold.Quota)，数据库与 Redis 同步。重复调用是 no-op，
+// 释放没有成功时 charged 与 holdQuota 为零，调用方不得再另行扣回。
+func SettleTokenQuotaHold(holdID string, charge int, reason string) (holdQuota, charged int, released bool, err error) {
+	return settleTokenQuotaHoldAt(holdID, charge, reason, common.GetTimestamp())
+}
+
+func settleTokenQuotaHoldAt(holdID string, charge int, reason string, releasedAt int64) (int, int, bool, error) {
+	holdQuota, credited, released, err := adjustTokenQuotaHold(holdID, true, charge, reason, releasedAt)
+	return holdQuota, credited, released, err
+}
+
+// ShrinkTokenQuotaHold 把 active hold 的在途额度收敛到 target（只减不增），差额原路退回子 Key。
+func ShrinkTokenQuotaHold(holdID string, target int) (int, bool, error) {
+	_, credited, resized, err := adjustTokenQuotaHold(holdID, false, target, "", 0)
+	return credited, resized, err
+}
+
+// adjustTokenQuotaHold 在一个事务里完成 hold 的 CAS 与子 Key 的净回补。
+// release 为 true 时把 hold 置为 released 并只保留 keep 作为已消费额度；
+// 为 false 时把在途额度收敛到 keep。两种情形的净回补都是「原在途额度 − keep」，
+// 先写 Redis 再提交数据库，事务失败或重试时 Redis 增量原路退回。
+func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, releasedAt int64) (holdQuota, credited int, changed bool, err error) {
 	if holdID == "" {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
 	var hold TokenQuotaHold
-	var released bool
-	err := runWischoicerTx(func(tx *gorm.DB) error {
+	var tokenKey string
+	var cachePending int
+	err = runWischoicerTx(func(tx *gorm.DB) error {
+		undoCacheHoldDelta(hold.TokenId, tokenKey, cachePending)
+		cachePending, changed = 0, false
+
 		if err := lockForUpdate(tx).Where("hold_id = ? AND status = ?", holdID, TokenQuotaHoldStatusActive).
 			First(&hold).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -264,51 +317,60 @@ func releaseTokenQuotaHoldAt(holdID, reason string, releasedAt int64) (int, bool
 			}
 			return err
 		}
-		result := tx.Model(&TokenQuotaHold{}).
-			Where("id = ? AND status = ?", hold.Id, TokenQuotaHoldStatusActive).
-			Updates(map[string]any{
-				"status":      TokenQuotaHoldStatusReleased,
-				"released_at": releasedAt,
-				"released_by": reason,
-			})
+		keep = min(max(keep, 0), hold.Quota)
+		if !release && hold.Quota <= keep {
+			return nil
+		}
+		credit := hold.Quota - keep
+		if common.RedisEnabled {
+			var token Token
+			if err := tx.Unscoped().Select("key").Where("id = ?", hold.TokenId).First(&token).Error; err != nil {
+				return err
+			}
+			tokenKey = token.Key
+			if _, err := cacheApplyTokenQuotaDelta(hold.TokenId, tokenKey, int64(credit)); err != nil {
+				return fmt.Errorf("token quota hold cache credit unavailable: %w", err)
+			}
+			cachePending = credit
+		}
+		updates := map[string]any{"quota": keep}
+		if release {
+			updates["status"] = TokenQuotaHoldStatusReleased
+			updates["released_at"] = releasedAt
+			updates["released_by"] = reason
+		}
+		cas := tx.Model(&TokenQuotaHold{}).Where("id = ? AND status = ?", hold.Id, TokenQuotaHoldStatusActive)
+		if !release {
+			cas = cas.Where("quota = ?", hold.Quota)
+		}
+		result := cas.Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
 			return nil
 		}
-		cacheKey := ""
-		if common.RedisEnabled {
-			var token Token
-			if err := tx.Unscoped().Select("key").Where("id = ?", hold.TokenId).First(&token).Error; err == nil {
-				cacheKey = token.Key
-			}
-		}
-		if cacheKey != "" {
-			if _, err := cacheApplyTokenQuotaDelta(hold.TokenId, cacheKey, int64(hold.Quota)); err != nil {
-				return err
-			}
-		}
-		released = true
-		// 与 hold CAS 同事务回补：软删令牌也要用 Unscoped 写回余额。
+		// 软删令牌也要用 Unscoped 写回余额，在途结算不因令牌状态丢失回补。
 		if err := tx.Unscoped().Model(&Token{}).Where("id = ?", hold.TokenId).Updates(map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", hold.Quota),
-			"used_quota":    gorm.Expr("used_quota - ?", hold.Quota),
+			"remain_quota":  gorm.Expr("remain_quota + ?", credit),
+			"used_quota":    gorm.Expr("used_quota - ?", credit),
 			"accessed_time": releasedAt,
 		}).Error; err != nil {
 			return err
 		}
+		holdQuota, credited, changed = hold.Quota, credit, true
 		return nil
 	})
-	if err != nil || !released {
-		return 0, false, err
+	if err != nil || !changed {
+		undoCacheHoldDelta(hold.TokenId, tokenKey, cachePending)
+		return 0, 0, false, err
 	}
 	logTokenQuotaHold(tokenQuotaHoldLogFields{
 		TokenID: hold.TokenId, UserID: hold.UserId, HoldID: holdID,
-		Quota: hold.Quota, Delta: hold.Quota, Status: TokenQuotaHoldStatusReleased,
-		Reason: reason, Source: hold.Source, Released: true,
+		Quota: holdQuota, Delta: credited, Status: hold.Status,
+		Reason: reason, Source: hold.Source, Released: release,
 	})
-	return hold.Quota, true, nil
+	return holdQuota, credited, true, nil
 }
 
 // ReclaimExpiredTokenQuotaHolds 扫 active 且超时的 hold，逐条 CAS 释放并回补。
@@ -323,7 +385,7 @@ func ReclaimExpiredTokenQuotaHolds(now int64, limit int) (int, error) {
 	}
 	count := 0
 	for _, hold := range holds {
-		_, released, err := releaseTokenQuotaHoldAt(hold.HoldID, TokenQuotaHoldReleasedByReclaim, now)
+		_, _, released, err := settleTokenQuotaHoldAt(hold.HoldID, 0, TokenQuotaHoldReleasedByReclaim, now)
 		if err != nil {
 			return count, err
 		}
@@ -403,23 +465,20 @@ func StartTokenQuotaHoldSweep() {
 	})
 }
 
-// AdjustTokenQuotaForStrictCap 把受限子 Key 的实际消费从已释放的 hold 里扣回；
-// 绝不超过已预扣额度，也不得使余额为负（上限由 hold 的原子预扣保证）。
-func AdjustTokenQuotaForStrictCap(tokenID, quota int) error {
-	if quota <= 0 {
-		return nil
+// TokenQuotaHoldReleaseReason 只读查询 hold 的释放原因；hold 不存在时 found 为 false。
+func TokenQuotaHoldReleaseReason(holdID string) (releasedBy string, found bool, err error) {
+	if holdID == "" {
+		return "", false, nil
 	}
-	result := DB.Model(&Token{}).Where("id = ? AND remain_quota >= ?", tokenID, quota).
-		Updates(map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		})
-	if result.Error != nil {
-		return result.Error
+	var hold TokenQuotaHold
+	if err := DB.Select("status", "released_by").Where("hold_id = ?", holdID).First(&hold).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
-	if result.RowsAffected != 1 {
-		return fmt.Errorf("strict token quota cap balance cannot cover %d", quota)
+	if hold.Status != TokenQuotaHoldStatusReleased {
+		return "", false, nil
 	}
-	return nil
+	return hold.ReleasedBy, true, nil
 }

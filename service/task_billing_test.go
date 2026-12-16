@@ -2032,9 +2032,142 @@ func TestReleaseStrictTaskHold_PrefersPublicTaskID(t *testing.T) {
 	task.TaskID = "legacy_task_id"
 	task.PrivateData.PublicTaskID = "task_public_1"
 	task.PrivateData.SubmitRequestId = "legacy_request_id"
-	releaseStrictTaskHold(task, model.TokenQuotaHoldReleasedBySettle, 80)
+	settleStrictTaskTokenQuota(task, 80)
 	assert.Equal(t, 20, getTokenRemainQuota(t, 995), "释放后按实际消费扣回，不多退")
 	var hold model.TokenQuotaHold
 	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_1").First(&hold).Error)
 	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}
+
+// PR-B R1 回归（阻断 2）：差额退款只走一次 hold 释放，不再叠加 taskAdjustTokenQuota 双倍退款。
+func TestRecalculateTaskQuota_StrictDeltaRefundReleasesOnce(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 991, 991, 991
+	const preConsumed, actualQuota = 80, 30
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-refund-delta-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r1", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_public_r1"
+	task.PrivateData.PublicTaskID = "task_public_r1"
+
+	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("strict cap refund"))
+
+	assert.Equal(t, 70, getTokenRemainQuota(t, tokenID), "只退回未消费的 50，不叠加全额退款")
+	assert.Equal(t, actualQuota, getTokenUsedQuota(t, tokenID))
+	assert.Equal(t, actualQuota, task.Quota)
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_r1").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}
+
+// PR-B R1 回归（阻断 2）：按次计费等不经过差额结算的成功任务也要在终态释放 hold 并留下预扣额。
+func TestFinalizeTerminalTask_StrictPerCallSuccessReleasesHold(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 992, 992, 992
+	const preConsumed = 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-percall-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r2", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_public_r2"
+	task.PrivateData.PublicTaskID = "task_public_r2"
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.BillingContext.PerCallBilling = true
+
+	finalizeTerminalTask(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+
+	assert.Equal(t, 20, getTokenRemainQuota(t, tokenID), "按次成功留下预扣额")
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_r2").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+	assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, hold.ReleasedBy)
+}
+
+// PR-B R1 回归（阻断 2）：预扣精确命中的成功任务同样释放 hold。
+func TestRecalculateTaskQuota_StrictExactSettleReleasesHold(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 993, 993, 993
+	const preConsumed = 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-exact-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r3", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_public_r3"
+	task.PrivateData.PublicTaskID = "task_public_r3"
+
+	RecalculateTaskQuota(ctx, task, preConsumed, common.NewMessage("exact settle"))
+
+	assert.Equal(t, 20, getTokenRemainQuota(t, tokenID))
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_r3").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}
+
+// PR-B R1 回归（阻断 2）：提交结果未知时 hold 按预扣结算，人工退款时资金与子 Key 一并退回。
+func TestRefundTaskQuota_StrictAfterUnknownSubmitSettle(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 994, 994, 994
+	const preConsumed = 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-unknown-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r4", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = "task_public_r4"
+	task.PrivateData.PublicTaskID = "task_public_r4"
+	// 提交结果未知：hold 按预扣结算（消费留在子 Key，与资金侧一致）。
+	_, _, released, err := model.SettleTokenQuotaHold("task_public_r4", preConsumed, model.TokenQuotaHoldReleasedBySettle)
+	require.NoError(t, err)
+	require.True(t, released)
+
+	assert.True(t, RefundTaskQuota(ctx, task, "manual review refund"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, tokenID), "人工退款时 hold 已按预扣结算，子 Key 一并退回")
 }

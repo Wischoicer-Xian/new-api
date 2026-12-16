@@ -93,11 +93,16 @@ type RelayInfo struct {
 	TokenStrictQuotaCap    bool   // 受限子 Key：单次调用按最大可能费用预扣，终态只退不追
 	StrictTokenRemainQuota int    // 受限子 Key 的剩余余额，按余额反推 max_tokens
 	StrictQuotaHoldID      string // 受限子 Key 在途预占的关联标识
-	strictPromptTokens     int
-	TokenHidden            bool
-	StartTime              time.Time
-	FirstResponseTime      time.Time
-	isFirstResponse        bool
+	// StrictMaxOutputTokens 是受限子 Key 本次调用最终生效的输出上限，透传路径按它改写请求体。
+	StrictMaxOutputTokens int
+	// RetainStrictQuotaHold 为 true 表示结算发生在异步任务的提交阶段：hold 留到任务终态，
+	// 只把在途额度收敛到提交额，不释放。
+	RetainStrictQuotaHold bool
+	strictPromptTokens    int
+	TokenHidden           bool
+	StartTime             time.Time
+	FirstResponseTime     time.Time
+	isFirstResponse       bool
 	//SendLastReasoningResponse bool
 	IsStream               bool
 	IsGeminiBatchEmbedding bool

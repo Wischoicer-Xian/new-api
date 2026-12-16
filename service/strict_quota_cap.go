@@ -1,80 +1,202 @@
 package service
 
 import (
+	"errors"
 	"math"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/samber/lo"
 )
 
-// strictQuotaMaxOutputTokens 是余额反推的硬上界，沿用 max_tokens 家族的既有边界口径。
+// strictQuotaMaxOutputTokens 是反推输出上限的硬上界，沿用 max_tokens 家族的既有边界口径。
 const strictQuotaMaxOutputTokens = common.MaxQuota / 2
 
-// ApplyStrictQuotaCap 把受限子 Key 的最大可能费用折进预扣估算，并把输出上限注入请求 DTO。
-// 非受限 Key 返回原预扣额度；受限 Key 未传 max_tokens 时按剩余余额反推，已传的只收紧。
-func ApplyStrictQuotaCap(info *relaycommon.RelayInfo, meta *types.TokenCountMeta, baseQuota int) (int, error) {
+// ErrStrictTokenQuotaInsufficient 表示受限子 Key 的余额付不起输入加一个输出 token。
+var ErrStrictTokenQuotaInsufficient = errors.New("strict token quota cannot cover the request")
+
+var errStrictQuotaCapUnsupported = errors.New("strict token quota cap does not support this request format")
+
+// ApplyStrictQuotaCap 把受限子 Key 的单次调用收紧到余额可支付的输出上限，并折进预扣估算。
+// 非受限 Key 原样返回 baseQuota。受限 Key 未传 max_tokens 时按剩余余额反推并注入
+// （不超过仓内默认输出上限），已传的只收紧到可支付上限；按张、按时长、只按输入计费的格式
+// 没有输出 token 维度，预扣不变。tiered 表达式的预扣与快照由调用方按收紧后的 meta.MaxTokens
+// 重算，recompute 为 true 时返回的 quota 不作数。
+func ApplyStrictQuotaCap(info *relaycommon.RelayInfo, meta *types.TokenCountMeta, baseQuota int) (quota int, recompute bool, err error) {
 	if info == nil || !info.TokenStrictQuotaCap {
-		return baseQuota, nil
+		return baseQuota, false, nil
 	}
-	multiplier, err := operation_setting.InputPreConsumeMultiplier()
-	if err != nil {
-		return 0, err
+	if meta == nil {
+		return 0, false, errors.New("strict token quota cap requires a token count meta")
 	}
-	modelRatio := info.PriceData.ModelRatio
-	completionRatio := info.PriceData.CompletionRatio
-	groupRatio := info.PriceData.GroupRatioInfo.GroupRatio
-	outputCost := math.Ceil(math.Max(modelRatio*completionRatio*groupRatio, 0))
-	if outputCost < 1 {
-		outputCost = 1
+	known, hasOutput := strictQuotaOutputDimension(info.Request)
+	if !known {
+		return 0, false, errStrictQuotaCapUnsupported
 	}
-	remain := max(info.StrictTokenRemainQuota, 0)
-	affordable := int(math.Floor(float64(remain) / outputCost))
-	affordable = min(affordable, strictQuotaMaxOutputTokens)
+	if !hasOutput {
+		return baseQuota, false, nil
+	}
+
+	tiered := info.TieredBillingSnapshot != nil
+	fixedPrice := !tiered && (info.PriceData.UsePrice || info.PriceData.ModelRatio <= 0)
+	affordable := strictQuotaMaxOutputTokens
+	outputCost := info.PriceData.CompletionRatio * info.PriceData.ModelRatio * info.PriceData.GroupRatioInfo.GroupRatio
+	switch {
+	case tiered:
+		// 表达式费用已含输入，按整笔余额反推。
+		affordable, err = strictTieredAffordableTokens(info)
+		if err != nil {
+			return 0, false, err
+		}
+	case fixedPrice:
+		// 输出不按 token 计费，不按余额反推。
+	case outputCost > 0:
+		// 标准 token 倍率：先扣掉输入预扣，再按输出单价反推。
+		budget := info.StrictTokenRemainQuota - baseQuota
+		if float64(budget) < outputCost {
+			return 0, false, ErrStrictTokenQuotaInsufficient
+		}
+		affordable = min(affordable, int(math.Floor(float64(budget)/outputCost)))
+	}
 	requested := meta.MaxTokens
-	if requested <= 0 || requested > affordable {
+	switch {
+	case requested <= 0:
+		requested = min(affordable, strictQuotaDefaultMaxTokens(info))
+	case requested > affordable:
 		requested = affordable
+	}
+	if requested < 1 {
+		return 0, false, ErrStrictTokenQuotaInsufficient
+	}
+	if requested != meta.MaxTokens {
 		if err := injectStrictMaxTokens(info.Request, requested); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 	meta.MaxTokens = requested
-	if info.PriceData.UsePrice || info.TieredBillingSnapshot != nil || modelRatio <= 0 {
-		// 固定价 / tiered 表达式的预扣已由对应 price helper 算好，这里只限制上游输出。
-		return baseQuota, nil
+	info.StrictMaxOutputTokens = requested
+
+	switch {
+	case tiered:
+		if info.TieredBillingSnapshot.EstimatedCompletionTokens != requested {
+			return baseQuota, true, nil
+		}
+		return baseQuota, false, nil
+	case fixedPrice:
+		return baseQuota, false, nil
 	}
-	promptQuota := float64(info.GetStrictPromptTokens()) * multiplier * modelRatio * groupRatio
-	outputQuota := float64(requested) * completionRatio * modelRatio * groupRatio
-	quota, clamp := common.QuotaFromFloatChecked(promptQuota + outputQuota)
+	quota, clamp := common.QuotaFromFloatChecked(float64(baseQuota) + float64(requested)*outputCost)
 	if clamp != nil {
-		return 0, clamp
+		return 0, false, clamp
 	}
-	info.QuotaClamp = clamp
-	return max(quota, baseQuota), nil
+	return quota, false, nil
 }
 
-// injectStrictMaxTokens 写回请求 DTO 的 max_tokens 家族字段；不支持的格式按已验证边界拒单。
+// strictQuotaOutputDimension 报告请求格式是否是受限子 Key 可处理的已知格式，以及它是否按输出 token 计费。
+func strictQuotaOutputDimension(request any) (known, hasOutput bool) {
+	switch request.(type) {
+	case *dto.GeneralOpenAIRequest, *dto.OpenAIResponsesRequest, *dto.ClaudeRequest, *dto.GeminiChatRequest:
+		return true, true
+	case *dto.ImageRequest, *dto.AudioRequest, *dto.EmbeddingRequest, *dto.RerankRequest,
+		*dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest, *dto.OpenAIResponsesCompactionRequest,
+		*dto.AlphaSearchRequest, *dto.DeepSeekToolsRequest:
+		return true, false
+	}
+	return false, false
+}
+
+// strictQuotaDefaultMaxTokens 是未传 max_tokens 时注入的默认输出上限，沿用仓内已有的
+// claude.default_max_tokens（按模型可配，默认 8192）；配置为 0 或负数表示不设默认上限。
+func strictQuotaDefaultMaxTokens(info *relaycommon.RelayInfo) int {
+	if limit := model_setting.GetClaudeSettings().GetDefaultMaxTokens(info.OriginModelName); limit > 0 {
+		return limit
+	}
+	return strictQuotaMaxOutputTokens
+}
+
+// strictTieredQuota 用冻结的 tiered 快照重估给定输出上限下的预扣额度，公式与提交时的 price helper 相同。
+func strictTieredQuota(info *relaycommon.RelayInfo, completionTokens int) (int, error) {
+	snapshot := info.TieredBillingSnapshot
+	if snapshot == nil || info.BillingRequestInput == nil {
+		return 0, errors.New("strict token quota cap requires a tiered billing snapshot")
+	}
+	promptTokens := info.GetStrictPromptTokens()
+	rawCost, trace, err := billingexpr.RunExprByHashWithRequest(snapshot.ExprString, snapshot.ExprHash, billingexpr.TokenParams{
+		P:   float64(promptTokens),
+		C:   float64(completionTokens),
+		Len: float64(promptTokens + completionTokens),
+	}, *info.BillingRequestInput)
+	if err != nil {
+		return 0, err
+	}
+	_, quota, err := billingexpr.TokenPreConsumeQuota(rawCost, trace, snapshot.QuotaPerUnit, snapshot.PreConsumeMultiplier, snapshot.GroupRatio)
+	return quota, err
+}
+
+// strictTieredAffordableTokens 在剩余余额内反推最大输出 token 数。表达式费用随输出只增不减，
+// 二分查找；只保留确实落在预算内的取值，所以非单调表达式也不会放宽上限。
+func strictTieredAffordableTokens(info *relaycommon.RelayInfo) (int, error) {
+	budget := max(info.StrictTokenRemainQuota, 0)
+	fits := func(tokens int) bool {
+		quota, err := strictTieredQuota(info, tokens)
+		return err == nil && quota <= budget
+	}
+	if !fits(0) {
+		return 0, nil
+	}
+	low, high := 0, strictQuotaMaxOutputTokens
+	for low < high {
+		mid := low + (high-low+1)/2
+		if fits(mid) {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	return low, nil
+}
+
+// injectStrictMaxTokens 把输出上限写回请求 DTO 的 max_tokens 家族字段。
+// 同一族里出现多个字段时一并收紧，避免只改其中一个而留下未受限的字段。
 func injectStrictMaxTokens(request any, limit int) error {
-	if limit < 0 {
+	if limit <= 0 {
 		return common.NewMessage("invalid strict token quota cap")
 	}
 	value := uint(limit)
+	clamp := func(field **uint) {
+		if *field != nil && **field > value {
+			*field = lo.ToPtr(value)
+		}
+	}
 	switch req := request.(type) {
 	case *dto.GeneralOpenAIRequest:
-		if req.MaxCompletionTokens != nil {
-			req.MaxCompletionTokens = lo.ToPtr(value)
-		} else {
+		clamp(&req.MaxTokens)
+		clamp(&req.MaxCompletionTokens)
+		if req.MaxTokens == nil && req.MaxCompletionTokens == nil {
 			req.MaxTokens = lo.ToPtr(value)
 		}
 	case *dto.OpenAIResponsesRequest:
-		req.MaxOutputTokens = lo.ToPtr(value)
+		clamp(&req.MaxOutputTokens)
+		if req.MaxOutputTokens == nil {
+			req.MaxOutputTokens = lo.ToPtr(value)
+		}
 	case *dto.ClaudeRequest:
-		req.MaxTokens = lo.ToPtr(value)
+		clamp(&req.MaxTokens)
+		clamp(&req.MaxTokensToSample)
+		if req.MaxTokens == nil && req.MaxTokensToSample == nil {
+			req.MaxTokens = lo.ToPtr(value)
+		}
 	case *dto.GeminiChatRequest:
-		req.GenerationConfig.MaxOutputTokens = lo.ToPtr(value)
+		clamp(&req.GenerationConfig.MaxOutputTokens)
+		if req.GenerationConfig.MaxOutputTokens == nil {
+			req.GenerationConfig.MaxOutputTokens = lo.ToPtr(value)
+		}
+	default:
+		return errStrictQuotaCapUnsupported
 	}
 	return nil
 }

@@ -916,7 +916,6 @@ func TestGetTokenUsageSummary_ReturnsNetConsumptionOnlyForOwnToken(t *testing.T)
 // 在途预占只读查询：平铺信封、camelCase、停用/软删仍可查、越权被拒、无明文 Key。
 func TestGetTokenInFlight_ReturnsOnlyOwnActiveHolds(t *testing.T) {
 	db := setupWalletMachineTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.TokenQuotaHold{}))
 	own := model.Token{UserId: 42, Name: "hold-own", Key: "{{SECRET_p9pml54x}}", Status: common.TokenStatusEnabled}
 	other := model.Token{UserId: 43, Name: "hold-other", Key: "{{SECRET_zv9cdwbd}}", Status: common.TokenStatusEnabled}
 	require.NoError(t, db.Create(&own).Error)

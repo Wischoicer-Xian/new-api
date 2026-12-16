@@ -2814,3 +2814,48 @@ func TestApplyPluginParamOverrideReturnsOnlyItsHeaderChanges(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "Blocked", returned.Code)
 }
+
+// R1 回归（重要 7）：受限子 Key 的透传请求体按同一输出上限收紧 max_tokens 家族字段；
+// 已有字段只往收紧方向改，缺失时按格式默认键注入，非法 JSON 报错。
+func TestPatchStrictPassthroughMaxTokens(t *testing.T) {
+	t.Run("openai clamps every present field and injects the capability key", func(t *testing.T) {
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"model":"gpt-6","max_tokens":999999,"max_completion_tokens":100}`), types.RelayFormatOpenAI, 500, true)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"model":"gpt-6","max_tokens":500,"max_completion_tokens":100}`, string(out), "已低于上限的字段保持原值")
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{"model":"gpt-6"}`), types.RelayFormatOpenAI, 500, true)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"model":"gpt-6","max_completion_tokens":500}`, string(out))
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{"model":"gpt-4o"}`), types.RelayFormatOpenAI, 500, false)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"model":"gpt-4o","max_tokens":500}`, string(out))
+	})
+	t.Run("claude keeps the legacy sample key when only it is present", func(t *testing.T) {
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"max_tokens_to_sample":4096}`), types.RelayFormatClaude, 300, false)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"max_tokens_to_sample":300}`, string(out))
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{}`), types.RelayFormatClaude, 300, false)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"max_tokens":300}`, string(out))
+	})
+	t.Run("gemini accepts camel and snake generation configs", func(t *testing.T) {
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"generation_config":{"max_output_tokens":4096}}`), types.RelayFormatGemini, 300, false)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"generation_config":{"max_output_tokens":300}}`, string(out))
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{}`), types.RelayFormatGemini, 300, false)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"generationConfig":{"maxOutputTokens":300}}`, string(out))
+	})
+	t.Run("responses uses max_output_tokens", func(t *testing.T) {
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"max_output_tokens":10}`), types.RelayFormatOpenAIResponses, 300, false)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"max_output_tokens":10}`, string(out))
+	})
+	t.Run("invalid json is rejected instead of passing through", func(t *testing.T) {
+		_, err := PatchStrictPassthroughMaxTokens([]byte(`not-json`), types.RelayFormatOpenAI, 300, false)
+		require.Error(t, err)
+	})
+}

@@ -42,18 +42,34 @@ func TestTokenQuotaHold_DatabaseConcurrentReserveAndRelease(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 80, summary.InFlightQuota)
 
-	released := make([]bool, 2)
-	quotas := make([]int, 2)
-	for i, reason := range []string{TokenQuotaHoldReleasedBySettle, TokenQuotaHoldReleasedByRefund} {
+	// 并发「结算 60」与「全额退款」：CAS 只有一个赢家，子 Key 最终只留赢家的结果。
+	const settlers = 10
+	outcomes := make([]int, settlers)
+	for i := range settlers {
 		wg.Add(1)
-		go func(i int, reason string) {
+		go func(i int) {
 			defer wg.Done()
-			quota, ok, err := ReleaseTokenQuotaHold("hold:it-1", reason)
+			if i%2 == 0 {
+				_, credited, released, err := SettleTokenQuotaHold("hold:it-1", 60, TokenQuotaHoldReleasedBySettle)
+				require.NoError(t, err)
+				if released {
+					outcomes[i] = credited
+				}
+				return
+			}
+			credited, released, err := ReleaseTokenQuotaHold("hold:it-1", TokenQuotaHoldReleasedByRefund)
 			require.NoError(t, err)
-			quotas[i], released[i] = quota, ok
-		}(i, reason)
+			if released {
+				outcomes[i] = credited
+			}
+		}(i)
 	}
 	wg.Wait()
-	assert.Equal(t, 80, quotas[0]+quotas[1])
-	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	totalCredited := 0
+	for _, credited := range outcomes {
+		totalCredited += credited
+	}
+	remain := reloadToken(t, token.Id).RemainQuota
+	assert.Equal(t, remain-20, totalCredited, "回补总额与余额变化一致，且只有一个赢家")
+	assert.True(t, remain == 40 || remain == 100, "结算 60 留 20 → 余额 40；全额退款 → 余额 100，实际 %d", remain)
 }

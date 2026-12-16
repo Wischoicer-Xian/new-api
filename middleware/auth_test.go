@@ -702,6 +702,7 @@ func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 	router.POST("/api/token/ensure", UserAuth(), ensureStub)
 	router.POST("/api/token/:id/quota", UserAuth(), ok)
 	router.GET("/api/token/:id/usage-summary", UserAuth(), ok)
+	router.GET("/api/token/:id/in-flight", UserAuth(), ok)
 	call := func(method, path, token string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(method, path, nil)
 		request.Header.Set("Authorization", "Bearer "+token)
@@ -729,6 +730,8 @@ func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 		{"api_key:write adjusts quota", http.MethodPost, "/api/token/1/quota", keyWriter, http.StatusOK, `{"id":`},
 		{"api_key:read reads the usage summary", http.MethodGet, "/api/token/1/usage-summary", keyReader, http.StatusOK, `{"id":`},
 		{"api_key:write alone cannot read the usage summary", http.MethodGet, "/api/token/1/usage-summary", keyWriter, http.StatusForbidden, routeDenied},
+		{"api_key:read reads in-flight holds", http.MethodGet, "/api/token/1/in-flight", keyReader, http.StatusOK, `{"id":`},
+		{"api_key:write alone cannot read in-flight holds", http.MethodGet, "/api/token/1/in-flight", keyWriter, http.StatusForbidden, routeDenied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := call(test.method, test.path, test.token)

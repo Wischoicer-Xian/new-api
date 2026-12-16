@@ -868,6 +868,11 @@ func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task 
 	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {
 		RefundTaskQuota(ctx, task, task.FailReason)
 	}
+	if task.Status == model.TaskStatusSuccess {
+		// 成功任务的终态兜底：按次计费、表达式求值失败保留预扣等路径不经过 RecalculateTaskQuota，
+		// 在途预占也要在这里释放并留下预扣额；hold 已释放时是 no-op，不会重复扣回。
+		settleStrictTaskTokenQuota(task, task.Quota)
+	}
 	reportFinalTask(task)
 }
 

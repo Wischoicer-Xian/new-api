@@ -64,7 +64,11 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
 	if relayInfo.Billing != nil {
+		// 受限子 Key 终态只退不追：日志、通知与结算都按封顶后的实际消费口径。
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
+		if relayInfo.TokenStrictQuotaCap && actualQuota > preConsumed {
+			actualQuota = preConsumed
+		}
 		delta := actualQuota - preConsumed
 
 		if delta > 0 {

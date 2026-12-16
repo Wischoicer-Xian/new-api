@@ -53,9 +53,20 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
 	}
-	quota, err := service.ApplyStrictQuotaCap(info, meta, priceData.QuotaToPreConsume)
+	quota, recompute, err := service.ApplyStrictQuotaCap(info, meta, priceData.QuotaToPreConsume)
 	if err != nil {
+		if errors.Is(err, service.ErrStrictTokenQuotaInsufficient) {
+			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+		}
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+	}
+	if recompute {
+		// tiered 表达式：按收紧后的输出上限重算预扣与快照，公式与首次估算完全一致。
+		priceData, err = helper.ModelPriceHelper(c, info, tokens, meta)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+		}
+		quota = priceData.QuotaToPreConsume
 	}
 	return service.PreConsumeBilling(c, quota, info)
 }

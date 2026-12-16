@@ -98,7 +98,10 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if newAPIError = requestplugin.PassThrough(c, info, storage); newAPIError != nil {
 			return newAPIError
 		}
-		requestBody = common.NewReplayableBodyReader(storage)
+		requestBody, newAPIError = strictPassthroughRequestBody(c, info, storage)
+		if newAPIError != nil {
+			return newAPIError
+		}
 	} else {
 		// 使用 ConvertGeminiRequest 转换请求格式
 		convertedRequest, err := adaptor.ConvertGeminiRequest(c, info, request)

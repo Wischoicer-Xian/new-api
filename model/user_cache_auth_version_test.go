@@ -47,6 +47,8 @@ func useUserCacheMiniRedis(t *testing.T) *miniredis.Miniredis {
 	common.SyncFrequency = 2
 	common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() {
+		// 先等在途的两阶段缓存删除结束，避免它的延迟 goroutine 读到换掉的全局连接。
+		WaitForWischoicerCacheInflight(3 * time.Second)
 		_ = common.RDB.Close()
 		common.RedisEnabled = oldRedisEnabled
 		common.RDB = oldRDB

@@ -701,6 +701,8 @@ func executeTaskSubmissionWith(
 			unknown := !providerRejected && (result != nil || c.GetBool(pluginruntime.ContextKeySubmitAttempted) || taskErr == nil || taskErr.NoRetry || !taskErr.LocalError)
 			markTaskSubmitIntentOutcome(submitIntent, unknown, stage)
 			if unknown {
+				// 资金侧保留预扣等人工核对，受限子 Key 的在途预占按同一笔预扣结算，两侧口径一致。
+				service.SettleStrictQuotaHoldForUnknownSubmit(relayInfo)
 				return
 			}
 		}
@@ -978,6 +980,9 @@ func executeTaskSubmissionWith(
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
+	// 受限子 Key 的在途预占要留到异步任务的终态：提交阶段只把预扣额收敛到提交额，不释放 hold。
+	// 立即终态或已经把厂商的事件流转发给客户端的提交，在这一次结算里就走完终态。
+	relayInfo.RetainStrictQuotaHold = !immediateTerminal && !c.Writer.Written()
 	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
 		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
