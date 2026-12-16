@@ -150,7 +150,13 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **外部充值额度：** billing 的 reserve/credit 协议允许单笔充值 quota 超过 `common.MaxQuota`（单请求消费的 int32 饱和值），但不得超过 `common.WischoicerMaxUserQuota`；`wischoicer_recharge_credits.quota` 必须保持 `BIGINT`，以支持 ¥100000 对应的 500 亿 quota。
 
-**令牌额度原语（Scoped PAT，周期规则归 wischoicer-user）：** `POST /api/token/:id/quota` 的 `delta` 为正加额、为负减额，按 `(user_id, idempotencyKey)` 幂等，同键换令牌或换金额返回 `409 QUOTA_ADJUSTMENT_CONFLICT`。减额默认按实际可扣减额结算并扣到 0 为止，`appliedDelta` 是实际扣减量；传 `clampToZero=false` 则余额不够扣满时返回 `409 QUOTA_INSUFFICIENT` 且不落流水。余额扣到 0 后令牌置 `Exhausted`，加额恢复。减额只动 `remain_quota`，不动 `used_quota`；减额改余额必须走增量表达式并在事务里锁令牌行，开 Redis 时先与预扣在同一段 Lua 里扣缓存，Redis 不可用或围栏期内拿不到权威余额时失败关闭。`period` 只进审计与结构化日志。`GET /api/token/:id/usage-summary?startTimestamp=&endTimestamp=`（Unix 秒闭区间，最多 92 天）按 `logs (token_id, created_at)` 复合索引聚合消费与退款，令牌停用或软删后仍可查；消费日志关闭时返回 `503 USAGE_LOGS_DISABLED`。改动 `logs` 的索引只能走 `AutoMigrate` 可重复执行的路径，并在 SQLite、MySQL、PostgreSQL 上各验证一次建表与升级。
+**令牌额度原语（Scoped PAT，周期规则归 wischoicer-user）：** `POST /api/token/:id/quota` 的 `delta` 为正加额、为负减额，按 `(user_id, idempotencyKey)` 幂等，同键换令牌或换金额返回 `409 QUOTA_ADJUSTMENT_CONFLICT`。减额默认按实际可扣减额结算并扣到 0 为止，`appliedDelta` 是实际扣减量；传 `clampToZero=false` 则余额不够扣满时返回 `409 QUOTA_INSUFFICIENT` 且不落流水。余额扣到 0 后令牌置 `Exhausted`，加额恢复。减额只动 `remain_quota`，不动 `used_quota`；减额改余额必须走增量表达式并在事务里锁令牌行，开 Redis 时先与预扣在同一段 Lua 里扣缓存，Redis 不可用或围栏期内拿不到权威余额时失败关闭。`period` 只进审计与结构化日志。
+
+**减额对停用 / 过期令牌放行（与加额不对称，#26 裁决）**：成员停用、移除后仍要能把子 Key 余额追平到目标值，A2 也要求停用或软删的 Key 仍可查实际净消费，所以这两类令牌允许减额且不改写原状态；加额仍返回 `409 TOKEN_UNAVAILABLE`，软删是终态、按 `404 TOKEN_NOT_FOUND` 处理。`TestAdjustTokenQuota_DecreaseAppliesToDisabledAndExpiredTokens` 与 `TestAdjustTokenQuota_DecreaseBeforeSoftDeleteAndUsageStaysQueryable` 钉住这条不对称与完整链条。
+
+`GET /api/token/:id/usage-summary?startTimestamp=&endTimestamp=`（Unix 秒闭区间，最多 92 天）按 `logs (token_id, created_at)` 复合索引聚合消费与退款，按日志记录时间归属；令牌停用或软删后仍可查。消费日志关闭时返回 `503 USAGE_LOGS_DISABLED`，不拿 0 冒充「没有消费」——#37 的快照遇到 503 必须按失败处理，否则会把「本期没消费」误判成可补拨。响应字段是 new-api 内部额度单位（不是分），#37 / #39 按 `common.QuotaPerUnit` 换算，一律向下取整。
+
+**索引与升级**：改动 `logs` 的索引只能走 `AutoMigrate` 可重复执行的路径，并在 SQLite、MySQL、PostgreSQL 上各验证一次建表与升级。PostgreSQL 对已存在的表做二次 `AutoMigrate` 有 gorm postgres + pgx 的基线阻塞（`insufficient arguments`，PR #58 已记录），本单不修：生产是 SQLite，升级路径已在 SQLite、MySQL 上验证，PostgreSQL 的集成用例把这个失败钉住；上线 PostgreSQL 前需先解决该阻塞或手工 `CREATE INDEX CONCURRENTLY idx_logs_token_id_created_at ON logs (token_id, created_at)`，供 #44 联调时核对。
 
 **Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
 
