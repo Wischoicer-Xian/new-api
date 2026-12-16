@@ -150,6 +150,8 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **外部充值额度：** billing 的 reserve/credit 协议允许单笔充值 quota 超过 `common.MaxQuota`（单请求消费的 int32 饱和值），但不得超过 `common.WischoicerMaxUserQuota`；`wischoicer_recharge_credits.quota` 必须保持 `BIGINT`，以支持 ¥100000 对应的 500 亿 quota。
 
+**令牌额度原语（Scoped PAT，周期规则归 wischoicer-user）：** `POST /api/token/:id/quota` 的 `delta` 为正加额、为负减额，按 `(user_id, idempotencyKey)` 幂等，同键换令牌或换金额返回 `409 QUOTA_ADJUSTMENT_CONFLICT`。减额默认按实际可扣减额结算并扣到 0 为止，`appliedDelta` 是实际扣减量；传 `clampToZero=false` 则余额不够扣满时返回 `409 QUOTA_INSUFFICIENT` 且不落流水。余额扣到 0 后令牌置 `Exhausted`，加额恢复。减额只动 `remain_quota`，不动 `used_quota`；减额改余额必须走增量表达式并在事务里锁令牌行，开 Redis 时先与预扣在同一段 Lua 里扣缓存，Redis 不可用或围栏期内拿不到权威余额时失败关闭。`period` 只进审计与结构化日志。`GET /api/token/:id/usage-summary?startTimestamp=&endTimestamp=`（Unix 秒闭区间，最多 92 天）按 `logs (token_id, created_at)` 复合索引聚合消费与退款，令牌停用或软删后仍可查；消费日志关闭时返回 `503 USAGE_LOGS_DISABLED`。改动 `logs` 的索引只能走 `AutoMigrate` 可重复执行的路径，并在 SQLite、MySQL、PostgreSQL 上各验证一次建表与升级。
+
 **Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
 
 - **Do not scatter tests for a small change:** For a focused feature or fix, extend an existing suitable test file first. If a new test file is necessary, add at most one and consolidate the key regression cases there. MUST NOT create separate test files for the same small feature across `controller/`, `service/`, `setting/`, or other layers merely because its call chain crosses those layers. Do not repeat fixtures and assertions at each layer. Keep the cases compact and focused on observable behavior; the number of production files touched is not a reason to add more test files.
