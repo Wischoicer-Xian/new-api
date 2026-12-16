@@ -9,6 +9,9 @@ export const meta = {
   version: "1.3.0",
   author: { name: "Wischoicer" },
   baseUrl: "https://img-api.apinebula.cc",
+  // Chat image models live on a different host than the image-task API. The
+  // channel binds one key for both, so both hosts are trusted recipients.
+  allowedHosts: ["apinebula.cc"],
   // Chat image models answer a synchronous multimodal call on the chat host,
   // while task image models return a pollable task on the image-task host.
   models: [
