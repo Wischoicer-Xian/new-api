@@ -2350,3 +2350,57 @@ func TestStrictTaskSettle_NeverReadsTokenRow(t *testing.T) {
 	assert.Equal(t, 70, getTokenRemainQuota(t, 9950), "终态兜底是 no-op，余额不得变成 120")
 	assert.Zero(t, *strictReads, "任务终态不再读令牌行的策略位")
 }
+
+// R3 回归（重要 1）：hold 被孤儿回收、释放记录又被 7 天清理后，迟到退款不能把子 Key 再退一笔。
+func TestRefundTaskQuota_StrictLateRefundAfterHoldCleanupDoesNotCreditToken(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9956
+	task := seedStrictTaskHold(t, userID, "strict-late-refund-key", "task_r3_late_refund")
+	wallet := getUserQuota(t, userID)
+	now := common.GetTimestamp()
+
+	reclaimed, err := model.ReclaimExpiredTokenQuotaHolds(now+model.TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Equal(t, 1, reclaimed, "2 小时后孤儿回收全额退回")
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950))
+
+	retained, err := model.DeleteReleasedTokenQuotaHolds(now + model.TokenQuotaHoldTimeoutSeconds + 10)
+	require.NoError(t, err)
+	assert.Zero(t, retained, "保留期内不得清理释放记录")
+
+	deleted, err := model.DeleteReleasedTokenQuotaHolds(now + model.TokenQuotaHoldTimeoutSeconds + model.TokenQuotaHoldRetentionSeconds + 2)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted, "释放记录过保留期后被清理")
+	var holdCount int64
+	require.NoError(t, model.DB.Model(&model.TokenQuotaHold{}).Where("hold_id = ?", "task_r3_late_refund").Count(&holdCount).Error)
+	assert.Zero(t, holdCount)
+
+	require.True(t, RefundTaskQuota(ctx, task, "late failure"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "查不到 hold 也不得退化成增量退款，余额不得变成 180")
+	assert.Equal(t, wallet+80, getUserQuota(t, userID), "资金退款与日志照常")
+}
+
+// R3 回归（重要 1）：读 hold 释放原因失败时 fail-closed，子 Key 与资金不双退。
+func TestRefundTaskQuota_StrictHoldReasonReadFailureIsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9957
+	task := seedStrictTaskHold(t, userID, "strict-hold-read-fail-key", "task_r3_hold_read_fail")
+	_, _, released, err := model.SettleTokenQuotaHold("task_r3_hold_read_fail", 0, model.TokenQuotaHoldReleasedByRefund)
+	require.NoError(t, err)
+	require.True(t, released)
+	wallet := getUserQuota(t, userID)
+
+	const callback = "test:fail_hold_release_reason_read"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		// 只让 TokenQuotaHoldReleaseReason 的投影读失败，避免把前面的 CAS 事务一起打断。
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "token_quota_holds" &&
+			len(tx.Statement.Selects) == 2 && tx.Statement.Selects[0] == "status" && tx.Statement.Selects[1] == "released_by" {
+			tx.AddError(errors.New("injected hold release reason read failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callback) })
+
+	require.True(t, RefundTaskQuota(ctx, task, "upstream failed"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "读失败不叠加增量退款")
+	assert.Equal(t, wallet+80, getUserQuota(t, userID), "资金退款照常")
+}

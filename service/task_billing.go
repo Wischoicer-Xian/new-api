@@ -533,13 +533,14 @@ func EvaluateTaskCompletionUsage(snap *billingexpr.BillingSnapshot, facts map[st
 type strictTaskTokenOutcome int
 
 const (
-	// strictTaskTokenNotHeld 表示没有在途 hold 可释放，子 Key 侧什么都没做。
+	// strictTaskTokenNotHeld 表示没有在途 hold 可释放，且调用方没有按非受限 Key 走增量扣减的义务。
 	strictTaskTokenNotHeld strictTaskTokenOutcome = iota
 	// strictTaskTokenByHold 表示本次由 hold 的 CAS 释放完成了子 Key 侧的结算。
 	strictTaskTokenByHold
 	// strictTaskTokenSettledEarlier 表示 hold 此前已按实际消费结算过（提交结果未知时按预扣结算）。
 	strictTaskTokenSettledEarlier
-	// strictTaskTokenAlreadyReturned 表示 hold 此前已由退款或孤儿回收退回，或本次释放失败。
+	// strictTaskTokenAlreadyReturned 表示 hold 此前已由退款或孤儿回收退回、释放记录已过 7 天保留期，
+	// 或本次释放 / 查询失败；这些情形一律不能再动子 Key 余额。
 	strictTaskTokenAlreadyReturned
 )
 
@@ -590,6 +591,8 @@ func settleStrictTaskTokenQuota(task *model.Task, actualQuota int) strictTaskTok
 }
 
 // refundStrictTaskTokenQuota 是失败 / 超时退款时的子 Key 侧处理。
+// 快照为受限且 holdId 非空时，只有「此前按预扣结算过」才允许叠加一次增量退款；
+// hold 已退回、释放记录已清理或查询失败都 fail-closed，绝不把「查不到 hold」当成普通 Key 再退一笔。
 func refundStrictTaskTokenQuota(task *model.Task) strictTaskTokenOutcome {
 	if task == nil || !task.PrivateData.StrictQuotaCap {
 		return strictTaskTokenNotHeld
@@ -611,14 +614,15 @@ func refundStrictTaskTokenQuota(task *model.Task) strictTaskTokenOutcome {
 		logger.LogError(nil, fmt.Sprintf("failed to read strict token quota hold task=%s holdId=%s: %s", task.TaskID, holdID, err.Error()))
 		return strictTaskTokenAlreadyReturned
 	}
-	if found && releasedBy != model.TokenQuotaHoldReleasedBySettle {
-		// 此前已由退款或孤儿回收退回，不能再退一次。
-		return strictTaskTokenAlreadyReturned
-	}
-	if found {
+	if found && releasedBy == model.TokenQuotaHoldReleasedBySettle {
 		return strictTaskTokenSettledEarlier
 	}
-	return strictTaskTokenNotHeld
+	if !found {
+		// 释放记录在 7 天保留期后被清理：子 Key 已由退款 / 孤儿回收退回过，不能再按普通 Key 增发。
+		logger.LogWarn(nil, fmt.Sprintf("strict token quota hold release record is gone before task refund task=%s holdId=%s",
+			task.TaskID, holdID))
+	}
+	return strictTaskTokenAlreadyReturned
 }
 
 // SettleStrictQuotaHoldForUnknownSubmit 在提交结果未知、资金侧保留预扣等人工核对时，

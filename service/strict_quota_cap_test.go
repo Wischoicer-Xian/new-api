@@ -12,6 +12,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -546,4 +547,32 @@ func TestPostTextConsumeQuota_StrictCapSyncsLogAndUsage(t *testing.T) {
 	assert.Equal(t, int64(preConsumed), getChannelUsedQuota(t, channelID), "渠道用量与实扣一致")
 	assert.Equal(t, 100-preConsumed, getTokenRemainQuota(t, tokenID), "子 Key 余额不变")
 	assert.Equal(t, 10000, getUserQuota64(t, userID), "封顶后差额为 0，结算不再动钱包")
+}
+
+// R3 回归（建议 2）：受限子 Key 即使余额高于 TrustQuotaUSD 门槛，也不得走信任旁路。
+func TestBillingSessionShouldTrust_StrictCapAlwaysPreConsumes(t *testing.T) {
+	trustQuota := common.QuotaPerUnit * operation_setting.GetQuotaSetting().TrustQuotaUSD
+	require.Greater(t, trustQuota, float64(0))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("token_quota", int(trustQuota)+1000)
+	for _, tc := range []struct {
+		name      string
+		strictCap bool
+		force     bool
+		wantTrust bool
+	}{
+		{name: "plain key trusts a high balance", wantTrust: true},
+		{name: "strict key never trusts", strictCap: true},
+		{name: "forced pre-consume never trusts", force: true},
+		{name: "strict key with forced pre-consume never trusts", strictCap: true, force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				UserId: 910, UserQuota: int(trustQuota) + 1000,
+				TokenStrictQuotaCap: tc.strictCap, ForcePreConsume: tc.force,
+			}
+			session := &BillingSession{relayInfo: info, funding: &WalletFunding{userId: 910}}
+			assert.Equal(t, tc.wantTrust, session.shouldTrust(c))
+		})
+	}
 }

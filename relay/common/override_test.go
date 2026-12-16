@@ -2844,9 +2844,9 @@ func TestPatchStrictPassthroughMaxTokens(t *testing.T) {
 			}
 		}
 	})
-	t.Run("integers within the limit and explicit zero stay", func(t *testing.T) {
+	t.Run("integer equivalents and explicit non-positive numbers stay", func(t *testing.T) {
 		for _, w := range wires {
-			for _, value := range []string{`1`, `50`, `300`, `1e2`, `0`} {
+			for _, value := range []string{`1`, `50`, `300`, `1e2`, `50.0`, `0`, `-1`, `-0.1`} {
 				out, err := PatchStrictPassthroughMaxTokens([]byte(render(w, value)), w.format, limit, false)
 				require.NoError(t, err, "%s %s", w.format, value)
 				assert.Equal(t, render(w, value), string(out), "%s %s", w.format, value)
