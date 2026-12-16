@@ -2089,6 +2089,8 @@ func useFileSQLiteDB(t *testing.T, dsnParams string, models ...any) {
 	require.NoError(t, db.AutoMigrate(models...))
 	DB, LOG_DB = db, db
 	t.Cleanup(func() {
+		// 先等在途的两阶段缓存删除结束，避免它的延迟 goroutine 读到换掉的全局连接。
+		WaitForWischoicerCacheInflight(3 * time.Second)
 		DB, LOG_DB = originalDB, originalLogDB
 		require.NoError(t, sqlDB.Close())
 	})

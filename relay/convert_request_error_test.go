@@ -422,3 +422,93 @@ func TestImageHelperLocalFailuresAreRequestErrors(t *testing.T) {
 		})
 	}
 }
+
+// R2 回归（变异 J）：受限子 Key 在透传路径发给上游的请求体也带上输出上限，与改写 DTO 的路径
+// 执行同一个硬上限，不会原样发出未改写的字节流。
+func TestStrictTokenPassthroughTightensUpstreamBody(t *testing.T) {
+	service.InitHttpClient()
+	for _, tc := range []struct {
+		name, path, model, body, member string
+		channelType                     int
+	}{
+		{name: "openai chat completions", channelType: constant.ChannelTypeOpenAI,
+			path: "/v1/chat/completions", model: "gpt-4o", member: "max_tokens",
+			body: `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":999999}`},
+		{name: "claude messages", channelType: constant.ChannelTypeAnthropic,
+			path: "/v1/messages", model: "claude-sonnet-4-5", member: "max_tokens",
+			body: `{"model":"claude-sonnet-4-5","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "gemini generateContent", channelType: constant.ChannelTypeGemini,
+			path: "/v1beta/models/gemini-2.5-pro:generateContent", model: "gemini-2.5-pro", member: "generationConfig.maxOutputTokens",
+			body: `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":999999}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan []byte, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if body, err := io.ReadAll(r.Body); err == nil {
+					received <- body
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, `{"error":{"message":"fixture upstream failure","type":"upstream_error"}}`)
+			}))
+			t.Cleanup(upstream.Close)
+			settings := model_setting.GetGlobalSettings()
+			previous := settings.PassThroughRequestEnabled
+			settings.PassThroughRequestEnabled = false
+			t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			if tc.channelType == constant.ChannelTypeGemini {
+				c.Params = gin.Params{{Key: "model", Value: "gemini-2.5-pro:generateContent"}}
+			}
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channelType)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "fixture-key")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+
+			var info *relaycommon.RelayInfo
+			var err error
+			switch tc.channelType {
+			case constant.ChannelTypeAnthropic:
+				var request *dto.ClaudeRequest
+				request, err = helper.GetAndValidateClaudeRequest(c)
+				if err == nil {
+					info, err = relaycommon.GenRelayInfo(c, types.RelayFormatClaude, request, nil)
+				}
+			case constant.ChannelTypeGemini:
+				var request *dto.GeminiChatRequest
+				request, err = helper.GetAndValidateGeminiRequest(c)
+				if err == nil {
+					info, err = relaycommon.GenRelayInfo(c, types.RelayFormatGemini, request, nil)
+				}
+			default:
+				var request *dto.GeneralOpenAIRequest
+				request, err = helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+				if err == nil {
+					info, err = relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, request, nil)
+				}
+			}
+			require.NoError(t, err)
+			info.Billing = &imageReservation{held: 300, limit: 500000}
+			info.TokenStrictQuotaCap, info.StrictMaxOutputTokens = true, 300
+
+			var apiErr *types.NewAPIError
+			switch tc.channelType {
+			case constant.ChannelTypeAnthropic:
+				apiErr = ClaudeHelper(c, info)
+			case constant.ChannelTypeGemini:
+				apiErr = GeminiHelper(c, info)
+			default:
+				apiErr = TextHelper(c, info)
+			}
+			require.NotNil(t, apiErr, "夹具上游固定返回 502")
+			require.Len(t, received, 1, "请求必须到达上游")
+			body := <-received
+			assert.Equal(t, int64(300), ojson.GetBytes(body, tc.member).Int(), "上游收到的输出上限必须被收紧：%s", body)
+		})
+	}
+}

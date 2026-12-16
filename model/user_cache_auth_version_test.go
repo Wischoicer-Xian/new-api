@@ -47,6 +47,8 @@ func useUserCacheMiniRedis(t *testing.T) *miniredis.Miniredis {
 	common.SyncFrequency = 2
 	common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() {
+		// 先等在途的两阶段缓存删除结束，避免它的延迟 goroutine 读到换掉的全局连接。
+		WaitForWischoicerCacheInflight(3 * time.Second)
 		_ = common.RDB.Close()
 		common.RedisEnabled = oldRedisEnabled
 		common.RDB = oldRDB
@@ -243,4 +245,24 @@ func TestUserAuthVersionFenceAndCommittedFloorAreMonotonic(t *testing.T) {
 	committed, err = common.RDB.Get(t.Context(), getUserAuthVersionKey(userID)).Result()
 	require.NoError(t, err)
 	assert.Equal(t, "5", committed)
+}
+
+// WaitForWischoicerCacheInflight 等待在途的两阶段缓存删除结束，返回是否全部结束。
+// 测试夹具在替换全局 DB / Redis 前调用，避免延迟删除的 goroutine 读到换掉的全局连接。
+func WaitForWischoicerCacheInflight(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		busy := false
+		wischoicerCacheInflight.Range(func(_, _ any) bool {
+			busy = true
+			return false
+		})
+		if !busy {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

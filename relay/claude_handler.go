@@ -95,7 +95,10 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if newAPIError = requestplugin.PassThrough(c, info, storage); newAPIError != nil {
 			return newAPIError
 		}
-		requestBody = common.NewReplayableBodyReader(storage)
+		requestBody, newAPIError = strictPassthroughRequestBody(c, info, storage)
+		if newAPIError != nil {
+			return newAPIError
+		}
 	} else {
 		convertedRequest, err := adaptor.ConvertClaudeRequest(c, info, request)
 		if err != nil {

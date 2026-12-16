@@ -58,7 +58,10 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		if apiErr := requestplugin.PassThrough(c, info, storage); apiErr != nil {
 			return nil, nil, nil, apiErr
 		}
-		body := common.NewReplayableBodyReader(storage)
+		body, apiErr := strictPassthroughRequestBody(c, info, storage)
+		if apiErr != nil {
+			return nil, nil, nil, apiErr
+		}
 		return adaptor, body, io.NopCloser(body), nil
 	}
 

@@ -235,6 +235,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/token/auto-groups":       accessTokenScopeRule("api_key:read"),
 	"GET /api/token/:id":               accessTokenScopeRule("api_key:read"),
 	"GET /api/token/:id/usage-summary": accessTokenScopeRule("api_key:read"),
+	"GET /api/token/:id/in-flight":     accessTokenScopeRule("api_key:read"),
 	"POST /api/token/:id/key":          accessTokenScopeRule("api_key:reveal"),
 	"POST /api/token/":                 accessTokenScopeRule("api_key:write"),
 	"POST /api/token/ensure":           accessTokenScopeRule("api_key:write"),

@@ -294,3 +294,35 @@ func GetTokenUsageSummary(c *gin.Context) {
 func tokenUsageError(c *gin.Context, status int, code string, message string) {
 	c.JSON(status, gin.H{"code": code, "message": message})
 }
+
+// GetTokenInFlight — GET /api/token/:id/in-flight
+//
+// 给本人一把令牌查在途预占，只读无副作用。响应平铺（不套 success/data），
+// 令牌停用、过期或软删后仍可查；他人令牌按 404 TOKEN_NOT_FOUND 处理。
+// 这是新端点：错误体只有 code 与 message，与 usage-summary 一致。
+func GetTokenInFlight(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		tokenUsageError(c, http.StatusUnauthorized, "UNAUTHORIZED", "login required")
+		return
+	}
+	tokenID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || tokenID <= 0 {
+		tokenUsageError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid token id")
+		return
+	}
+	summary, err := model.GetTokenQuotaInFlight(userID, tokenID)
+	switch {
+	case errors.Is(err, model.ErrTokenQuotaAdjustmentNotFound):
+		tokenUsageError(c, http.StatusNotFound, "TOKEN_NOT_FOUND", "token not found")
+		return
+	case errors.Is(err, model.ErrTokenQuotaAdjustmentInvalid):
+		tokenUsageError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid token id")
+		return
+	case err != nil:
+		common.SysError("token in-flight holds query failed: " + model.SanitizedDBErrorText(err))
+		tokenUsageError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal error")
+		return
+	}
+	c.JSON(http.StatusOK, summary)
+}

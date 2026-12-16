@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	common2 "github.com/QuantumNous/new-api/common"
@@ -2813,4 +2814,85 @@ func TestApplyPluginParamOverrideReturnsOnlyItsHeaderChanges(t *testing.T) {
 	returned, ok := AsParamOverrideReturnError(err)
 	require.True(t, ok)
 	assert.Equal(t, "Blocked", returned.Code)
+}
+
+// R1 / R2 回归（重要 7、R2 重要 1）：受限子 Key 的透传请求体按同一输出上限收紧 max_tokens 家族字段。
+// 字段存在时只有「1..limit 的整数」原样保留；null、字符串、小数、越界一律写成 limit；
+// 显式的 0 保留（客户端明确要求不产生输出）；字段全缺时按格式默认键注入；非法 JSON 报错。
+func TestPatchStrictPassthroughMaxTokens(t *testing.T) {
+	const limit = 300
+	type wire struct {
+		format types.RelayFormat
+		body   string // VALUE 处填输出上限的写法
+		path   string
+	}
+	wires := []wire{
+		{types.RelayFormatOpenAI, `{"model":"gpt-4o","max_tokens":VALUE}`, "max_tokens"},
+		{types.RelayFormatClaude, `{"max_tokens":VALUE}`, "max_tokens"},
+		{types.RelayFormatGemini, `{"generationConfig":{"maxOutputTokens":VALUE}}`, "generationConfig.maxOutputTokens"},
+		{types.RelayFormatOpenAIResponses, `{"max_output_tokens":VALUE}`, "max_output_tokens"},
+	}
+	render := func(w wire, value string) string {
+		return strings.Replace(w.body, "VALUE", value, 1)
+	}
+	t.Run("non-integer spellings are rewritten to the limit on every protocol", func(t *testing.T) {
+		for _, w := range wires {
+			for _, value := range []string{`null`, `"999999"`, `"50"`, `999999.9`, `1e9`, `50.5`} {
+				out, err := PatchStrictPassthroughMaxTokens([]byte(render(w, value)), w.format, limit, false)
+				require.NoError(t, err, "%s %s", w.format, value)
+				assert.Equal(t, render(w, "300"), string(out), "%s %s", w.format, value)
+			}
+		}
+	})
+	t.Run("integer equivalents and explicit non-positive numbers stay", func(t *testing.T) {
+		for _, w := range wires {
+			for _, value := range []string{`1`, `50`, `300`, `1e2`, `50.0`, `0`, `-1`, `-0.1`} {
+				out, err := PatchStrictPassthroughMaxTokens([]byte(render(w, value)), w.format, limit, false)
+				require.NoError(t, err, "%s %s", w.format, value)
+				assert.Equal(t, render(w, value), string(out), "%s %s", w.format, value)
+			}
+		}
+	})
+	t.Run("missing member is injected with the format default key", func(t *testing.T) {
+		for _, w := range wires {
+			out, err := PatchStrictPassthroughMaxTokens([]byte(`{"model":"m"}`), w.format, limit, false)
+			require.NoError(t, err, w.format)
+			want := map[types.RelayFormat]string{
+				types.RelayFormatOpenAI:          `{"model":"m","max_tokens":300}`,
+				types.RelayFormatClaude:          `{"model":"m","max_tokens":300}`,
+				types.RelayFormatGemini:          `{"model":"m","generationConfig":{"maxOutputTokens":300}}`,
+				types.RelayFormatOpenAIResponses: `{"model":"m","max_output_tokens":300}`,
+			}[w.format]
+			assert.Equal(t, want, string(out), w.format)
+		}
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"model":"gpt-6"}`), types.RelayFormatOpenAI, limit, true)
+		require.NoError(t, err)
+		assert.Equal(t, `{"model":"gpt-6","max_completion_tokens":300}`, string(out), "按模型能力选 max_completion_tokens")
+	})
+	t.Run("openai tightens both family members and keeps the smaller one", func(t *testing.T) {
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"model":"gpt-6","max_tokens":999999,"max_completion_tokens":100}`), types.RelayFormatOpenAI, limit, true)
+		require.NoError(t, err)
+		assert.Equal(t, `{"model":"gpt-6","max_tokens":300,"max_completion_tokens":100}`, string(out))
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{"model":"gpt-6","max_tokens":999999,"max_completion_tokens":null}`), types.RelayFormatOpenAI, limit, true)
+		require.NoError(t, err)
+		assert.Equal(t, `{"model":"gpt-6","max_tokens":300,"max_completion_tokens":300}`, string(out))
+	})
+	t.Run("legacy spellings keep their own key", func(t *testing.T) {
+		out, err := PatchStrictPassthroughMaxTokens([]byte(`{"max_tokens_to_sample":4096}`), types.RelayFormatClaude, limit, false)
+		require.NoError(t, err)
+		assert.Equal(t, `{"max_tokens_to_sample":300}`, string(out))
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{"generation_config":{"max_output_tokens":null}}`), types.RelayFormatGemini, limit, false)
+		require.NoError(t, err)
+		assert.Equal(t, `{"generation_config":{"max_output_tokens":300}}`, string(out))
+
+		out, err = PatchStrictPassthroughMaxTokens([]byte(`{"generationConfig":{"maxOutputTokens":4096,"temperature":0.5}}`), types.RelayFormatGemini, limit, false)
+		require.NoError(t, err)
+		assert.Equal(t, `{"generationConfig":{"maxOutputTokens":300,"temperature":0.5}}`, string(out))
+	})
+	t.Run("invalid json is rejected instead of passing through", func(t *testing.T) {
+		_, err := PatchStrictPassthroughMaxTokens([]byte(`not-json`), types.RelayFormatOpenAI, limit, false)
+		require.Error(t, err)
+	})
 }
