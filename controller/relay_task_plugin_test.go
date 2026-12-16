@@ -1,12 +1,12 @@
 package controller
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -981,12 +981,12 @@ export function buildQueryRequest(){throw new Error("rejected submissions must n
 	}
 }
 
-// TestTLSHandshakeFailureLeavesIntentRetryable locks the WIS-964 fix for the
-// cross-border link: a TLS handshake that never completes means the request
-// was never written to the wire, so the provider cannot have accepted billable
-// work. The intent must be rejected (retryable under the same key), not left
-// unknown, and the reservation must be refunded.
-func TestTLSHandshakeFailureLeavesIntentRetryable(t *testing.T) {
+// TestRequestNotSentFailureLeavesIntentRetryable locks the WIS-964 fix for the
+// cross-border link: a transport failure before the request was written means
+// the provider cannot have accepted billable work. The intent must be
+// rejected (retryable under the same key), not left unknown, and the
+// reservation must be refunded.
+func TestRequestNotSentFailureLeavesIntentRetryable(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	previousPrices := ratio_setting.ModelPrice2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"tls-model":0.02}`))
@@ -1016,7 +1016,8 @@ export function buildQueryRequest(){throw new Error("rejected submissions must n
 	require.NoError(t, err)
 
 	// The listener accepts TCP but never completes the TLS handshake, which is
-	// exactly what a congested cross-border link looks like to the transport.
+	// one shape of a congested cross-border link. The dial-timeout shape is
+	// covered by TestDialTimeoutFailureLeavesIntentRetryable below.
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{selfSignedCert(t)}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
@@ -1071,7 +1072,98 @@ export function buildQueryRequest(){throw new Error("rejected submissions must n
 	var stored model.TaskSubmitIntent
 	require.NoError(t, db.Where("idempotency_key = ?", "tls-handshake-key").First(&stored).Error)
 	assert.Equal(t, model.TaskSubmitIntentStateRejected, stored.State,
-		"a handshake failure must leave the intent retryable, not unknown")
+		"a pre-write transport failure must leave the intent retryable, not unknown")
+}
+
+// TestDialTimeoutFailureLeavesIntentRetryable covers the other shape of the
+// cross-border link: the TCP connection itself never opens. Go reports it as
+// a *net.OpError with Op "dial" and a timeout cause, which must roll back the
+// submit-attempt marker just like the TLS handshake timeout.
+func TestDialTimeoutFailureLeavesIntentRetryable(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dial-model":0.02}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.TaskSubmitIntent{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+	})
+
+	const source = `
+export const meta={apiVersion:1,key:"dial-provider",name:"Dial provider",version:"1.0.0",author:{name:"Test"},models:["dial-model"],fetchMode:"per_task",usageSchema:{units:{type:"number",unit:"count"}}};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/submit",body:ctx.requestBody};};
+export function parseSubmitResponse(ctx,resp){return {taskId:"vendor-job",taskData:resp.body};};
+export function extractUsage(){return {units:1};};
+export function parseTaskResult(){throw new Error("rejected submissions must not poll.");};
+export function buildQueryRequest(){throw new Error("rejected submissions must not poll.");};
+`
+	plugin, err := pluginruntime.CompilePlugin(source, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	// Reserve a port and release it so the dial hits a closed endpoint. The
+	// transport reports this as *net.OpError{Op: "dial"}, which is the same
+	// pre-write shape as the production "dial tcp ... i/o timeout": no TCP
+	// connection, no request byte sent.
+	reserved, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	dialTarget := reserved.Addr().String()
+	require.NoError(t, reserved.Close())
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("all_proxy", "")
+
+	initial := int(20 * common.QuotaPerUnit)
+	user := model.User{Username: "dial_user", AffCode: "dial_aff", Quota: initial}
+	require.NoError(t, db.Create(&user).Error)
+	ch := model.Channel{Name: "dial provider", Type: constant.ChannelTypeTaskPlugin}
+	require.NoError(t, db.Create(&ch).Error)
+
+	c := taskSubmissionTestContext()
+	c.Request.Header.Set("Idempotency-Key", "dial-timeout-key")
+	c.Set("group", "default")
+	c.Set("username", user.Username)
+	c.Set("task_request", map[string]any{"model": "dial-model"})
+	c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "dial-model")
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "http://"+dialTarget)
+	common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
+	common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
+	events := make([]string, 0, 4)
+	billing := &taskSubmissionTestBilling{events: &events}
+	info := taskSubmissionRelayInfo(billing)
+	info.UserId = user.Id
+	info.OriginModelName = "dial-model"
+	info.UserGroup = "default"
+	info.UsingGroup = "default"
+	info.IsPlayground = true
+	info.UserSetting.BillingPreference = "wallet_only"
+	info.PublicTaskID = model.GenerateTaskID()
+	info.LockedChannel = &ch
+	info.ChannelSetting.Proxy = ""
+
+	_, taskErr := executeTaskSubmissionWith(c, info, func(submitCtx *gin.Context, submitInfo *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return relay.RelayTaskSubmit(submitCtx, submitInfo)
+	})
+	require.NotNil(t, taskErr)
+	assert.False(t, c.GetBool(pluginruntime.ContextKeySubmitAttempted),
+		"a dial timeout must roll back the submit-attempt marker")
+	assert.Equal(t, 1, billing.refunds, "a request that never left must refund the reservation")
+
+	var stored model.TaskSubmitIntent
+	require.NoError(t, db.Where("idempotency_key = ?", "dial-timeout-key").First(&stored).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateRejected, stored.State,
+		"a dial timeout must leave the intent retryable, not unknown")
 }
 
 // selfSignedCert builds a throwaway certificate for the handshake-fixture.
@@ -1084,7 +1176,7 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 		Subject:      pkix.Name{CommonName: "localhost"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
-		IPAddresses:   []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
 	require.NoError(t, err)
