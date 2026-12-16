@@ -722,7 +722,7 @@ func TestDecreaseTokenQuotaEndpoint_ClampsRejectsAndReplays(t *testing.T) {
 	assert.Equal(t, float64(-300), data["delta"])
 	assert.Equal(t, float64(-100), data["appliedDelta"])
 	assert.Equal(t, float64(0), data["remainQuota"])
-	assert.Equal(t, float64(common.TokenStatusExhausted), data["status"])
+	assert.Equal(t, float64(common.TokenStatusEnabled), data["status"], "a decrease never rewrites the token's status")
 	assert.Equal(t, false, data["duplicate"])
 	assert.NotContains(t, w.Body.String(), "sk-")
 

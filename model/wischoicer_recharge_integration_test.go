@@ -650,7 +650,7 @@ func TestAdjustTokenQuota_DatabaseConcurrentDecreasesAndAdds(t *testing.T) {
 	assert.Equal(t, 100, taken, "the decreases together take exactly the balance")
 	stored := reloadToken(t, token.Id)
 	assert.Equal(t, 0, stored.RemainQuota)
-	assert.Equal(t, common.TokenStatusExhausted, stored.Status)
+	assert.Equal(t, common.TokenStatusEnabled, stored.Status, "a decrease never rewrites the token's status")
 
 	// 同键并发：一半减额、一半加额，只允许一笔流水；另一半返回冲突。
 	conflictToken := seedManagedToken(t, 60031, "conflict", "concurrent-decrease-it-0000000000000000002", common.TokenStatusEnabled, 100)

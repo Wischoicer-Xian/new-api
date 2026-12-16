@@ -66,6 +66,11 @@ if remain == nil then
   return -1
 end
 local applied = math.min(tonumber(ARGV[1]), math.max(remain, 0))
+-- 不足即拒模式：检查与扣减在同一个脚本里完成，不能先扣后拒，
+-- 否则那段窗口里的并发预扣会看到一份临时变小的权威余额。
+if ARGV[4] == '1' and applied < tonumber(ARGV[1]) then
+  return -2
+end
 if applied > 0 then
   redis.call('HINCRBY', KEYS[1], 'RemainQuota', -applied)
   redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
@@ -128,18 +133,27 @@ func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResu
 // balance. It returns the amount actually taken and the balance afterwards; the
 // script refuses to act on an incomplete hash or while a mutation fence is up,
 // so the caller can fail closed instead of guessing the balance.
-func cacheApplyTokenQuotaDecrease(id int, amount int64, key string) (int, int, cacheQuotaResult, error) {
-	// 命中时脚本返回 {实际扣减量, 扣后余额}，未命中时返回整数 -1；
+func cacheApplyTokenQuotaDecrease(id int, amount int64, key string, rejectIfInsufficient bool) (int, int, cacheQuotaResult, error) {
+	// 命中时脚本返回 {实际扣减量, 扣后余额}，未命中 / 围栏期内返回 -1，不足即拒返回 -2；
 	// 用数组而不是拼字符串，是因为 Lua 的 tostring 会把大整数写成科学计数法。
+	reject := "0"
+	if rejectIfInsufficient {
+		reject = "1"
+	}
 	reply, err := common.RDB.Eval(context.Background(), tokenQuotaDecreaseScript,
-		[]string{getTokenCacheKey(key), getTokenCacheFenceKey(key)}, amount, id, common.GetTimestamp()).Result()
+		[]string{getTokenCacheKey(key), getTokenCacheFenceKey(key)}, amount, id, common.GetTimestamp(), reject).Result()
 	if err != nil {
 		return 0, 0, cacheQuotaMiss, err
 	}
 	pair, ok := reply.([]any)
 	if !ok || len(pair) != 2 {
-		if _, missed := reply.(int64); missed {
-			return 0, 0, cacheQuotaMiss, nil
+		if code, missed := reply.(int64); missed {
+			switch code {
+			case -1:
+				return 0, 0, cacheQuotaMiss, nil
+			case -2:
+				return 0, 0, cacheQuotaInsufficient, nil
+			}
 		}
 		return 0, 0, cacheQuotaMiss, fmt.Errorf("unexpected token quota decrease script result")
 	}

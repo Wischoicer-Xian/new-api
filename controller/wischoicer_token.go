@@ -158,7 +158,7 @@ type adjustTokenQuotaResponse struct {
 //
 // 减额：余额不足时默认按实际可扣减额结算（appliedDelta 是实际扣减量，为负数，余额最低到 0），
 // 传 clampToZero=false 则余额不够扣满就整笔拒绝并返回 409 QUOTA_INSUFFICIENT，不落流水。
-// 减额对已停用、已过期的令牌照常生效；扣到 0 后令牌按耗尽处理（status=Exhausted），之后加额会恢复。
+// 减额对已停用、已过期的令牌照常生效且从不改写 status；扣到 0 由 ValidateUserToken 按耗尽处理，之后加额补回余额。
 // period 是可选的周期标识，只进审计与结构化日志，new-api 不解释它。
 func AdjustTokenQuota(c *gin.Context) {
 	userID := c.GetInt("id")

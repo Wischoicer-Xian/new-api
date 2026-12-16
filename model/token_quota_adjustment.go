@@ -213,7 +213,7 @@ func logTokenQuotaAdjustment(req AdjustTokenQuotaRequest, result AdjustTokenQuot
 // tryCacheDecrease 在 Redis 里把减额与预扣串行化：缓存命中就原子扣掉 min(余额, 请求量)，
 // 返回实际扣减量与扣后的权威余额；缓存未命中时先水合再试一次，仍未命中或 Redis 出错原样返回。
 // 与 cacheTryReserveTokenQuota 不同，它只动 RemainQuota —— 管理减额不是模型消费，不能计入 UsedQuota。
-func tryCacheDecrease(token Token, amount int) (int, int, cacheQuotaResult, error) {
+func tryCacheDecrease(token Token, amount int, rejectIfInsufficient bool) (int, int, cacheQuotaResult, error) {
 	if common.BatchUpdateEnabled {
 		// 批量模式下数据库落后于缓存：把已入队、还没落库的增量补进锁定行的快照，
 		// 冷缓存才不会水合出一个过期的余额。
@@ -221,10 +221,10 @@ func tryCacheDecrease(token Token, amount int) (int, int, cacheQuotaResult, erro
 		token.RemainQuota += pending
 		token.UsedQuota -= pending
 	}
-	applied, remain, result, err := cacheApplyTokenQuotaDecrease(token.Id, int64(amount), token.Key)
+	applied, remain, result, err := cacheApplyTokenQuotaDecrease(token.Id, int64(amount), token.Key, rejectIfInsufficient)
 	if err == nil && result == cacheQuotaMiss {
 		if _, hydrateErr := cacheInitToken(token); hydrateErr == nil {
-			applied, remain, result, err = cacheApplyTokenQuotaDecrease(token.Id, int64(amount), token.Key)
+			applied, remain, result, err = cacheApplyTokenQuotaDecrease(token.Id, int64(amount), token.Key, rejectIfInsufficient)
 		}
 	}
 	return applied, remain, result, err
@@ -264,7 +264,8 @@ func rollbackCacheDecrease(tokenID, applied int, tokenKey string) {
 func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, error) {
 	if req.UserID <= 0 || req.TokenID <= 0 || req.Delta == 0 || req.MaxRemainQuota <= 0 ||
 		req.Delta > 0 && (req.RejectIfInsufficient || req.Delta > req.MaxRemainQuota) ||
-		req.Delta < 0 && -req.Delta > req.MaxRemainQuota ||
+		// 不对 req.Delta 取负：math.MinInt 的负仍是 math.MinInt，会绕过上界。
+		req.Delta < 0 && req.Delta < -req.MaxRemainQuota ||
 		len(req.IdempotencyKey) > tokenQuotaIdempotencyKeyMaxLen ||
 		!tokenQuotaIdempotencyKeyPattern.MatchString(req.IdempotencyKey) ||
 		len(req.Period) > tokenQuotaPeriodMaxLen || !tokenQuotaPeriodPattern.MatchString(req.Period) {
@@ -326,9 +327,12 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 			if common.RedisEnabled {
 				var taken, remain int
 				var cacheResult cacheQuotaResult
-				taken, remain, cacheResult, err = tryCacheDecrease(token, -req.Delta)
+				taken, remain, cacheResult, err = tryCacheDecrease(token, -req.Delta, req.RejectIfInsufficient)
 				if err != nil {
 					return fmt.Errorf("token quota cache decrease unavailable: %w", err)
+				}
+				if cacheResult == cacheQuotaInsufficient {
+					return ErrTokenQuotaInsufficient
 				}
 				if cacheResult != cacheQuotaOK {
 					fenced := common.RDB.Exists(context.Background(), getTokenCacheFenceKey(token.Key)).Val() > 0
@@ -377,10 +381,11 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 			updates["status"] = common.TokenStatusEnabled
 			token.Status = common.TokenStatusEnabled
 		}
-		if req.Delta < 0 && after <= 0 && token.Status == common.TokenStatusEnabled {
-			updates["status"] = common.TokenStatusExhausted
-			token.Status = common.TokenStatusExhausted
-		}
+		// 减额不写 status。开 Redis 时基线从不因余额写 Exhausted，而批量模式下缓存哈希
+		// 是权威且会被保留：只写数据库会让缓存 status=Enabled、数据库 status=Exhausted，
+		// 同一把令牌是否可用取决于缓存冷热，退款之后更会永久不可用。
+		// ValidateUserToken 的 remain_quota <= 0 判定已经是「额度耗尽」的语义；
+		// 加额恢复 Exhausted 是既有充值路径，保留。
 		if err := tx.Model(&Token{}).Where("id = ?", token.Id).Updates(updates).Error; err != nil {
 			return err
 		}
