@@ -3,14 +3,30 @@ export const meta = {
   key: "apinebula-connect",
   name: "ApiNebula",
   description: {
-    en: "ApiNebula asynchronous image generation and editing",
-    zh: "ApiNebula 异步图片生成与编辑",
+    en: "ApiNebula image generation and editing",
+    zh: "ApiNebula 图片生成与编辑",
   },
-  version: "1.2.0",
+  version: "1.3.0",
   author: { name: "Wischoicer" },
   baseUrl: "https://img-api.apinebula.cc",
-  models: ["apinebula-gpt-image-2", "apinebula-gpt-image-2.6"],
+  // Chat image models answer a synchronous multimodal call on the chat host,
+  // while task image models return a pollable task on the image-task host.
+  models: [
+    "apinebula-gpt-image-2", "apinebula-gpt-image-2.6",
+    "gemini-nano-banana-3",
+  ],
   fetchMode: "per_task",
+  channelConfig: {
+    type: "object",
+    properties: {
+      chat_base_url: {
+        type: "string",
+        format: "url",
+        title: { en: "Chat image base URL", zh: "对话生图接口地址" },
+        default: "https://apinebula.cc",
+      },
+    },
+  },
   usageSchema: {
     image_count: {
       type: "number",
@@ -47,6 +63,71 @@ function objectValue(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
+const CHAT_IMAGE_MODELS = ["gemini-nano-banana-3"];
+
+// ApiNebula serves task image models from the image-task host and chat image
+// models from the chat host. The channel binds one plugin and one key, so the
+// protocol follows the mapped upstream model and the address follows the
+// protocol. A channel may override the chat host without touching the plugin.
+function isChatImageModel(model) {
+  return CHAT_IMAGE_MODELS.includes(trimmed(model));
+}
+
+function chatBaseURL(ctx) {
+  const config = objectValue(ctx.config);
+  const configured = trimmed(config.chat_base_url) || "https://apinebula.cc";
+  return baseURL(configured);
+}
+
+// Chat image responses embed the picture as a data URL inside the assistant
+// message. Only real payloads count, so a text-only reply yields no image and
+// fails the submission instead of settling an empty result.
+function chatImages(body) {
+  const images = [];
+  for (const choice of Array.isArray(objectValue(body).choices) ? body.choices : []) {
+    const content = objectValue(objectValue(choice).message).content;
+    for (const part of Array.isArray(content) ? content : [content]) {
+      const candidates = [];
+      if (typeof part === "string") candidates.push(part);
+      else {
+        const value = objectValue(part);
+        if (trimmed(value.image_url)) candidates.push(trimmed(value.image_url));
+        else if (trimmed(value.url)) candidates.push(trimmed(value.url));
+        else if (trimmed(value.text)) candidates.push(trimmed(value.text));
+        else if (trimmed(value.b64_json)) candidates.push("data:image/png;base64," + trimmed(value.b64_json));
+      }
+      for (const candidate of candidates) {
+        const match = candidate.match(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+/gi);
+        if (match) images.push(match[0].replace(/\s/g, ""));
+      }
+    }
+  }
+  return images;
+}
+
+function chatOutboundBody(ctx) {
+  const body = objectValue(ctx.requestBody);
+  const operation = body.operation;
+  if (operation !== "generate" && operation !== "edit") throw new Error("operation must be generate or edit");
+  const prompt = trimmed(body.prompt);
+  if (!prompt) throw new Error("prompt is required");
+  const images = operation === "edit" ? imageURLs(body.images) : [];
+  if (operation === "edit" && !images.length) throw new Error("images are required for edit");
+  if (operation === "generate" && body.images !== undefined) throw new Error("images are only supported for edit");
+  if (body.n !== undefined) throw new Error("one submission generates one image; n is not supported");
+  if (body.size !== undefined) throw new Error("size is not supported for this model");
+  const content = [{ type: "text", text: prompt }];
+  for (const url of images) content.push({ type: "image_url", image_url: { url: url } });
+  return {
+    body: {
+      model: trimmed(ctx.upstreamModel),
+      modalities: ["image", "text"],
+      messages: [{ role: "user", content: content }],
+    },
+    operation: operation,
+  };
+}
+
 function imageEntries(task) {
   const data = objectValue(objectValue(task).detail).data;
   return Array.isArray(data) ? data.filter(function (entry) {
@@ -79,7 +160,19 @@ function outboundBody(ctx) {
   // declares an explicit mapping. Accept that no-op alias, but never invent one.
   const upstreamModel = trimmed(ctx.upstreamModel) === trimmed(ctx.model) ? trimmed(ctx.model) : trimmed(ctx.upstreamModel);
   const resolvedModel = upstreamModel.replace(/^apinebula-/, "");
-  if (!["gpt-image-2", "gpt-image-2.6"].includes(resolvedModel)) throw new Error("unsupported upstream model");
+  if (!["gpt-image-2", "gpt-image-2.6"].includes(resolvedModel) && !isChatImageModel(resolvedModel)) {
+    throw new Error("unsupported upstream model");
+  }
+  if (isChatImageModel(resolvedModel)) {
+    const chat = chatOutboundBody(ctx);
+    return {
+      body: chat.body,
+      operation: chat.operation,
+      path: "/v1/chat/completions",
+      chat: true,
+      upstreamModel: resolvedModel,
+    };
+  }
   const upstream = { model: resolvedModel, prompt: prompt };
   if (quality) upstream.quality = quality;
   if (operation === "edit") upstream.images = images.map(function (url) { return { image_url: url }; });
@@ -103,7 +196,7 @@ export function buildSubmitRequest(ctx) {
   if (!ctx.model || body.model !== ctx.model) throw new Error("request model does not match the pinned model");
   const outbound = outboundBody(ctx);
   return {
-    url: baseURL(ctx.baseUrl) + outbound.path,
+    url: (outbound.chat ? chatBaseURL(ctx) : baseURL(ctx.baseUrl)) + outbound.path,
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
     body: outbound.body,
@@ -113,6 +206,24 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, response) {
   const body = objectValue(response.body);
+  // A chat image model answers the submission with the finished picture, so
+   // there is no vendor task to poll: the public ID already allocated by the
+   // host becomes the task identity and the inline picture is the artifact.
+  if (isChatImageModel(ctx.upstreamModel || ctx.model)) {
+    const upstreamError = objectValue(body.error);
+    if (upstreamError.message || body.code) {
+      throw new Error("upstream rejected the submission: " + (trimmed(upstreamError.message) || trimmed(body.code)));
+    }
+    const images = chatImages(body);
+    if (!images.length) throw new Error("synchronous image response has no image");
+    const taskId = trimmed(ctx.publicTaskId) || trimmed(body.id);
+    if (!taskId) throw new Error("missing synchronous image response id");
+    return {
+      taskId: taskId,
+      taskData: { images: images },
+      immediate: { status: "SUCCESS", progress: "100%", url: images[0] },
+    };
+  }
   const taskID = trimmed(body.task_id) || trimmed(body.id);
   if (!taskID) throw new Error("missing task_id");
   if (body.task_id && body.id && trimmed(body.task_id) !== trimmed(body.id)) throw new Error("conflicting task ids");
@@ -161,6 +272,12 @@ export function parseTaskResult(ctx, body) {
 
 export function listArtifacts(task) {
   if (task.status !== "SUCCESS") return [];
+  const inline = inlineImages(task);
+  if (inline.length) {
+    return inline.map(function (_, index) {
+      return { key: artifactKey(index), type: "image" };
+    });
+  }
   const entries = imageEntries(task.data);
   if (!entries.length) return [];
   return entries.map(function (_, index) {
@@ -168,10 +285,27 @@ export function listArtifacts(task) {
   });
 }
 
+function inlineImages(task) {
+  const stored = objectValue(objectValue(task).data).images;
+  return Array.isArray(stored) ? stored.filter(function (image) { return typeof image === "string" && image; }) : [];
+}
+
+function inlineArtifactIndex(artifactKey) {
+  if (artifactKey === "image") return 0;
+  const match = /^image-([1-9]\d{0,2})$/.exec(artifactKey || "");
+  return match ? Number(match[1]) - 1 : -1;
+}
+
 export function buildContentRequest(ctx) {
-  if (!/^image(?:-[1-9]\d{0,2})?$/.test(ctx.artifactKey || "")) throw new Error("artifact_not_found");
+  const inline = inlineImages({ data: ctx.data });
+  const inlineIndex = inlineArtifactIndex(ctx.artifactKey);
+  if (inline.length) {
+    if (inlineIndex < 0 || inlineIndex >= inline.length) throw new Error("artifact_not_found");
+    return { url: inline[inlineIndex], method: "GET" };
+  }
+  if (inlineIndex < 0) throw new Error("artifact_not_found");
   const entries = imageEntries(ctx.data);
-  const index = ctx.artifactKey === "image" ? 0 : Number(ctx.artifactKey.slice("image-".length)) - 1;
+  const index = inlineIndex;
   if (!entries[index]) throw new Error("artifact_not_found");
   return { url: trimmed(objectValue(entries[index]).download_url), method: ctx.clientRequest.method, credentialless: true };
 }

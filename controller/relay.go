@@ -971,6 +971,14 @@ func executeTaskSubmissionWith(
 	durable = true
 	requestplugin.TaskCreated(c)
 	if immediateTerminal {
+		// A synchronous image model delivers the finished picture inside the
+		// submit reply, and nothing polls the task afterwards. Store it now so
+		// the artifact endpoints can serve it like any polled task's output.
+		if task.Status == model.TaskStatusSuccess {
+			if persistErr := service.PersistTaskArtifactsForSubmit(c.Request.Context(), result.Adaptor, task); persistErr != nil {
+				logger.LogWarn(c, common.LogText("task plugin %s inline artifact persist failed: %s", task.Platform, persistErr.Error()))
+			}
+		}
 		// Reported once settled, whatever the settlement did.
 		defer requestplugin.ReportTask(task)
 	}

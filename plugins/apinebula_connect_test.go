@@ -53,6 +53,7 @@ func apiNebulaRequestContext(operation string) map[string]any {
 func TestApiNebulaConnectGenerateAndEdit(t *testing.T) {
 	plugin := loadApiNebulaConnect(t)
 	assert.Equal(t, "https://img-api.apinebula.cc", plugin.Meta.BaseURL)
+	assert.Contains(t, plugin.Meta.Models, "gemini-nano-banana-3")
 
 	baseContext := apiNebulaRequestContext("generate")
 	baseContext["requestBody"].(map[string]any)["quality"] = "high"
@@ -84,6 +85,84 @@ func TestApiNebulaConnectGenerateAndEdit(t *testing.T) {
 	}, body["images"])
 	usage = callApiNebula(t, plugin, "extractUsage", editContext).(map[string]any)
 	assert.Equal(t, map[string]any{"image_count": float64(1), "operation": "edit"}, usage)
+}
+
+func TestApiNebulaConnectChatImageModel(t *testing.T) {
+	plugin := loadApiNebulaConnect(t)
+	baseContext := apiNebulaRequestContext("generate")
+	baseContext["model"] = "wis-image-banana"
+	baseContext["upstreamModel"] = "gemini-nano-banana-3"
+	baseContext["requestBody"].(map[string]any)["model"] = "wis-image-banana"
+	baseContext["config"] = map[string]any{}
+
+	descriptor := callApiNebula(t, plugin, "buildSubmitRequest", baseContext).(map[string]any)
+	assert.Equal(t, "https://apinebula.cc/v1/chat/completions", descriptor["url"])
+	body := descriptor["body"].(map[string]any)
+	assert.Equal(t, "gemini-nano-banana-3", body["model"])
+	assert.Equal(t, "Bearer test-key", descriptor["headers"].(map[string]any)["Authorization"])
+	messages := body["messages"].([]any)
+	content := messages[0].(map[string]any)["content"].([]any)
+	assert.Equal(t, map[string]any{"type": "text", "text": "a quiet mountain lake"}, content[0])
+	assert.Equal(t, []any{"image", "text"}, body["modalities"])
+
+	editContext := apiNebulaRequestContext("edit")
+	editContext["model"] = "wis-image-banana"
+	editContext["upstreamModel"] = "gemini-nano-banana-3"
+	editContext["requestBody"].(map[string]any)["model"] = "wis-image-banana"
+	editContext["requestBody"].(map[string]any)["images"] = []any{
+		map[string]any{"image_url": "https://images.example/reference.png"},
+	}
+	editContext["config"] = map[string]any{}
+	descriptor = callApiNebula(t, plugin, "buildSubmitRequest", editContext).(map[string]any)
+	content = descriptor["body"].(map[string]any)["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	require.Len(t, content, 2)
+	assert.Equal(t, map[string]any{
+		"type": "image_url", "image_url": map[string]any{"url": "https://images.example/reference.png"},
+	}, content[1])
+
+	imageURL := "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+	submitContext := map[string]any{
+		"model": "wis-image-banana", "upstreamModel": "gemini-nano-banana-3", "publicTaskId": "task_public",
+	}
+	submitted := callApiNebula(t, plugin, "parseSubmitResponse", submitContext, map[string]any{
+		"statusCode": 200,
+		"body": map[string]any{"id": "chatcmpl-1", "choices": []any{map[string]any{
+			"message": map[string]any{"role": "assistant", "content": "\n![image](" + imageURL + ")"},
+		}}},
+	}).(map[string]any)
+	assert.Equal(t, "task_public", submitted["taskId"])
+	immediate := submitted["immediate"].(map[string]any)
+	assert.Equal(t, "SUCCESS", immediate["status"])
+	assert.Equal(t, imageURL, immediate["url"])
+	taskData := submitted["taskData"].(map[string]any)
+	assert.Equal(t, []any{imageURL}, taskData["images"])
+
+	artifactsValue, err := plugin.Engine.Call(t.Context(), "listArtifacts", map[string]any{
+		"taskId": "task_public", "status": "SUCCESS", "action": "generate", "data": taskData,
+	})
+	require.NoError(t, err)
+	artifacts := decodeApiNebulaList(t, artifactsValue)
+	require.Len(t, artifacts, 1)
+	assert.Equal(t, map[string]any{"key": "image", "type": "image"}, artifacts[0])
+	contentDescriptor := callApiNebula(t, plugin, "buildContentRequest", map[string]any{
+		"artifactKey": "image", "data": taskData, "upstreamTaskId": "chatcmpl-1",
+		"clientRequest": map[string]any{"method": "GET", "headers": map[string]any{}},
+	}).(map[string]any)
+	assert.Equal(t, imageURL, contentDescriptor["url"])
+
+	_, noImage := plugin.Engine.Call(t.Context(), "parseSubmitResponse", submitContext, map[string]any{
+		"statusCode": 200,
+		"body": map[string]any{"choices": []any{map[string]any{
+			"message": map[string]any{"content": "text only"},
+		}}},
+	})
+	require.Error(t, noImage)
+
+	customHost := apiNebulaRequestContext("generate")
+	customHost["upstreamModel"] = "gemini-nano-banana-3"
+	customHost["config"] = map[string]any{"chat_base_url": "https://chat.example///"}
+	descriptor = callApiNebula(t, plugin, "buildSubmitRequest", customHost).(map[string]any)
+	assert.Equal(t, "https://chat.example/v1/chat/completions", descriptor["url"])
 }
 
 func TestApiNebulaConnectRejectsInvalidRequests(t *testing.T) {
