@@ -1164,6 +1164,17 @@ export function buildQueryRequest(){throw new Error("rejected submissions must n
 	require.NoError(t, db.Where("idempotency_key = ?", "dial-timeout-key").First(&stored).Error)
 	assert.Equal(t, model.TaskSubmitIntentStateRejected, stored.State,
 		"a dial timeout must leave the intent retryable, not unknown")
+
+	// The rejected intent is reclaimable under the same key, so a transient
+	// link failure does not strand the business request in idempotency_pending.
+	claimedCreated, reclaimed, reclaimErr := model.CreateOrGetTaskSubmitIntent(&model.TaskSubmitIntent{
+		OwnerUserID: user.Id, Operation: stored.Operation, IdempotencyKey: stored.IdempotencyKey, RequestHash: stored.RequestHash,
+	})
+	require.NoError(t, reclaimErr)
+	assert.True(t, claimedCreated)
+	require.NotNil(t, reclaimed)
+	assert.Equal(t, model.TaskSubmitIntentStateRecording, reclaimed.State,
+		"a rejected intent must be reclaimable under the same key")
 }
 
 // selfSignedCert builds a throwaway certificate for the handshake-fixture.
