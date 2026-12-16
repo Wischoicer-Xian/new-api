@@ -773,13 +773,6 @@ func TestGetTokenUsageSummary_DatabaseNetsConsumptionForDisabledAndDeletedToken(
 	// 升级路径：上一版没有这个索引，启动迁移补上；重复执行幂等、既有日志不丢。
 	const index = "idx_logs_token_id_created_at"
 	require.NoError(t, DB.Migrator().DropIndex(&Log{}, index))
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		// 已知阻塞（基线即如此，见 TestTokenQuotaAdjustment_DatabaseUpgradeFromReleasedSchema）：
-		// 当前 gorm postgres + pgx 组合下对已存在的表做 AutoMigrate 会在 ColumnTypes 报
-		// insufficient arguments。这里只钉住这个既有失败，建表路径与索引创建已在上面验证。
-		require.ErrorContains(t, DB.AutoMigrate(&Log{}), "insufficient arguments")
-		return
-	}
 	var before int64
 	require.NoError(t, LOG_DB.Model(&Log{}).Count(&before).Error)
 	for range 2 {
