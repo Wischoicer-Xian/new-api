@@ -150,6 +150,8 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **外部充值额度：** billing 的 reserve/credit 协议允许单笔充值 quota 超过 `common.MaxQuota`（单请求消费的 int32 饱和值），但不得超过 `common.WischoicerMaxUserQuota`；`wischoicer_recharge_credits.quota` 必须保持 `BIGINT`，以支持 ¥100000 对应的 500 亿 quota。
 
+**业务归因身份头（WIS-499）：** `X-Wischoicer-Account-Id` 是企业 ID，`X-Wischoicer-App-User-Id` 是发起操作的登录身份；`effective_account_id` 必须是企业 ID。请求归因只能经 `model.ResolveWischoicerAttribution` 取得，不要直接落库 `common.ParseWischoicerAttribution` 的结果。企业头缺失时，只有确认付费 Key 属主是托管主账号后才回退到 `app_user_id`：先用 `common.NormalizeWischoicerAppUserID` 归一（去连字符与大括号、转小写；32 位十六进制且后 16 位全 0 时取前 16 位，即 CW `auth.ShortUserID` 的逆），再与恒为 16 位十六进制的 `cloud_id` 忽略大小写比较。不通过则拒绝归因并记 Warn，绝不把成员的登录 ID 记成企业 ID。
+
 **Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
 
 - **Do not scatter tests for a small change:** For a focused feature or fix, extend an existing suitable test file first. If a new test file is necessary, add at most one and consolidate the key regression cases there. MUST NOT create separate test files for the same small feature across `controller/`, `service/`, `setting/`, or other layers merely because its call chain crosses those layers. Do not repeat fixtures and assertions at each layer. Keep the cases compact and focused on observable behavior; the number of production files touched is not a reason to add more test files.
