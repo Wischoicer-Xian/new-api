@@ -624,7 +624,8 @@ func copyLogOtherPublicMap(other *LogOther, key string) (map[string]any, bool) {
 
 // injectWischoicerConsumeOther 把业务归因注入同步消费日志的 other。
 // 若 other 已预置 wischoicer（异步 submit 阶段快照），仅补 billing_stage；
-// 否则从请求 header 现解析。无归因时不写入，保证历史普通消耗不被误伤。
+// 否则经 ResolveWischoicerAttribution 解析：缺企业头的归因要先确认付费 Key 属主，
+// 未确认则不写入，登录 ID 不会被记成企业 ID。无归因时不写入，保证历史普通消耗不被误伤。
 func injectWischoicerConsumeOther(other *LogOther, c *gin.Context, billingStage string) *LogOther {
 	if !common.WischoicerIsValidBillingStage(billingStage) {
 		return other
@@ -640,8 +641,7 @@ func injectWischoicerConsumeOther(other *LogOther, c *gin.Context, billingStage 
 	if c == nil || c.Request == nil {
 		return other
 	}
-	attr := common.ParseWischoicerAttribution(c.Request.Header)
-	if attr != nil {
+	if attr := ResolveWischoicerAttribution(c); attr != nil {
 		other.SetPublic("wischoicer", attr.ToOtherMap(billingStage))
 	}
 	return other

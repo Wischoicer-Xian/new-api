@@ -157,6 +157,7 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 `GET /api/token/:id/usage-summary?startTimestamp=&endTimestamp=`（Unix 秒闭区间，最多 92 天）按 `logs (token_id, created_at)` 复合索引聚合消费与退款，按日志记录时间归属；令牌停用或软删后仍可查。消费日志关闭时返回 `503 USAGE_LOGS_DISABLED`，不拿 0 冒充「没有消费」——#37 的快照遇到 503 必须按失败处理，否则会把「本期没消费」误判成可补拨。响应字段是 new-api 内部额度单位（不是分），#37 / #39 按 `common.QuotaPerUnit` 换算，一律向下取整。
 
 **索引与升级**：改动 `logs` 的索引只能走 `AutoMigrate` 可重复执行的路径，并在 SQLite、MySQL、PostgreSQL 上各验证一次建表与升级。PostgreSQL 对已存在的表做二次 `AutoMigrate` 有 gorm postgres + pgx 的基线阻塞（`insufficient arguments`，PR #58 已记录），本单不修：生产是 SQLite，升级路径已在 SQLite、MySQL 上验证，PostgreSQL 的集成用例把这个失败钉住；上线 PostgreSQL 前需先解决该阻塞或手工 `CREATE INDEX CONCURRENTLY idx_logs_token_id_created_at ON logs (token_id, created_at)`，供 #44 联调时核对。
+**业务归因身份头（WIS-499）：** `X-Wischoicer-Account-Id` 是企业 ID，`X-Wischoicer-App-User-Id` 是发起操作的登录身份；`effective_account_id` 必须是企业 ID。请求归因只能经 `model.ResolveWischoicerAttribution` 取得，不要直接落库 `common.ParseWischoicerAttribution` 的结果。企业头缺失时，只有确认付费 Key 属主是托管主账号后才回退到 `app_user_id`：先用 `common.NormalizeWischoicerAppUserID` 归一（去连字符与大括号、转小写；32 位十六进制且后 16 位全 0 时取前 16 位，即 CW `auth.ShortUserID` 的逆），再与恒为 16 位十六进制的 `cloud_id` 忽略大小写比较。不通过则拒绝归因并记 Warn，绝不把成员的登录 ID 记成企业 ID。
 
 **Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
 

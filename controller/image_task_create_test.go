@@ -87,9 +87,14 @@ func seedAcceptedImageTask(t *testing.T) {
 		Group: "default", Models: "dall-e-3", Key: "sk-ctl-ch", ImageExecutionConfig: &cfg,
 	}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "dall-e-3", ChannelId: 9201, Enabled: true}).Error)
+	// The revision's frozen settings are what channel selection reads; a
+	// revision without them is never an image-capable candidate.
+	revisionSettings, err := common.Marshal(map[string]any{"schema_version": 1, "execution_config": cfg})
+	require.NoError(t, err)
 	require.NoError(t, model.DB.Create(&model.ChannelRevision{
 		ChannelID: 9201, RevisionNumber: 1, Endpoint: "https://api.openai.com",
 		CredentialRef: "channel:9201", AdapterVersion: "openai-image-adapter/v1",
+		Settings: revisionSettings,
 	}).Error)
 }
 
@@ -135,4 +140,75 @@ func TestReadImageTaskRawBody_RejectsOversizedBody(t *testing.T) {
 	reqErr := dto.AsImageTaskRequestError(err)
 	require.NotNil(t, reqErr)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, reqErr.StatusCode)
+}
+
+// TestCreateImageTaskGeneration_AttributionFollowsOwnerConfirmation pins the
+// attribution call site of createImageTask: the request is accepted and billed
+// either way, but the frozen snapshot and the reserve usage log carry
+// other.wischoicer only for an allowed attribution. A member's login id must
+// never be frozen as the enterprise id.
+func TestCreateImageTaskGeneration_AttributionFollowsOwnerConfirmation(t *testing.T) {
+	cases := []struct {
+		name        string
+		enterprise  string
+		appUserID   string
+		wantAccount string
+	}{
+		{"member without enterprise header is dropped", "", "abdef1234567member", ""},
+		{"primary account without enterprise header is kept", "", "abdef12345678901", "abdef12345678901"},
+		{"enterprise header and operator differ keeps both", "ent-0000000000000001", "member-000000000001", "ent-0000000000000001"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupImageTaskCreateControllerDB(t)
+			setImageTaskReleaseGate(t, true, true)
+			previousCap := constant.MaxImageTasksPerUser
+			constant.MaxImageTasksPerUser = constant.DefaultMaxImageTasksPerUser
+			t.Cleanup(func() { constant.MaxImageTasksPerUser = previousCap })
+			seedAcceptedImageTask(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.Log{}, &model.WischoicerIdentity{}))
+			require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
+				CloudID: "abdef12345678901", UserID: 9001, TokenID: 9101,
+			}).Error)
+			c, w := newCreateGenerationCtx(`{"model":"dall-e-3","prompt":"a cat"}`)
+			// TokenAuth stores the effective groups under the typed context keys.
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			c.Request.Header.Set(common.HeaderWischoicerSourceService, common.WischoicerSourceContentWorkstation)
+			c.Request.Header.Set(common.HeaderWischoicerInternalFunction, "true")
+			c.Request.Header.Set(common.HeaderWischoicerFeatureCode, "image_creation")
+			c.Request.Header.Set(common.HeaderWischoicerBizTaskID, "biz-image-attr")
+			c.Request.Header.Set(common.HeaderWischoicerAppUserID, tc.appUserID)
+			if tc.enterprise != "" {
+				c.Request.Header.Set(common.HeaderWischoicerAccountID, tc.enterprise)
+			}
+
+			CreateImageTaskGeneration(c)
+
+			require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+			var ledger model.TaskBillingLedger
+			require.NoError(t, model.DB.Where("stage = ?", model.TaskBillingReserve).First(&ledger).Error)
+			var snapshot model.ImageTaskBillingSnapshotV1
+			require.NoError(t, common.Unmarshal(ledger.BillingSnapshot, &snapshot))
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", 9001, model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1, "the reserve usage log is written either way")
+			other, err := common.StrToMap(logs[0].Other)
+			require.NoError(t, err)
+
+			if tc.wantAccount == "" {
+				assert.Empty(t, snapshot.WischoicerAttribution, "a rejected attribution must not be frozen")
+				assert.NotContains(t, other, "wischoicer")
+				return
+			}
+			var frozen common.WischoicerAttribution
+			require.NoError(t, common.Unmarshal(snapshot.WischoicerAttribution, &frozen))
+			assert.Equal(t, tc.wantAccount, frozen.AccountID)
+			assert.Equal(t, tc.appUserID, frozen.AppUserID)
+			wis, ok := other["wischoicer"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantAccount, wis["account_id"])
+			assert.Equal(t, tc.appUserID, wis["app_user_id"])
+		})
+	}
 }
