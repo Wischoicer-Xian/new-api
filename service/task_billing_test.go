@@ -2012,3 +2012,29 @@ func TestRecalculateTaskQuota_StrictCapOnlyRefunds(t *testing.T) {
 	assert.Equal(t, preConsumed, getTokenUsedQuota(t, tokenID))
 	assert.Equal(t, preConsumed, task.Quota)
 }
+
+// PR-B 裁决回归：终态释放优先 PrivateData.PublicTaskID，与预扣阶段 holdId 统一。
+func TestReleaseStrictTaskHold_PrefersPublicTaskID(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	seedUser(t, 995, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: 995, UserId: 995, Key: "strict-public-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: 80, StrictQuotaCap: true,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_1", UserId: 995, TokenId: 995,
+		Quota: 80, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(995, 0, 80, 995, BillingSourceWallet, 0)
+	task.TaskID = "legacy_task_id"
+	task.PrivateData.PublicTaskID = "task_public_1"
+	task.PrivateData.SubmitRequestId = "legacy_request_id"
+	releaseStrictTaskHold(task, model.TokenQuotaHoldReleasedBySettle, 80)
+	assert.Equal(t, 20, getTokenRemainQuota(t, 995), "释放后按实际消费扣回，不多退")
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_1").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}

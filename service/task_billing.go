@@ -524,7 +524,10 @@ func releaseStrictTaskHold(task *model.Task, reason string, charge int) {
 	if task == nil || !model.TokenHasStrictQuotaCap(task.PrivateData.TokenId) {
 		return
 	}
-	holdID := task.TaskID
+	holdID := task.PrivateData.PublicTaskID
+	if holdID == "" {
+		holdID = task.TaskID
+	}
 	if holdID == "" {
 		holdID = task.PrivateData.SubmitRequestId
 	}
