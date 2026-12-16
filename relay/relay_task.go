@@ -39,6 +39,10 @@ type TaskSubmitResult struct {
 	Quota          int
 	Immediate      *relaycommon.TaskInfo
 	PluginState    []byte
+	// Adaptor is the instance that produced this result, already initialized
+	// with the submit's channel context. A terminal immediate result needs it
+	// to project and store the artifacts it delivered inline.
+	Adaptor channel.TaskAdaptor
 	//PerCallPrice   types.PriceData
 }
 
@@ -456,6 +460,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		Quota:          finalQuota,
 		Immediate:      parsed.Immediate,
 		PluginState:    parsed.PluginState,
+		Adaptor:        adaptor,
 	}, nil
 }
 
