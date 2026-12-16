@@ -78,6 +78,8 @@ func (s *BillingSession) Settle(actualQuota int) error {
 			// 异步任务提交阶段：hold 留到任务终态，只把在途额度收敛到本次提交额。
 			if delta < 0 {
 				if _, _, err := model.ShrinkTokenQuotaHold(holdID, actualQuota); err != nil {
+					common.SysError(fmt.Sprintf("failed to shrink token quota hold at task submit: tokenId=%d userId=%d holdId=%s actual=%d preConsumed=%d",
+						s.relayInfo.TokenId, s.relayInfo.UserId, holdID, actualQuota, s.preConsumedQuota))
 					return err
 				}
 			}
@@ -89,6 +91,9 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 		_, _, released, err := model.SettleTokenQuotaHold(holdID, actualQuota, model.TokenQuotaHoldReleasedBySettle)
 		if err != nil {
+			// 资金已按 actual 结算而 hold 仍在途：扫表会把它全额退回，子 Key 少记这笔实际消费，带上金额便于对账。
+			common.SysError(fmt.Sprintf("failed to settle token quota hold: tokenId=%d userId=%d holdId=%s actual=%d preConsumed=%d",
+				s.relayInfo.TokenId, s.relayInfo.UserId, holdID, actualQuota, s.preConsumedQuota))
 			return err
 		}
 		if !released {

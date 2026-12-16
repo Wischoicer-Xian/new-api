@@ -908,6 +908,8 @@ func executeTaskSubmissionWith(
 	task.PrivateData.BillingSource = relayInfo.BillingSource
 	task.PrivateData.SubscriptionId = relayInfo.SubscriptionId
 	task.PrivateData.TokenId = relayInfo.TokenId
+	// 受限子 Key 的策略位在提交时快照进任务：终态结算不再回读令牌行。
+	task.PrivateData.StrictQuotaCap = relayInfo.TokenStrictQuotaCap
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
 		ModelPrice:      relayInfo.PriceData.ModelPrice,
@@ -918,7 +920,8 @@ func executeTaskSubmissionWith(
 		PerCallBilling:  common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
 		TieredSnapshot:  relayInfo.TieredBillingSnapshot,
 	}
-	task.Quota = result.Quota
+	// 受限子 Key 的提交额按预扣封顶，任务行记的才是实际留下的预扣额，终态差额以它为基准。
+	task.Quota = service.StrictSettleQuota(relayInfo, result.Quota)
 	task.Data = result.TaskData
 	if len(result.PluginState) > 0 {
 		task.PrivateData.PluginState = result.PluginState
@@ -980,9 +983,10 @@ func executeTaskSubmissionWith(
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
-	// 受限子 Key 的在途预占要留到异步任务的终态：提交阶段只把预扣额收敛到提交额，不释放 hold。
-	// 立即终态或已经把厂商的事件流转发给客户端的提交，在这一次结算里就走完终态。
-	relayInfo.RetainStrictQuotaHold = !immediateTerminal && !c.Writer.Written()
+	// 任务已经落库且还没到终态时，受限子 Key 的在途预占一律留到任务终态：提交阶段只把预扣额
+	// 收敛到提交额，不释放 hold。已经把厂商的事件流转发给客户端的提交也一样——任务行还要靠轮询
+	// 走到终态，hold 提前释放会让终态的差额退不回子 Key。只有立即终态的提交在这一次结算里走完。
+	relayInfo.RetainStrictQuotaHold = !immediateTerminal
 	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
 		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)

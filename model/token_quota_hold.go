@@ -31,7 +31,10 @@ const (
 
 	// 最大任务窗口：超时后扫表回收，避免崩溃后永久占额。
 	TokenQuotaHoldTimeoutSeconds = 2 * 60 * 60
-	tokenQuotaHoldSweepLimit     = 200
+	// 已释放 hold 的保留期：留给在途查询与对账排查，过期后由扫表任务删除，表不随请求数无限增长。
+	TokenQuotaHoldRetentionSeconds = 7 * 24 * 60 * 60
+	tokenQuotaHoldSweepLimit       = 200
+	tokenQuotaHoldCleanupLimit     = 5000
 )
 
 const tokenQuotaHoldSweepIntervalSeconds = 60
@@ -39,17 +42,19 @@ const tokenQuotaHoldSweepIntervalSeconds = 60
 // TokenQuotaHold 是一次子 Key 预扣的在途额度记录，不含业务周期语义。
 // HoldID 与 #39 在 wischoicer-user 的预占记录共用；Quota 是 new-api 内部额度单位。
 type TokenQuotaHold struct {
-	Id         int    `json:"id"`
-	HoldID     string `json:"hold_id" gorm:"column:hold_id;type:varchar(128);not null;uniqueIndex"`
-	UserId     int    `json:"user_id" gorm:"not null;index:idx_token_hold_token_status,priority:1"`
-	TokenId    int    `json:"token_id" gorm:"not null;index:idx_token_hold_token_status,priority:2"`
-	Quota      int    `json:"quota" gorm:"not null"`
-	Source     string `json:"source" gorm:"type:varchar(32);not null"`
-	Status     string `json:"status" gorm:"type:varchar(16);not null;index:idx_token_hold_token_status,priority:3;index:idx_token_hold_status_reserved,priority:1"`
+	Id      int    `json:"id"`
+	HoldID  string `json:"hold_id" gorm:"column:hold_id;type:varchar(128);not null;uniqueIndex"`
+	UserId  int    `json:"user_id" gorm:"not null;index:idx_token_hold_token_status,priority:1"`
+	TokenId int    `json:"token_id" gorm:"not null;index:idx_token_hold_token_status,priority:2"`
+	Quota   int    `json:"quota" gorm:"not null"`
+	Source  string `json:"source" gorm:"type:varchar(32);not null"`
+	Status  string `json:"status" gorm:"type:varchar(16);not null;index:idx_token_hold_token_status,priority:3;index:idx_token_hold_status_reserved,priority:1;index:idx_token_hold_status_released,priority:1"`
+	// ReservedAt / ReleasedAt 都是 Unix 秒。
 	ReservedAt int64  `json:"reserved_at" gorm:"not null;index:idx_token_hold_status_reserved,priority:2"`
-	ReleasedAt int64  `json:"released_at"`
+	ReleasedAt int64  `json:"released_at" gorm:"index:idx_token_hold_status_released,priority:2"`
 	ReleasedBy string `json:"released_by" gorm:"type:varchar(32)"`
-	RequestId  string `json:"request_id" gorm:"column:request_id;type:varchar(128)"`
+	// RequestId 另存提交链路 ID 供对账；按它关联的查询走 request_id 索引，不扫全表。
+	RequestId string `json:"request_id" gorm:"column:request_id;type:varchar(128);index"`
 }
 
 func (TokenQuotaHold) TableName() string { return "token_quota_holds" }
@@ -147,12 +152,17 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 		if token.Hidden || token.UnlimitedQuota {
 			return nil
 		}
-		var hold TokenQuotaHold
-		err := lockForUpdate(tx).Where("hold_id = ?", req.HoldID).First(&hold).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		// hold 的读写一律排在令牌行锁之后：同一把令牌的预占、补扣、释放与扫表回收都先锁令牌行，
+		// 锁顺序一致，补扣与回收相撞时才不会在 MySQL / PostgreSQL 上互相死锁。
+		locked, err := lockTokenQuotaHold(tx, req.HoldID)
+		if err != nil {
 			return err
 		}
-		existing := err == nil
+		existing := locked != nil
+		var hold TokenQuotaHold
+		if existing {
+			hold = *locked
+		}
 		if existing && (hold.TokenId != req.TokenID || hold.UserId != req.UserID || hold.Source != req.Source) {
 			return nil
 		}
@@ -231,12 +241,12 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 				return err
 			}
 		}
-		stored := TokenQuotaHold{}
-		if err := lockForUpdate(tx).Where("hold_id = ?", req.HoldID).First(&stored).Error; err != nil {
+		verified, err := lockTokenQuotaHold(tx, req.HoldID)
+		if err != nil {
 			return err
 		}
-		if stored.TokenId != req.TokenID || stored.UserId != req.UserID ||
-			stored.Status != TokenQuotaHoldStatusActive || stored.Quota != target {
+		if verified == nil || verified.TokenId != req.TokenID || verified.UserId != req.UserID ||
+			verified.Status != TokenQuotaHoldStatusActive || verified.Quota != target {
 			return fmt.Errorf("token quota hold conflict: hold_id=%s", req.HoldID)
 		}
 		reserved, appliedDelta = true, delta
@@ -266,6 +276,28 @@ func undoCacheHoldDelta(tokenID int, key string, pending int) {
 			common.SysError(common.LogText("failed to invalidate token cache after hold compensation: %s", fenceErr.Error()))
 		}
 	}
+}
+
+// lockTokenQuotaHold 在调用方已持有令牌行锁的前提下读取并锁定 hold 行，不存在时返回 nil。
+// 先用普通读判断行是否存在、存在才加锁定读：对不存在的行加锁定读会在 MySQL 上落间隙锁，
+// 两把不同令牌的首次预占可能因此互相死锁。令牌行锁已经串行化同一把令牌上的全部 hold 变更，
+// 所以这次普通读看不到的行只可能来自别的令牌，按不存在处理是安全的。
+func lockTokenQuotaHold(tx *gorm.DB, holdID string) (*TokenQuotaHold, error) {
+	var probe TokenQuotaHold
+	if err := tx.Select("id").Where("hold_id = ?", holdID).First(&probe).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var hold TokenQuotaHold
+	if err := lockForUpdate(tx).Where("id = ?", probe.Id).First(&hold).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &hold, nil
 }
 
 // ReleaseTokenQuotaHold 用 CAS 把 active hold 释放掉并全额回补，只回补一次。
@@ -304,30 +336,44 @@ func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, 
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
 	var hold TokenQuotaHold
+	var token Token
 	var tokenKey string
 	var cachePending int
 	err = runWischoicerTx(func(tx *gorm.DB) error {
 		undoCacheHoldDelta(hold.TokenId, tokenKey, cachePending)
 		cachePending, changed = 0, false
+		hold = TokenQuotaHold{}
 
-		if err := lockForUpdate(tx).Where("hold_id = ? AND status = ?", holdID, TokenQuotaHoldStatusActive).
-			First(&hold).Error; err != nil {
+		// 与预占同一个锁顺序：先无锁读出 hold 的归属，再锁令牌行，最后锁定 hold 行并复核仍在途。
+		var probe TokenQuotaHold
+		if err := tx.Select("token_id").Where("hold_id = ?", holdID).First(&probe).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
 			}
 			return err
 		}
+		if err := lockForUpdate(tx).Unscoped().Select("id", "key").Where("id = ?", probe.TokenId).First(&token).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		// 缓存补偿只能用锁定行上的 Key。
+		tokenKey = token.Key
+		locked, err := lockTokenQuotaHold(tx, holdID)
+		if err != nil {
+			return err
+		}
+		if locked == nil || locked.Status != TokenQuotaHoldStatusActive {
+			return nil
+		}
+		hold = *locked
 		keep = min(max(keep, 0), hold.Quota)
 		if !release && hold.Quota <= keep {
 			return nil
 		}
 		credit := hold.Quota - keep
 		if common.RedisEnabled {
-			var token Token
-			if err := tx.Unscoped().Select("key").Where("id = ?", hold.TokenId).First(&token).Error; err != nil {
-				return err
-			}
-			tokenKey = token.Key
 			if _, err := cacheApplyTokenQuotaDelta(hold.TokenId, tokenKey, int64(credit)); err != nil {
 				return fmt.Errorf("token quota hold cache credit unavailable: %w", err)
 			}
@@ -351,11 +397,15 @@ func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, 
 			return nil
 		}
 		// 软删令牌也要用 Unscoped 写回余额，在途结算不因令牌状态丢失回补。
-		if err := tx.Unscoped().Model(&Token{}).Where("id = ?", hold.TokenId).Updates(map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", credit),
-			"used_quota":    gorm.Expr("used_quota - ?", credit),
-			"accessed_time": releasedAt,
-		}).Error; err != nil {
+		// 收敛在途额度不是一次使用：releasedAt 为 0 时不改「最后使用时间」。
+		tokenUpdates := map[string]any{
+			"remain_quota": gorm.Expr("remain_quota + ?", credit),
+			"used_quota":   gorm.Expr("used_quota - ?", credit),
+		}
+		if releasedAt > 0 {
+			tokenUpdates["accessed_time"] = releasedAt
+		}
+		if err := tx.Unscoped().Model(&Token{}).Where("id = ?", hold.TokenId).Updates(tokenUpdates).Error; err != nil {
 			return err
 		}
 		holdQuota, credited, changed = hold.Quota, credit, true
@@ -396,6 +446,22 @@ func ReclaimExpiredTokenQuotaHolds(now int64, limit int) (int, error) {
 	return count, nil
 }
 
+// DeleteReleasedTokenQuotaHolds 删除保留期之外的已释放 hold，返回删除行数。
+// 先按主键分批取出再删除：PostgreSQL 的 DELETE 不支持 LIMIT，三种数据库走同一条路径。
+func DeleteReleasedTokenQuotaHolds(now int64) (int64, error) {
+	var ids []int
+	if err := DB.Model(&TokenQuotaHold{}).
+		Where("status = ? AND released_at > 0 AND released_at < ?", TokenQuotaHoldStatusReleased, now-TokenQuotaHoldRetentionSeconds).
+		Order("released_at ASC").Limit(tokenQuotaHoldCleanupLimit).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := DB.Where("id IN ?", ids).Delete(&TokenQuotaHold{})
+	return result.RowsAffected, result.Error
+}
+
 // GetTokenQuotaInFlight 只读投影：停用、过期、软删的 Key 仍可查，跨用户按不存在处理。
 func GetTokenQuotaInFlight(userID, tokenID int) (*TokenQuotaInFlight, error) {
 	if userID <= 0 || tokenID <= 0 {
@@ -427,20 +493,6 @@ func GetTokenQuotaInFlight(userID, tokenID int) (*TokenQuotaInFlight, error) {
 	return summary, nil
 }
 
-// TokenHasStrictQuotaCap 只读判定，供异步任务终态结算复用；不缓存，避免状态漂移。
-func TokenHasStrictQuotaCap(tokenID int) bool {
-	if tokenID <= 0 {
-		return false
-	}
-	var cap bool
-	if err := DB.Unscoped().Model(&Token{}).Where("id = ?", tokenID).
-		Pluck("strict_quota_cap", &cap).Error; err != nil {
-		common.SysError(common.LogText("failed to read strict quota cap: %s", err.Error()))
-		return false
-	}
-	return cap
-}
-
 var tokenQuotaHoldSweepGuard atomic.Bool
 
 // StartTokenQuotaHoldSweep 启动 master 节点上的孤儿 hold 回收扫表任务。
@@ -456,9 +508,12 @@ func StartTokenQuotaHoldSweep() {
 			if !tokenQuotaHoldSweepGuard.CompareAndSwap(false, true) {
 				continue
 			}
-			_, err := ReclaimExpiredTokenQuotaHolds(common.GetTimestamp(), tokenQuotaHoldSweepLimit)
-			if err != nil {
+			now := common.GetTimestamp()
+			if _, err := ReclaimExpiredTokenQuotaHolds(now, tokenQuotaHoldSweepLimit); err != nil {
 				common.SysError(common.LogText("token quota hold sweep failed: %s", err.Error()))
+			}
+			if _, err := DeleteReleasedTokenQuotaHolds(now); err != nil {
+				common.SysError(common.LogText("token quota hold cleanup failed: %s", err.Error()))
 			}
 			tokenQuotaHoldSweepGuard.Store(false)
 		}

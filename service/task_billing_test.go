@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestMain(m *testing.M) {
@@ -2005,6 +2007,8 @@ func TestRecalculateTaskQuota_StrictCapOnlyRefunds(t *testing.T) {
 	seedChannel(t, channelID)
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
 
 	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("strict cap overrun"))
 
@@ -2029,6 +2033,8 @@ func TestReleaseStrictTaskHold_PrefersPublicTaskID(t *testing.T) {
 		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
 	}).Error)
 	task := makeTask(995, 0, 80, 995, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
 	task.TaskID = "legacy_task_id"
 	task.PrivateData.PublicTaskID = "task_public_1"
 	task.PrivateData.SubmitRequestId = "legacy_request_id"
@@ -2060,6 +2066,8 @@ func TestRecalculateTaskQuota_StrictDeltaRefundReleasesOnce(t *testing.T) {
 		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
 	}).Error)
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
 	task.TaskID = "task_public_r1"
 	task.PrivateData.PublicTaskID = "task_public_r1"
 
@@ -2094,6 +2102,8 @@ func TestFinalizeTerminalTask_StrictPerCallSuccessReleasesHold(t *testing.T) {
 		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
 	}).Error)
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
 	task.TaskID = "task_public_r2"
 	task.PrivateData.PublicTaskID = "task_public_r2"
 	task.Status = model.TaskStatusSuccess
@@ -2129,6 +2139,8 @@ func TestRecalculateTaskQuota_StrictExactSettleReleasesHold(t *testing.T) {
 		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
 	}).Error)
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
 	task.TaskID = "task_public_r3"
 	task.PrivateData.PublicTaskID = "task_public_r3"
 
@@ -2161,6 +2173,8 @@ func TestRefundTaskQuota_StrictAfterUnknownSubmitSettle(t *testing.T) {
 		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
 	}).Error)
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
 	task.TaskID = "task_public_r4"
 	task.PrivateData.PublicTaskID = "task_public_r4"
 	// 提交结果未知：hold 按预扣结算（消费留在子 Key，与资金侧一致）。
@@ -2170,4 +2184,169 @@ func TestRefundTaskQuota_StrictAfterUnknownSubmitSettle(t *testing.T) {
 
 	assert.True(t, RefundTaskQuota(ctx, task, "manual review refund"))
 	assert.Equal(t, 100, getTokenRemainQuota(t, tokenID), "人工退款时 hold 已按预扣结算，子 Key 一并退回")
+}
+
+// seedStrictTaskHold 立一把受限子 Key（余额 100、已预扣 80）与它在途的 hold，返回带终态快照的任务。
+func seedStrictTaskHold(t *testing.T, userID int, key, holdID string) *model.Task {
+	t.Helper()
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	const tokenID, channelID, preConsumed = 9950, 9950, 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: key, Status: common.TokenStatusEnabled,
+		RemainQuota: 100 - preConsumed, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: holdID, UserId: userID, TokenId: tokenID, Quota: preConsumed,
+		Source: model.TokenQuotaHoldSourceTask, Status: model.TokenQuotaHoldStatusActive,
+		ReservedAt: common.GetTimestamp(), RequestId: "req:" + holdID,
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = holdID
+	task.PrivateData.PublicTaskID = holdID
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	return task
+}
+
+func holdReleaseState(t *testing.T, holdID string) (status, releasedBy string) {
+	t.Helper()
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", holdID).First(&hold).Error)
+	return hold.Status, hold.ReleasedBy
+}
+
+// R2 回归（变异 C）：失败退款只走一次 hold 释放，hold 不再留在途等孤儿回收双退。
+func TestRefundTaskQuota_StrictFailureReleasesHoldOnce(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9951
+	task := seedStrictTaskHold(t, userID, "strict-refund-once-key", "task_r2_refund")
+	wallet := getUserQuota(t, userID)
+
+	require.True(t, RefundTaskQuota(ctx, task, "upstream failed"))
+
+	status, releasedBy := holdReleaseState(t, "task_r2_refund")
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, status, "退款必须释放 hold")
+	assert.Equal(t, model.TokenQuotaHoldReleasedByRefund, releasedBy)
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "只退一次 80")
+	assert.Equal(t, wallet+80, getUserQuota(t, userID), "资金同样只退一次")
+
+	reclaimed, err := model.ReclaimExpiredTokenQuotaHolds(common.GetTimestamp()+model.TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Zero(t, reclaimed, "已释放的 hold 不会被孤儿回收再退一次")
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950))
+}
+
+// R2 回归（变异 D）：提交结果未知时 hold 按预扣结算，与资金侧保留预扣一致，人工退款时一并退回。
+func TestSettleStrictQuotaHoldForUnknownSubmit_KeepsReservedCharge(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9952
+	task := seedStrictTaskHold(t, userID, "strict-unknown-submit-key", "task_r2_unknown")
+	wallet := getUserQuota(t, userID)
+
+	info := &relaycommon.RelayInfo{
+		UserId: userID, TokenId: 9950, TokenKey: "strict-unknown-submit-key",
+		TokenStrictQuotaCap: true, StrictQuotaHoldID: "task_r2_unknown", RequestId: "req:task_r2_unknown",
+		Billing: &unknownSubmitBilling{preConsumed: 80},
+	}
+	SettleStrictQuotaHoldForUnknownSubmit(info)
+
+	status, releasedBy := holdReleaseState(t, "task_r2_unknown")
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, status, "资金保留预扣时 hold 也要结算，不能留给扫表全额退回")
+	assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, releasedBy)
+	assert.Equal(t, 20, getTokenRemainQuota(t, 9950), "子 Key 留下预扣额")
+	assert.Equal(t, wallet, getUserQuota(t, userID), "未知提交不动资金")
+
+	// 人工核对后决定退款：资金与子 Key 一并退回。
+	require.True(t, RefundTaskQuota(ctx, task, "manual review refund"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950))
+	assert.Equal(t, wallet+80, getUserQuota(t, userID))
+}
+
+type unknownSubmitBilling struct{ preConsumed int }
+
+func (b *unknownSubmitBilling) Settle(int) error            { return nil }
+func (*unknownSubmitBilling) Refund(*gin.Context)           {}
+func (*unknownSubmitBilling) NeedsRefund() bool             { return false }
+func (b *unknownSubmitBilling) GetPreConsumedQuota() int    { return b.preConsumed }
+func (*unknownSubmitBilling) Reserve(int) error             { return nil }
+func (*unknownSubmitBilling) ReserveBeforeSubmit(int) error { return nil }
+
+// injectStrictCapReadFailure 让「读令牌行 strict_quota_cap」的查询一律报错，返回命中次数。
+// Pluck 把列写进 SELECT 子句而不是 Statement.Selects，所以两处都要看；
+// 守卫用例 TestInjectStrictCapReadFailure_MatchesPluckOnTokenRow 钉住这段匹配确实命中。
+func injectStrictCapReadFailure(t *testing.T) *int {
+	t.Helper()
+	const callback = "test:fail_strict_cap_read"
+	strictReads := new(int)
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Table != "tokens" {
+			return
+		}
+		hit := false
+		for _, column := range tx.Statement.Selects {
+			hit = hit || column == "strict_quota_cap"
+		}
+		if selectClause, ok := tx.Statement.Clauses["SELECT"].Expression.(clause.Select); ok {
+			for _, column := range selectClause.Columns {
+				hit = hit || column.Name == "strict_quota_cap"
+			}
+		}
+		if hit {
+			*strictReads++
+			tx.AddError(errors.New("injected strict quota cap read failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callback) })
+	return strictReads
+}
+
+// 守卫：故障注入必须命中 Pluck("strict_quota_cap") 这种读法，否则上面两条「终态不读令牌行」的用例是空转。
+func TestInjectStrictCapReadFailure_MatchesPluckOnTokenRow(t *testing.T) {
+	truncate(t)
+	seedStrictTaskHold(t, 9955, "strict-guard-key", "task_r2_guard")
+	strictReads := injectStrictCapReadFailure(t)
+	var capped bool
+	err := model.DB.Unscoped().Model(&model.Token{}).Where("id = ?", 9950).Pluck("strict_quota_cap", &capped).Error
+	require.ErrorContains(t, err, "injected strict quota cap read failure")
+	assert.Equal(t, 1, *strictReads)
+}
+
+// R2 回归（重要 2）：任务终态不再回读令牌行的策略位。把「读 strict_quota_cap 就报错」的故障注入进去，
+// 失败退款照常只退一次——复审里读失败后 100→180 的场景不再出现。
+func TestStrictTaskRefund_NeverReadsTokenRow(t *testing.T) {
+	ctx := context.Background()
+	strictReads := injectStrictCapReadFailure(t)
+	task := seedStrictTaskHold(t, 9953, "strict-read-fail-refund-key", "task_r2_read_fail")
+
+	require.True(t, RefundTaskQuota(ctx, task, "upstream failed"))
+	status, releasedBy := holdReleaseState(t, "task_r2_read_fail")
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, status)
+	assert.Equal(t, model.TokenQuotaHoldReleasedByRefund, releasedBy)
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "只退一次 80")
+
+	reclaimed, err := model.ReclaimExpiredTokenQuotaHolds(common.GetTimestamp()+model.TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Zero(t, reclaimed, "hold 已释放，孤儿回收不得再退 80")
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "余额不得变成 180")
+	assert.Zero(t, *strictReads, "任务终态不再读令牌行的策略位")
+}
+
+// R2 回归（重要 2）：成功终态同样不读令牌行，差额只退一次——复审里读失败后 70→120 的场景不再出现。
+func TestStrictTaskSettle_NeverReadsTokenRow(t *testing.T) {
+	ctx := context.Background()
+	strictReads := injectStrictCapReadFailure(t)
+	task := seedStrictTaskHold(t, 9954, "strict-read-fail-settle-key", "task_r2_read_fail_ok")
+
+	RecalculateTaskQuota(ctx, task, 30, common.NewMessage("actual below reserve"))
+	assert.Equal(t, 70, getTokenRemainQuota(t, 9950), "只退回差额 50")
+
+	task.Status = model.TaskStatusSuccess
+	finalizeTerminalTask(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	assert.Equal(t, 70, getTokenRemainQuota(t, 9950), "终态兜底是 no-op，余额不得变成 120")
+	assert.Zero(t, *strictReads, "任务终态不再读令牌行的策略位")
 }

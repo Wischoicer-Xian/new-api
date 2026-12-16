@@ -377,7 +377,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		return
 	}
 	preConsumedQuota := task.Quota
-	strictCap := model.TokenHasStrictQuotaCap(task.PrivateData.TokenId)
+	strictCap := task.PrivateData.StrictQuotaCap
 	// 受限子 Key 已按最大可能费用全额预扣：终态只退不追，禁止把余额扣成负数。
 	if strictCap && actualQuota > preConsumedQuota {
 		logger.LogWarn(ctx, fmt.Sprintf("strict token quota cap: task %s actual %d exceeds reserve %d, tokenId=%d",
@@ -557,9 +557,11 @@ func strictTaskHoldID(task *model.Task) string {
 }
 
 // settleStrictTaskTokenQuota 把受限子 Key 的在途预占在任务终态释放，并在同一事务里留下实际消费。
+// 是否受限只看任务提交时的快照（TaskPrivateData.StrictQuotaCap），终态不回读令牌行：
+// 回读一旦失败，受限任务就会被当成普通任务叠加增量，与 hold 的释放一起变成双退。
 // 非受限 Key 返回 strictTaskTokenNotHeld，调用方照旧走 taskAdjustTokenQuota。
 func settleStrictTaskTokenQuota(task *model.Task, actualQuota int) strictTaskTokenOutcome {
-	if task == nil || !model.TokenHasStrictQuotaCap(task.PrivateData.TokenId) {
+	if task == nil || !task.PrivateData.StrictQuotaCap {
 		return strictTaskTokenNotHeld
 	}
 	holdID := strictTaskHoldID(task)
@@ -589,7 +591,7 @@ func settleStrictTaskTokenQuota(task *model.Task, actualQuota int) strictTaskTok
 
 // refundStrictTaskTokenQuota 是失败 / 超时退款时的子 Key 侧处理。
 func refundStrictTaskTokenQuota(task *model.Task) strictTaskTokenOutcome {
-	if task == nil || !model.TokenHasStrictQuotaCap(task.PrivateData.TokenId) {
+	if task == nil || !task.PrivateData.StrictQuotaCap {
 		return strictTaskTokenNotHeld
 	}
 	holdID := strictTaskHoldID(task)

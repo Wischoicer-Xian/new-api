@@ -1,12 +1,12 @@
 package controller
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -26,6 +26,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -1084,7 +1085,7 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 		Subject:      pkix.Name{CommonName: "localhost"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
-		IPAddresses:   []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
 	require.NoError(t, err)
@@ -1137,4 +1138,115 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 	assert.Equal(t, []string{"reserve", "refund"}, events)
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
+}
+
+// R2 回归（重要 3、变异 O / E）：受限子 Key 的异步任务只要已经落库且未到终态，在途预占就留到终态；
+// 事件流已经转发给客户端的提交也一样，否则终态的差额退不回子 Key。只有立即终态的提交当场结算。
+func TestExecuteTaskSubmissionRetainsStrictHoldUntilTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		streamRelayed     bool
+		immediateTerminal bool
+		wantRemain        int
+		wantWallet        int
+	}{
+		{name: "durable task keeps the hold", wantRemain: 20, wantWallet: 920},
+		{name: "relayed event stream still keeps the hold", streamRelayed: true, wantRemain: 20, wantWallet: 920},
+		{name: "immediate terminal task settles now", immediateTerminal: true, wantRemain: 20, wantWallet: 920},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousLogConsume := common.LogConsumeEnabled
+			common.LogConsumeEnabled = false
+			t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsume })
+
+			database, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.TokenQuotaHold{},
+				&model.Task{}, &model.Channel{}, &model.Ability{}, &model.WischoicerRechargeCredit{})
+			previousDB, previousLogDB := model.DB, model.LOG_DB
+			previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+			previousRedis, previousMemoryCache := common.RedisEnabled, common.MemoryCacheEnabled
+			model.DB, model.LOG_DB = database, database
+			common.SetDatabaseTypes(dialect, dialect)
+			common.RedisEnabled, common.MemoryCacheEnabled = false, false
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB = previousDB, previousLogDB
+				common.SetDatabaseTypes(previousMain, previousLog)
+				common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemoryCache
+			})
+
+			const userID, tokenID, preConsumed = 7301, 7301, 80
+			require.NoError(t, database.Create(&model.User{
+				Id: userID, Username: "strict-task-user", Role: common.RoleCommonUser,
+				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: 1000, AffCode: "AFF7301",
+			}).Error)
+			require.NoError(t, database.Create(&model.Token{
+				Id: tokenID, UserId: userID, Key: "strict-task-key", Status: common.TokenStatusEnabled,
+				ExpiredTime: -1, RemainQuota: 100, StrictQuotaCap: true,
+			}).Error)
+			require.NoError(t, database.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin, Key: "test-key", Name: "plugin"}).Error)
+
+			info := taskSubmissionRelayInfo(nil)
+			info.UserId, info.TokenId, info.TokenKey = userID, tokenID, "strict-task-key"
+			info.RequestId = "req:strict-task-1"
+			info.TokenStrictQuotaCap, info.StrictTokenRemainQuota = true, 100
+			info.UserSetting = relaykitdto.UserSetting{BillingPreference: "wallet_only"}
+			c := taskSubmissionTestContext()
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			// 与 service.PreConsumeBilling 一致：建好会话后挂到 relayInfo，控制器流程才会结算它。
+			session, apiErr := service.NewBillingSession(c, info, preConsumed)
+			require.Nil(t, apiErr)
+			require.NotNil(t, session)
+			info.Billing = session
+			if tc.streamRelayed {
+				_, err := c.Writer.WriteString("data: {\"type\":\"accepted\"}\n\n")
+				require.NoError(t, err)
+			}
+
+			submit := func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				result := &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: constant.TaskPlatform("plugin"), Quota: preConsumed}
+				if tc.immediateTerminal {
+					result.Immediate = &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
+				}
+				return result, nil
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, info, submit)
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+
+			inFlight, err := model.GetTokenQuotaInFlight(userID, tokenID)
+			require.NoError(t, err)
+			if tc.immediateTerminal {
+				assert.Zero(t, inFlight.InFlightQuota, "立即终态的提交当场结算")
+			} else {
+				require.Len(t, inFlight.Items, 1, "任务执行期必须仍有在途记录")
+				assert.Equal(t, "task_public", inFlight.Items[0].HoldID, "预占用 PublicTaskID，终态才找得到")
+				assert.Equal(t, model.TokenQuotaHoldSourceTask, inFlight.Items[0].Source)
+				assert.Equal(t, preConsumed, inFlight.InFlightQuota)
+			}
+			assert.Equal(t, "task_public", outcome.Task.PrivateData.PublicTaskID)
+			assert.True(t, outcome.Task.PrivateData.StrictQuotaCap, "提交时把策略位快照进任务")
+			var stored model.Task
+			require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+			assert.True(t, stored.PrivateData.StrictQuotaCap, "快照随任务行落库，终态不回读令牌行")
+			var remain int
+			require.NoError(t, database.Model(&model.Token{}).Where("id = ?", tokenID).Select("remain_quota").Scan(&remain).Error)
+			assert.Equal(t, tc.wantRemain, remain)
+			wallet, err := model.GetUserQuota(userID, false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantWallet, wallet)
+
+			if tc.immediateTerminal {
+				return
+			}
+			// 终态：实际消费 30、预扣 80，差额 50 必须退回子 Key 与钱包，各只退一次。
+			service.RecalculateTaskQuota(context.Background(), outcome.Task, 30, common.NewMessage("actual below reserve"))
+			require.NoError(t, database.Model(&model.Token{}).Where("id = ?", tokenID).Select("remain_quota").Scan(&remain).Error)
+			assert.Equal(t, 70, remain, "余额 20→70，事件流已转发的提交也必须退到差额")
+			wallet, err = model.GetUserQuota(userID, false)
+			require.NoError(t, err)
+			assert.Equal(t, 970, wallet)
+			inFlight, err = model.GetTokenQuotaInFlight(userID, tokenID)
+			require.NoError(t, err)
+			assert.Zero(t, inFlight.InFlightQuota, "终态释放在途预占")
+		})
+	}
 }

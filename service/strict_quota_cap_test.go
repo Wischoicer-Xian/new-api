@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -152,8 +153,8 @@ func TestApplyStrictQuotaCap_GuardsAndFormats(t *testing.T) {
 	}, &types.TokenCountMeta{}, 0)
 	require.ErrorIs(t, err, errStrictQuotaCapUnsupported)
 
-	// 双字段同时收紧，避免只改其一留下未受限的输出。
-	request := &dto.GeneralOpenAIRequest{MaxCompletionTokens: lo.ToPtr(uint(10)), MaxTokens: lo.ToPtr(uint(999999))}
+	// max_completion_tokens 单独越界也要收紧：只夹 max_tokens 会留下未受限的输出。
+	request := &dto.GeneralOpenAIRequest{MaxCompletionTokens: lo.ToPtr(uint(999999))}
 	info := &relaycommon.RelayInfo{
 		Request: request, TokenStrictQuotaCap: true,
 		PriceData: price, StrictTokenRemainQuota: 1000,
@@ -161,10 +162,33 @@ func TestApplyStrictQuotaCap_GuardsAndFormats(t *testing.T) {
 	meta := &types.TokenCountMeta{MaxTokens: 999999}
 	_, _, err = ApplyStrictQuotaCap(info, meta, 0)
 	require.NoError(t, err)
+	require.NotNil(t, request.MaxCompletionTokens)
+	assert.Equal(t, uint(500), *request.MaxCompletionTokens, "max_completion_tokens 必须被夹到可支付上限")
+	assert.Nil(t, request.MaxTokens, "未出现的家族成员不补写")
+	assert.Equal(t, 500, meta.MaxTokens)
+	assert.Equal(t, 500, info.StrictMaxOutputTokens)
+
+	// 双字段同时出现时，越界的收紧、未越界的保持。
+	request = &dto.GeneralOpenAIRequest{MaxCompletionTokens: lo.ToPtr(uint(10)), MaxTokens: lo.ToPtr(uint(999999))}
+	info = &relaycommon.RelayInfo{
+		Request: request, TokenStrictQuotaCap: true,
+		PriceData: price, StrictTokenRemainQuota: 1000,
+	}
+	meta = &types.TokenCountMeta{MaxTokens: 999999}
+	_, _, err = ApplyStrictQuotaCap(info, meta, 0)
+	require.NoError(t, err)
 	require.NotNil(t, request.MaxTokens)
 	require.NotNil(t, request.MaxCompletionTokens)
 	assert.Equal(t, uint(500), *request.MaxTokens)
 	assert.Equal(t, uint(10), *request.MaxCompletionTokens)
+
+	claude := &dto.ClaudeRequest{MaxTokensToSample: lo.ToPtr(uint(999999))}
+	info = &relaycommon.RelayInfo{Request: claude, TokenStrictQuotaCap: true, PriceData: price, StrictTokenRemainQuota: 1000}
+	meta = &types.TokenCountMeta{MaxTokens: 999999}
+	_, _, err = ApplyStrictQuotaCap(info, meta, 0)
+	require.NoError(t, err)
+	require.NotNil(t, claude.MaxTokensToSample)
+	assert.Equal(t, uint(500), *claude.MaxTokensToSample)
 
 	// 无输出 token 维度的格式跳过注入与预算。
 	image := &dto.ImageRequest{}
@@ -409,4 +433,117 @@ func getUserQuota64(t *testing.T, userID int) int {
 	quota, err := model.GetUserQuota(userID, false)
 	require.NoError(t, err)
 	return quota
+}
+
+// R2 回归（建议 5）：显式 max_tokens: 0 表示不产生输出（例如缓存预热），不能被当成未传而注入上限。
+func TestApplyStrictQuotaCap_KeepsExplicitZero(t *testing.T) {
+	price := hosttypes.PriceData{
+		ModelRatio:      1,
+		CompletionRatio: 2,
+		GroupRatioInfo:  hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	zero := lo.ToPtr(uint(0))
+	for name, request := range map[string]dto.Request{
+		"openai max_tokens":            &dto.GeneralOpenAIRequest{MaxTokens: zero},
+		"openai max_completion_tokens": &dto.GeneralOpenAIRequest{MaxCompletionTokens: zero},
+		"responses":                    &dto.OpenAIResponsesRequest{MaxOutputTokens: zero},
+		"claude":                       &dto.ClaudeRequest{MaxTokens: zero},
+		"gemini":                       &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: zero}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				Request: request, TokenStrictQuotaCap: true,
+				PriceData: price, StrictTokenRemainQuota: 1000,
+			}
+			quota, recompute, err := ApplyStrictQuotaCap(info, &types.TokenCountMeta{}, 7)
+			require.NoError(t, err)
+			assert.False(t, recompute)
+			assert.Equal(t, 7, quota, "没有输出就不为输出预留")
+			assert.Zero(t, info.StrictMaxOutputTokens)
+			assert.NotContains(t, fmt.Sprint(request), "500")
+		})
+	}
+
+	// 一个家族成员写 0、另一个是正数时按正数处理，不算显式 0。
+	mixed := &dto.GeneralOpenAIRequest{MaxTokens: zero, MaxCompletionTokens: lo.ToPtr(uint(1200))}
+	info := &relaycommon.RelayInfo{Request: mixed, TokenStrictQuotaCap: true, PriceData: price, StrictTokenRemainQuota: 1000}
+	meta := &types.TokenCountMeta{MaxTokens: 1200}
+	quota, _, err := ApplyStrictQuotaCap(info, meta, 0)
+	require.NoError(t, err)
+	assert.Equal(t, uint(500), *mixed.MaxCompletionTokens)
+	assert.Equal(t, 1000, quota)
+}
+
+// R2 回归（变异 E）：异步任务预扣的 holdId 就是 PublicTaskID，提交链路 ID 另存 request_id。
+func TestPreConsumeTokenQuota_TaskHoldUsesPublicTaskID(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	seedUser(t, 909, 10000)
+	token := &model.Token{UserId: 909, Key: "strict-task-hold-id-key", Status: common.TokenStatusEnabled, RemainQuota: 100, StrictQuotaCap: true}
+	require.NoError(t, model.DB.Create(token).Error)
+	info := &relaycommon.RelayInfo{
+		UserId: 909, TokenId: token.Id, TokenKey: token.Key,
+		TokenStrictQuotaCap: true, RequestId: "req:task-hold-id", ForcePreConsume: true,
+		TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task_public_hold_id"},
+	}
+	require.NoError(t, PreConsumeTokenQuota(info, 80))
+	assert.Equal(t, "task_public_hold_id", info.StrictQuotaHoldID)
+
+	summary, err := model.GetTokenQuotaInFlight(909, token.Id)
+	require.NoError(t, err)
+	require.Len(t, summary.Items, 1)
+	assert.Equal(t, "task_public_hold_id", summary.Items[0].HoldID, "终态按 PublicTaskID 释放，预占与释放必须是同一个值")
+	assert.Equal(t, model.TokenQuotaHoldSourceTask, summary.Items[0].Source)
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_hold_id").First(&hold).Error)
+	assert.Equal(t, "req:task-hold-id", hold.RequestId)
+	assert.Equal(t, 80, hold.Quota)
+}
+
+// R2 回归（建议 2）：受限子 Key 超过预扣时，消费日志、用户与渠道用量都按封顶后的实际消费记，
+// 与钱包、子 Key 的实扣一致；否则日志与按日志聚合的净消费会高于真实扣费。
+func TestPostTextConsumeQuota_StrictCapSyncsLogAndUsage(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	const userID, channelID, tokenID, preConsumed = 9960, 9960, 9960, 80
+	seedUser(t, userID, 10000)
+	seedChannel(t, channelID)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-cap-log-key", Status: common.TokenStatusEnabled, RemainQuota: 100, StrictQuotaCap: true,
+	}).Error)
+	ok, err := model.ReserveTokenQuotaHold(model.ReserveTokenQuotaHoldRequest{
+		HoldID: "req:cap-log", UserID: userID, TokenID: tokenID, Quota: preConsumed, Source: model.TokenQuotaHoldSourceSync,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+	info := &relaycommon.RelayInfo{
+		UserId: userID, TokenId: tokenID, TokenKey: "strict-cap-log-key",
+		OriginModelName: "gpt-6-astra", UsingGroup: "default", StartTime: time.Now(),
+		RelayFormat:         types.RelayFormatOpenAIResponses,
+		ChannelMeta:         &relaycommon.ChannelMeta{ChannelId: channelID},
+		PriceData:           hosttypes.PriceData{ModelRatio: 5, CompletionRatio: 5, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+		TokenStrictQuotaCap: true, StrictQuotaHoldID: "req:cap-log", RequestId: "req:cap-log",
+		FinalPreConsumedQuota: preConsumed,
+	}
+	info.Billing = &BillingSession{
+		relayInfo: info, funding: &WalletFunding{userId: userID, consumed: preConsumed},
+		preConsumedQuota: preConsumed, tokenConsumed: preConsumed,
+	}
+	// 12000 个输入 token 按倍率 5 折合 60000，远超预扣 80：受限子 Key 只按预扣封顶。
+	usage := &dto.Usage{PromptTokens: 12000, TotalTokens: 12000}
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	PostTextConsumeQuota(c, info, usage, nil)
+
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, preConsumed, log.Quota, "消费日志按封顶后的实际消费记")
+	usedQuota, _ := getUserUsageAccounting(t, userID)
+	assert.Equal(t, preConsumed, usedQuota, "用户用量与实扣一致")
+	assert.Equal(t, int64(preConsumed), getChannelUsedQuota(t, channelID), "渠道用量与实扣一致")
+	assert.Equal(t, 100-preConsumed, getTokenRemainQuota(t, tokenID), "子 Key 余额不变")
+	assert.Equal(t, 10000, getUserQuota64(t, userID), "封顶后差额为 0，结算不再动钱包")
 }

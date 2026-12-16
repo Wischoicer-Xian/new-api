@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -19,9 +20,23 @@ func (f strictPassthroughField) path() string {
 	return f.parent + "." + ojson.Escape(f.key)
 }
 
+// strictPassthroughCapStays 判断透传体里已有的输出上限能否原样保留：只有「1..limit 的整数」保留，
+// null、字符串、小数这些上游不会按受限值处理的写法一律改成 limit——DTO 路径把 null 当未传并注入了上限，
+// 原始字节流若原样发出，上游就按未设置处理，上限被绕过。显式的 0 或负数保留：客户端明确要求不产生输出
+// （例如缓存预热），改大反而会变成真实生成并计费。
+func strictPassthroughCapStays(value ojson.Result, limit int) bool {
+	if value.Type != ojson.Number || math.IsNaN(value.Num) {
+		return false
+	}
+	if value.Num <= 0 {
+		return true
+	}
+	return value.Num == math.Trunc(value.Num) && value.Num <= float64(limit)
+}
+
 // PatchStrictPassthroughMaxTokens 给受限子 Key 的透传请求体收紧 max_tokens 家族字段：
-// 每个出现的字段只往收紧方向改；一个都不存在时按格式的默认键注入，让原始字节流路径
-// 与改写 DTO 路径执行同一个输出上限。JSON 不合法时返回错误，不做未改写透传。
+// 出现的字段只保留「1..limit 的整数」，其余写法一律写成 limit；一个都不存在时按格式的默认键注入，
+// 让原始字节流路径与改写 DTO 路径执行同一个输出上限。JSON 不合法时返回错误，不做未改写透传。
 func PatchStrictPassthroughMaxTokens(jsonData []byte, format types.RelayFormat, limit int, useMaxCompletionTokens bool) ([]byte, error) {
 	if limit <= 0 || len(jsonData) == 0 {
 		return jsonData, nil
@@ -54,10 +69,12 @@ func PatchStrictPassthroughMaxTokens(jsonData []byte, format types.RelayFormat, 
 			continue
 		}
 		present = true
-		if value.Int() > int64(limit) {
-			if err := SetJSONMember(doc, field.parent, field.key, int64(limit)); err != nil {
-				return nil, err
-			}
+		if strictPassthroughCapStays(value, limit) {
+			continue
+		}
+		// 该字段有无效写法（null / 字符串 / 小数 / 越界），一律写成可支付的整数上限。
+		if err := SetJSONMember(doc, field.parent, field.key, int64(limit)); err != nil {
+			return nil, err
 		}
 	}
 	if !present {

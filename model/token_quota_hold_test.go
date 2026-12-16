@@ -336,11 +336,14 @@ func TestTokenQuotaHold_ShrinkCreditsDifference(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 
+	const accessedAt = int64(1700000000)
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).Update("accessed_time", accessedAt).Error)
 	credited, resized, err := ShrinkTokenQuotaHold("hold:shrink", 50)
 	require.NoError(t, err)
 	require.True(t, resized)
 	assert.Equal(t, 30, credited)
 	assert.Equal(t, 50, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, accessedAt, reloadToken(t, token.Id).AccessedTime, "收敛在途额度不是一次使用，不能把最后使用时间清零")
 	var hold TokenQuotaHold
 	require.NoError(t, DB.Where("hold_id = ?", "hold:shrink").First(&hold).Error)
 	assert.Equal(t, TokenQuotaHoldStatusActive, hold.Status)
@@ -414,4 +417,82 @@ func TestTokenQuotaHold_ReleaseRollsBackCacheWhenDatabaseFails(t *testing.T) {
 	var hold TokenQuotaHold
 	require.NoError(t, DB.Where("hold_id = ?", "hold:release-fail").First(&hold).Error)
 	assert.Equal(t, TokenQuotaHoldStatusActive, hold.Status)
+}
+
+// R2 回归（变异 N）：模型层自己保证扣回不超过在途额度，调用方传多大的实际消费都不会打负余额。
+func TestTokenQuotaHold_SettleChargeNeverExceedsHold(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-clamp-key", 100)
+	ok, err := ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "hold:clamp", UserID: user.Id, TokenID: token.Id, Quota: 80, Source: TokenQuotaHoldSourceSync,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	holdQuota, credited, released, err := SettleTokenQuotaHold("hold:clamp", 130, TokenQuotaHoldReleasedBySettle)
+	require.NoError(t, err)
+	require.True(t, released)
+	assert.Equal(t, 80, holdQuota)
+	assert.Zero(t, credited, "实际消费 130 超过在途 80：全额留在子 Key，不追扣")
+	settled := reloadToken(t, token.Id)
+	assert.Equal(t, 20, settled.RemainQuota)
+	assert.Equal(t, 80, settled.UsedQuota)
+
+	holdQuota, credited, released, err = SettleTokenQuotaHold("hold:clamp", -5, TokenQuotaHoldReleasedByRefund)
+	require.NoError(t, err)
+	assert.False(t, released)
+	assert.Zero(t, holdQuota)
+	assert.Zero(t, credited)
+}
+
+// R2 回归：释放会更新最后使用时间，收敛不会；两者叠加后取值仍是最近一次使用。
+func TestTokenQuotaHold_SettleUpdatesAccessedTime(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-accessed-key", 100)
+	ok, err := ReserveTokenQuotaHold(ReserveTokenQuotaHoldRequest{
+		HoldID: "hold:accessed", UserID: user.Id, TokenID: token.Id, Quota: 80, Source: TokenQuotaHoldSourceSync,
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+	const releasedAt = int64(1790000000)
+	_, _, released, err := settleTokenQuotaHoldAt("hold:accessed", 80, TokenQuotaHoldReleasedBySettle, releasedAt)
+	require.NoError(t, err)
+	require.True(t, released)
+	assert.Equal(t, releasedAt, reloadToken(t, token.Id).AccessedTime)
+}
+
+// R2 回归：已释放的 hold 过了保留期才被清理，在途与保留期内的都不动。
+func TestTokenQuotaHold_DeleteReleasedAfterRetention(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&TokenQuotaHold{}))
+	t.Cleanup(func() { DB.Exec("DELETE FROM token_quota_holds") })
+	user := seedHoldTestUser(t)
+	token := createHoldTestToken(t, user.Id, "hold-retention-key", 100)
+	const now = int64(1790000000)
+	for _, hold := range []*TokenQuotaHold{
+		{HoldID: "hold:expired", UserId: user.Id, TokenId: token.Id, Quota: 1, Source: TokenQuotaHoldSourceSync, Status: TokenQuotaHoldStatusReleased, ReservedAt: 1, ReleasedAt: now - TokenQuotaHoldRetentionSeconds - 1, ReleasedBy: TokenQuotaHoldReleasedBySettle},
+		{HoldID: "hold:boundary", UserId: user.Id, TokenId: token.Id, Quota: 1, Source: TokenQuotaHoldSourceSync, Status: TokenQuotaHoldStatusReleased, ReservedAt: 1, ReleasedAt: now - TokenQuotaHoldRetentionSeconds, ReleasedBy: TokenQuotaHoldReleasedBySettle},
+		{HoldID: "hold:recent", UserId: user.Id, TokenId: token.Id, Quota: 1, Source: TokenQuotaHoldSourceSync, Status: TokenQuotaHoldStatusReleased, ReservedAt: 1, ReleasedAt: now - 60, ReleasedBy: TokenQuotaHoldReleasedByRefund},
+		{HoldID: "hold:active", UserId: user.Id, TokenId: token.Id, Quota: 1, Source: TokenQuotaHoldSourceSync, Status: TokenQuotaHoldStatusActive, ReservedAt: now - TokenQuotaHoldRetentionSeconds - 100},
+	} {
+		require.NoError(t, DB.Create(hold).Error)
+	}
+
+	deleted, err := DeleteReleasedTokenQuotaHolds(now)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+	var remaining []string
+	require.NoError(t, DB.Model(&TokenQuotaHold{}).Order("hold_id").Pluck("hold_id", &remaining).Error)
+	assert.Equal(t, []string{"hold:active", "hold:boundary", "hold:recent"}, remaining)
+
+	deleted, err = DeleteReleasedTokenQuotaHolds(now)
+	require.NoError(t, err)
+	assert.Zero(t, deleted)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota, "清理已释放行不碰余额")
 }

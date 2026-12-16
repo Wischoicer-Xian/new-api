@@ -2,7 +2,6 @@ package service
 
 import (
 	"errors"
-	"math"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -41,6 +40,11 @@ func ApplyStrictQuotaCap(info *relaycommon.RelayInfo, meta *types.TokenCountMeta
 		return baseQuota, false, nil
 	}
 
+	// 客户端显式写 0 表示不产生输出（例如缓存预热）：保持原样，不注入上限。
+	if strictQuotaExplicitZero(info.Request) {
+		return baseQuota, false, nil
+	}
+
 	tiered := info.TieredBillingSnapshot != nil
 	fixedPrice := !tiered && (info.PriceData.UsePrice || info.PriceData.ModelRatio <= 0)
 	affordable := strictQuotaMaxOutputTokens
@@ -48,7 +52,7 @@ func ApplyStrictQuotaCap(info *relaycommon.RelayInfo, meta *types.TokenCountMeta
 	switch {
 	case tiered:
 		// 表达式费用已含输入，按整笔余额反推。
-		affordable, err = strictTieredAffordableTokens(info)
+		affordable, err = strictTieredAffordableTokens(info, meta.MaxTokens)
 		if err != nil {
 			return 0, false, err
 		}
@@ -60,7 +64,8 @@ func ApplyStrictQuotaCap(info *relaycommon.RelayInfo, meta *types.TokenCountMeta
 		if float64(budget) < outputCost {
 			return 0, false, ErrStrictTokenQuotaInsufficient
 		}
-		affordable = min(affordable, int(math.Floor(float64(budget)/outputCost)))
+		// 换算走 common 的带饱和转换：输出单价极小时结果不随 CPU 架构变化。
+		affordable = min(affordable, common.QuotaFromFloat(float64(budget)/outputCost))
 	}
 	requested := meta.MaxTokens
 	switch {
@@ -137,13 +142,45 @@ func strictTieredQuota(info *relaycommon.RelayInfo, completionTokens int) (int, 
 	return quota, err
 }
 
+// strictQuotaExplicitZero 判断请求是否显式写了 0 的输出上限（max_tokens 家族里没有任何正数）。
+func strictQuotaExplicitZero(request any) bool {
+	positive, explicit := false, false
+	seen := func(value *uint) {
+		if value == nil {
+			return
+		}
+		if *value > 0 {
+			positive = true
+		} else {
+			explicit = true
+		}
+	}
+	switch req := request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		seen(req.MaxTokens)
+		seen(req.MaxCompletionTokens)
+	case *dto.OpenAIResponsesRequest:
+		seen(req.MaxOutputTokens)
+	case *dto.ClaudeRequest:
+		seen(req.MaxTokens)
+		seen(req.MaxTokensToSample)
+	case *dto.GeminiChatRequest:
+		seen(req.GenerationConfig.MaxOutputTokens)
+	}
+	return explicit && !positive
+}
+
 // strictTieredAffordableTokens 在剩余余额内反推最大输出 token 数。表达式费用随输出只增不减，
 // 二分查找；只保留确实落在预算内的取值，所以非单调表达式也不会放宽上限。
-func strictTieredAffordableTokens(info *relaycommon.RelayInfo) (int, error) {
+// 客户端已传上限且本身就在预算内时直接采用，省掉二分查找的表达式求值。
+func strictTieredAffordableTokens(info *relaycommon.RelayInfo, requested int) (int, error) {
 	budget := max(info.StrictTokenRemainQuota, 0)
 	fits := func(tokens int) bool {
 		quota, err := strictTieredQuota(info, tokens)
 		return err == nil && quota <= budget
+	}
+	if requested > 0 && requested < strictQuotaMaxOutputTokens && fits(requested) {
+		return requested, nil
 	}
 	if !fits(0) {
 		return 0, nil
