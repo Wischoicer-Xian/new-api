@@ -29,8 +29,9 @@ func TestParseWischoicerAttribution_HappyPath(t *testing.T) {
 	assert.Equal(t, "019f-user", a.AppUserID)
 }
 
-func TestParseWischoicerAttribution_EffectiveAccountIDFallback(t *testing.T) {
-	// 回炉 delta：account_id v1 optional，缺失时 effective_account_id = app_user_id。
+func TestParseWischoicerAttribution_MissingAccountIDDoesNotFallBack(t *testing.T) {
+	// 缺企业头时纯函数不再把 app_user_id 当成企业 ID：登录身份可能是成员，
+	// 回退只能由 model.ResolveWischoicerAttribution 在确认付费 Key 属主是托管主账号后完成。
 	h := http.Header{}
 	h.Set(HeaderWischoicerSourceService, "content-workstation")
 	h.Set(HeaderWischoicerInternalFunction, "true")
@@ -39,7 +40,41 @@ func TestParseWischoicerAttribution_EffectiveAccountIDFallback(t *testing.T) {
 
 	a := ParseWischoicerAttribution(h)
 	require.NotNil(t, a)
-	assert.Equal(t, "019f-user", a.AccountID, "effective_account_id should fall back to app_user_id")
+	assert.Equal(t, "019f-user", a.AppUserID, "the operator is kept as-is")
+	assert.Empty(t, a.AccountID, "effective_account_id must not fall back to app_user_id")
+	assert.False(t, a.IsAttributed(), "an attribution without an enterprise id is not ready to persist")
+}
+
+func TestParseWischoicerAttribution_EnterpriseHeaderWinsOverOperator(t *testing.T) {
+	// 纯企业模型：两头都在且不相等时，企业 ID 取企业头，app_user_id 保留操作者（成员发起）。
+	// 全空白的企业头等同缺失。
+	for _, tc := range []struct {
+		name        string
+		accountID   string
+		wantAccount string
+		attributed  bool
+	}{
+		{"enterprise differs from operator", "ent-0000000000000001", "ent-0000000000000001", true},
+		{"enterprise equals operator", "019f-user", "019f-user", true},
+		{"blank enterprise counts as missing", "   ", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			h.Set(HeaderWischoicerSourceService, "content-workstation")
+			h.Set(HeaderWischoicerInternalFunction, "true")
+			h.Set(HeaderWischoicerBizTaskID, "019f-task")
+			h.Set(HeaderWischoicerAppUserID, "019f-user")
+			if tc.accountID != "" {
+				h.Set(HeaderWischoicerAccountID, tc.accountID)
+			}
+
+			a := ParseWischoicerAttribution(h)
+			require.NotNil(t, a)
+			assert.Equal(t, tc.wantAccount, a.AccountID)
+			assert.Equal(t, "019f-user", a.AppUserID)
+			assert.Equal(t, tc.attributed, a.IsAttributed())
+		})
+	}
 }
 
 func TestParseWischoicerAttribution_RejectsNonAttributed(t *testing.T) {
@@ -157,11 +192,38 @@ func TestWischoicerAttribution_IsKnownFeature_UnknownGoesUncategorized(t *testin
 	h.Set(HeaderWischoicerInternalFunction, "true")
 	h.Set(HeaderWischoicerBizTaskID, "task")
 	h.Set(HeaderWischoicerAppUserID, "u")
+	h.Set(HeaderWischoicerAccountID, "acct")
 	// 故意不设 feature_code
 	a := ParseWischoicerAttribution(h)
 	require.NotNil(t, a)
 	assert.True(t, a.IsAttributed())
 	assert.False(t, a.IsKnownFeature(), "missing feature_code must be uncategorized")
+}
+
+func TestNormalizeWischoicerAppUserID(t *testing.T) {
+	// 同一 ID 的两种写法必须归一到相同的比较值：CW 把 16-hex 网关 user_id
+	// 补零成 UUID，new-api 的托管 cloud_id 保持 16-hex。
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"16-hex cloud id", "0123456789abcdef", "0123456789abcdef"},
+		{"uppercase 16-hex", "ABCDEF123456789A", "abcdef123456789a"},
+		{"hyphenated padded uuid", "01234567-89AB-CDEF-0000-000000000000", "0123456789abcdef"},
+		{"bare padded uuid", "0123456789ABCDEF0000000000000000", "0123456789abcdef"},
+		{"braced padded uuid", "{01234567-89ab-cdef-0000-000000000000}", "0123456789abcdef"},
+		{"32-hex with non-zero suffix stays", "0123456789abcdef0000000000000001", "0123456789abcdef0000000000000001"},
+		{"real uuid stays", "550e8400-e29b-41d4-a716-446655440000", "550e8400e29b41d4a716446655440000"},
+		{"non-hex zero-suffix is not truncated", "zzzzzzzzzzzzzzzz0000000000000000", "zzzzzzzzzzzzzzzz0000000000000000"},
+		{"invalid characters", "abdef1234567member", "abdef1234567member"},
+		{"empty", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, NormalizeWischoicerAppUserID(tc.in))
+		})
+	}
 }
 
 func TestWischoicerAttribution_ToOtherMap_Contract(t *testing.T) {
@@ -172,6 +234,7 @@ func TestWischoicerAttribution_ToOtherMap_Contract(t *testing.T) {
 	h.Set(HeaderWischoicerOperationCode, "image_creation.edit")
 	h.Set(HeaderWischoicerBizTaskID, "task-1")
 	h.Set(HeaderWischoicerAppUserID, "u-1")
+	h.Set(HeaderWischoicerAccountID, "acct-1")
 	a := ParseWischoicerAttribution(h)
 	require.NotNil(t, a)
 
@@ -183,8 +246,9 @@ func TestWischoicerAttribution_ToOtherMap_Contract(t *testing.T) {
 	assert.Equal(t, "task-1", m["biz_task_id"])
 	assert.Equal(t, WischoicerSchemaVersion, m["schema_version"])
 	assert.Equal(t, WischoicerStageRequest, m["billing_stage"])
-	// account_id 归一化值落库。
-	assert.Equal(t, "u-1", m["account_id"])
+	// account_id 落库值：企业头与操作者各写各的，不互相顶替。
+	assert.Equal(t, "acct-1", m["account_id"])
+	assert.Equal(t, "u-1", m["app_user_id"])
 
 	// billing_stage 非法时不写入。
 	m2 := a.ToOtherMap("bogus")

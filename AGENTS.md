@@ -151,6 +151,8 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **外部充值额度：** billing 的 reserve/credit 协议允许单笔充值 quota 超过 `common.MaxQuota`（单请求消费的 int32 饱和值），但不得超过 `common.WischoicerMaxUserQuota`；`wischoicer_recharge_credits.quota` 必须保持 `BIGINT`，以支持 ¥100000 对应的 500 亿 quota。
 
+**业务归因身份头（WIS-499）：** `X-Wischoicer-Account-Id` 是企业 ID，`X-Wischoicer-App-User-Id` 是发起操作的登录身份；`effective_account_id` 必须是企业 ID。请求归因只能经 `model.ResolveWischoicerAttribution` 取得，不要直接落库 `common.ParseWischoicerAttribution` 的结果。企业头缺失时，只有确认付费 Key 属主是托管主账号后才回退到 `app_user_id`：先用 `common.NormalizeWischoicerAppUserID` 归一（去连字符与大括号、转小写；32 位十六进制且后 16 位全 0 时取前 16 位，即 CW `auth.ShortUserID` 的逆），再与恒为 16 位十六进制的 `cloud_id` 忽略大小写比较。不通过则拒绝归因并记 Warn，绝不把成员的登录 ID 记成企业 ID。
+
 **企业专用 Scoped PAT：** `/api/internal/wischoicer/identity/scoped-pat/*` 只认 `X-Wischoicer-Identity-Token`，挂在 `middleware.NoStore()` 之后，响应平铺字段（不套 `success/data`）、失败只有状态码。固定 grant 为 `api_key:read` / `api_key:write` / `api_key:reveal`；`purpose` 列是专用 PAT 的标记，个人 PAT 为 NULL。同一 `(user_id, purpose)` 至多一把由事务内行锁 + 提交前计数断言保证，**故意不建数据库唯一索引**（复合 `uniqueIndex` tag 会让 MySQL / PostgreSQL 旧库升级失败）；`CreateUserAccessToken` 的个人上限统计排除 `purpose IS NOT NULL`。明文只在创建那次响应里出现，审计只留 SHA-256 指纹。
 
 **Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.

@@ -115,13 +115,14 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 }
 
 // SnapshotTaskAttribution 冻结异步任务 submit 阶段的业务归因与请求链路 ID 到 task.PrivateData。
-// 在 task.Insert 前调用；归因从请求 header 解析，链路 ID 从 gin.Context 取（此时上游
-// upstream_request_id 已写入 ctx）。供 settle/refund 复用。
+// 在 task.Insert 前调用；归因经 model.ResolveWischoicerAttribution 解析（缺企业头时要先确认
+// 付费 Key 属主，未确认则不冻结），链路 ID 从 gin.Context 取（此时上游 upstream_request_id
+// 已写入 ctx）。供 settle/refund 复用，复用时不再校验。
 func SnapshotTaskAttribution(task *model.Task, c *gin.Context) {
 	if task == nil || c == nil {
 		return
 	}
-	if attr := common.ParseWischoicerAttribution(c.Request.Header); attr != nil {
+	if attr := model.ResolveWischoicerAttribution(c); attr != nil {
 		task.PrivateData.Wischoicer = attr
 	}
 	task.PrivateData.SubmitRequestId = c.GetString(common.RequestIdKey)
