@@ -150,7 +150,7 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **外部充值额度：** billing 的 reserve/credit 协议允许单笔充值 quota 超过 `common.MaxQuota`（单请求消费的 int32 饱和值），但不得超过 `common.WischoicerMaxUserQuota`；`wischoicer_recharge_credits.quota` 必须保持 `BIGINT`，以支持 ¥100000 对应的 500 亿 quota。
 
-**令牌额度原语（Scoped PAT，周期规则归 wischoicer-user）：** `POST /api/token/:id/quota` 的 `delta` 为正加额、为负减额，按 `(user_id, idempotencyKey)` 幂等，同键换令牌或换金额返回 `409 QUOTA_ADJUSTMENT_CONFLICT`。减额默认按实际可扣减额结算并扣到 0 为止，`appliedDelta` 是实际扣减量；传 `clampToZero=false` 则余额不够扣满时返回 `409 QUOTA_INSUFFICIENT` 且不落流水。余额扣到 0 后令牌置 `Exhausted`，加额恢复。减额只动 `remain_quota`，不动 `used_quota`；减额改余额必须走增量表达式并在事务里锁令牌行，开 Redis 时先与预扣在同一段 Lua 里扣缓存，Redis 不可用或围栏期内拿不到权威余额时失败关闭。`period` 只进审计与结构化日志。
+**令牌额度原语（Scoped PAT，周期规则归 wischoicer-user）：** `POST /api/token/:id/quota` 的 `delta` 为正加额、为负减额，按 `(user_id, idempotencyKey)` 幂等，同键换令牌或换金额返回 `409 QUOTA_ADJUSTMENT_CONFLICT`。减额默认按实际可扣减额结算并扣到 0 为止，`appliedDelta` 是实际扣减量；传 `clampToZero=false` 则余额不够扣满时返回 `409 QUOTA_INSUFFICIENT` 且不落流水。减额只动 `remain_quota`，不动 `status` 也不动 `used_quota`；扣到 0 由 `ValidateUserToken` 按耗尽语义拒绝，开 Redis 时基线也从不因余额写 `Exhausted`（缓存哈希是权威，只写数据库状态会让两边分叉），加额恢复 `Exhausted` 留给既有充值路径。减额改余额必须走增量表达式并在事务里锁令牌行，开 Redis 时先与预扣在同一段 Lua 里扣缓存；`clampToZero=false` 的「不足即拒」也在同一段 Lua 里检查并拒绝，不能先扣缓存再等事务回滚（那段窗口会让并发预扣误判不足）。`delta` 的范围校验用 `req.Delta < -req.MaxRemainQuota`，绝不对 `delta` 取负（`math.MinInt` 取负仍是 `math.MinInt`）。Redis 不可用或围栏期内拿不到权威余额时失败关闭。`period` 只进审计与结构化日志。
 
 **减额对停用 / 过期令牌放行（与加额不对称，#26 裁决）**：成员停用、移除后仍要能把子 Key 余额追平到目标值，A2 也要求停用或软删的 Key 仍可查实际净消费，所以这两类令牌允许减额且不改写原状态；加额仍返回 `409 TOKEN_UNAVAILABLE`，软删是终态、按 `404 TOKEN_NOT_FOUND` 处理。`TestAdjustTokenQuota_DecreaseAppliesToDisabledAndExpiredTokens` 与 `TestAdjustTokenQuota_DecreaseBeforeSoftDeleteAndUsageStaysQueryable` 钉住这条不对称与完整链条。
 
