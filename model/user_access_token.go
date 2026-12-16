@@ -38,17 +38,24 @@ var legacyAccessTokenRetireAt atomic.Int64
 // UserAccessToken is a scoped dashboard personal access token. Only the
 // SHA-256 fingerprint of the plaintext is stored; it doubles as the audit
 // token_ref.
+//
+// Purpose marks a platform-issued dedicated token and is nil for tokens the
+// user created. There is deliberately no unique index on (user_id, purpose)
+// (issue #31 ruling A): the at-most-one invariant is enforced by the row-locked
+// transaction plus the pre-commit count in enterprisePAT, covered by concurrent
+// tests on SQLite, MySQL and PostgreSQL.
 type UserAccessToken struct {
-	Id         int    `json:"id"`
-	UserId     int    `json:"-" gorm:"index"`
-	Name       string `json:"name" gorm:"type:varchar(64)"`
-	TokenHash  string `json:"token_ref" gorm:"type:varchar(64);uniqueIndex"`
-	TokenHint  string `json:"token_hint" gorm:"type:varchar(8)"`
-	Scopes     string `json:"-" gorm:"type:varchar(2048)"`
-	ExpiresAt  int64  `json:"expires_at" gorm:"type:bigint;index"`
-	LastUsedAt int64  `json:"last_used_at" gorm:"type:bigint"`
-	LastUsedIp string `json:"last_used_ip" gorm:"type:varchar(64)"`
-	CreatedAt  int64  `json:"created_at" gorm:"type:bigint"`
+	Id         int     `json:"id"`
+	UserId     int     `json:"-" gorm:"index"`
+	Name       string  `json:"name" gorm:"type:varchar(64)"`
+	TokenHash  string  `json:"token_ref" gorm:"type:varchar(64);uniqueIndex"`
+	TokenHint  string  `json:"token_hint" gorm:"type:varchar(8)"`
+	Scopes     string  `json:"-" gorm:"type:varchar(2048)"`
+	ExpiresAt  int64   `json:"expires_at" gorm:"type:bigint;index"`
+	LastUsedAt int64   `json:"last_used_at" gorm:"type:bigint"`
+	LastUsedIp string  `json:"last_used_ip" gorm:"type:varchar(64)"`
+	CreatedAt  int64   `json:"created_at" gorm:"type:bigint"`
+	Purpose    *string `json:"-" gorm:"type:varchar(32);index:idx_user_access_tokens_purpose"`
 }
 
 func (UserAccessToken) TableName() string {
@@ -127,7 +134,8 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 			return err
 		}
 		var count int64
-		if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
+		// 企业专用 PAT 由内部接口签发，不占个人 20 把配额。
+		if err := tx.Model(&UserAccessToken{}).Where("user_id = ? AND purpose IS NULL", userID).Count(&count).Error; err != nil {
 			return err
 		}
 		if count >= int64(limit) {

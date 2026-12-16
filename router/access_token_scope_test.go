@@ -63,6 +63,9 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/internal/wischoicer/identity/recover",
 	"POST /api/internal/wischoicer/identity/revoke",
 	"POST /api/internal/wischoicer/identity/password",
+	"POST /api/internal/wischoicer/identity/scoped-pat/ensure",
+	"POST /api/internal/wischoicer/identity/scoped-pat/rotate",
+	"POST /api/internal/wischoicer/identity/scoped-pat/revoke",
 	"GET /api/internal/wischoicer/fees/:id/balance",
 	"GET /api/internal/wischoicer/fees/:id/summary",
 	"GET /api/internal/wischoicer/fees/:id/tasks",
@@ -287,5 +290,8 @@ func TestManagedRoutesRejectDashboardCredentials(t *testing.T) {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		assert.Equal(t, 401, w.Code, route)
+		if strings.Contains(route, "/scoped-pat/") {
+			assert.Equal(t, "no-store", w.Header().Get("Cache-Control"), route)
+		}
 	}
 }

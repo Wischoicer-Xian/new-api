@@ -344,6 +344,11 @@ func migrateDB() error {
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
 	}
+	// user_access_tokens 的 purpose 列走显式幂等迁移，不能放进下面的 AutoMigrate：
+	// 旧表上的无名 uniqueIndex 会让 GORM 尝试 DROP 推断出的外键。
+	if err := migrateEnterprisePATPurpose(DB); err != nil {
+		return err
+	}
 
 	err := DB.AutoMigrate(
 		&Channel{},
@@ -391,7 +396,6 @@ func migrateDB() error {
 		&ImageTaskResultBlob{},
 		&TaskArtifactBlob{},
 		&TaskSubmitIntent{},
-		&UserAccessToken{},
 	)
 	if err != nil {
 		return err
