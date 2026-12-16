@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
@@ -266,6 +268,8 @@ func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
 		"GET /api/wallet/recharges/:orderNo/credit": "wallet:read",
 		"POST /api/token/ensure":                    "api_key:write",
 		"POST /api/token/:id/quota":                 "api_key:write",
+		// #26 PR-A：减额走既有调额端点（api_key:write），净消费只读原语是 api_key:read。
+		"GET /api/token/:id/usage-summary": "api_key:read",
 	}
 	for key, scope := range want {
 		rule, declared := middleware.AccessTokenRouteRule(key)
@@ -288,4 +292,79 @@ func TestManagedRoutesRejectDashboardCredentials(t *testing.T) {
 		r.ServeHTTP(w, req)
 		assert.Equal(t, 401, w.Code, route)
 	}
+}
+
+// #26 PR-A：减额与净消费原语经真实 UserAuth() 链鉴权。减额复用既有调额端点，
+// 只认 api_key:write；净消费只认 api_key:read 且响应禁止缓存；两个 scope 不互相放行。
+// 个人签发入口的会话要求不变：持 PAT 列出个人访问令牌仍被拒。
+func TestTokenQuotaPrimitivesRequireMatchingScopeOnRealAuthChain(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Option{},
+		&model.TokenQuotaAdjustment{}, &model.Log{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	user := model.User{Username: "quota-route-user", AffCode: "quota-route-user", Role: common.RoleCommonUser,
+		Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "quota-route-key-000000000000000000000001", Name: "member",
+		Status: common.TokenStatusEnabled, RemainQuota: 100, ExpiredTime: -1}
+	require.NoError(t, model.DB.Create(&token).Error)
+	const start = int64(1_750_000_000)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		UserId: user.Id, TokenId: token.Id, Type: model.LogTypeConsume, Quota: 40, CreatedAt: start}).Error)
+	scoped := func(scopes ...string) string {
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		pat := model.UserAccessToken{Name: scopes[0], TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+		require.NoError(t, pat.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &pat, service.AccessTokenMaxPerUser))
+		return raw
+	}
+	reader, writer := scoped("api_key:read"), scoped("api_key:write")
+	call := func(method, path, credential, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+credential)
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		return recorder
+	}
+	summaryPath := fmt.Sprintf("/api/token/%d/usage-summary?startTimestamp=%d&endTimestamp=%d", token.Id, start, start+3600)
+	decreasePath := fmt.Sprintf("/api/token/%d/quota", token.Id)
+
+	response := call(http.MethodGet, summaryPath, reader, "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Contains(t, response.Header().Get("Cache-Control"), "no-store")
+	assert.Contains(t, response.Body.String(), `"netConsumedQuota":40`)
+	assert.NotContains(t, response.Body.String(), "quota-route-key")
+
+	response = call(http.MethodGet, summaryPath, writer, "")
+	assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
+
+	response = call(http.MethodPost, decreasePath, writer, `{"delta":-30,"idempotencyKey":"route:DEC-1","period":"2026-W51"}`)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), `"appliedDelta":-30`)
+	assert.Contains(t, response.Body.String(), `"remainQuota":70`)
+
+	response = call(http.MethodPost, decreasePath, reader, `{"delta":-30,"idempotencyKey":"route:DEC-2"}`)
+	assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
+
+	response = call(http.MethodGet, "/api/user/access_tokens", writer, "")
+	assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), `"code":"AUTH_SESSION_REQUIRED"`)
+
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "token.quota_adjust").Order("id desc").First(&audit).Error)
+	assert.True(t, audit.Success)
+	params, err := common.Marshal(audit.Other.Op.Params)
+	require.NoError(t, err)
+	assert.Contains(t, string(params), `"delta":-30`)
+	assert.Contains(t, string(params), `"period":"2026-W51"`)
+	assert.Contains(t, string(params), `"idempotency_key":"route:DEC-1"`)
+	assert.NotContains(t, string(params), "quota-route-key")
 }

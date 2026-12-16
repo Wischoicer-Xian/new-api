@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -53,6 +54,33 @@ redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
 return 1`
 
+const tokenQuotaDecreaseScript = `
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or redis.call('EXISTS', KEYS[2]) == 1
+  or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
+  or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
+  return -1
+end
+local remain = tonumber(redis.call('HGET', KEYS[1], 'RemainQuota'))
+if remain == nil then
+  return -1
+end
+local applied = math.min(tonumber(ARGV[1]), math.max(remain, 0))
+if applied > 0 then
+  redis.call('HINCRBY', KEYS[1], 'RemainQuota', -applied)
+  redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+end
+return {applied, remain - applied}`
+
+const tokenQuotaDecreaseRollbackScript = `
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0 then
+  return 0
+end
+redis.call('HINCRBY', KEYS[1], 'RemainQuota', tonumber(ARGV[1]))
+redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+return 1`
+
 const tokenQuotaDeltaScript = `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
@@ -94,6 +122,50 @@ func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResu
 	result, err := common.RDB.Eval(context.Background(), tokenQuotaReserveScript,
 		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp()).Int()
 	return quotaResultFromLua(result, err)
+}
+
+// cacheApplyTokenQuotaDecrease atomically takes at most `amount` from the cached
+// balance. It returns the amount actually taken and the balance afterwards; the
+// script refuses to act on an incomplete hash or while a mutation fence is up,
+// so the caller can fail closed instead of guessing the balance.
+func cacheApplyTokenQuotaDecrease(id int, amount int64, key string) (int, int, cacheQuotaResult, error) {
+	// 命中时脚本返回 {实际扣减量, 扣后余额}，未命中时返回整数 -1；
+	// 用数组而不是拼字符串，是因为 Lua 的 tostring 会把大整数写成科学计数法。
+	reply, err := common.RDB.Eval(context.Background(), tokenQuotaDecreaseScript,
+		[]string{getTokenCacheKey(key), getTokenCacheFenceKey(key)}, amount, id, common.GetTimestamp()).Result()
+	if err != nil {
+		return 0, 0, cacheQuotaMiss, err
+	}
+	pair, ok := reply.([]any)
+	if !ok || len(pair) != 2 {
+		if _, missed := reply.(int64); missed {
+			return 0, 0, cacheQuotaMiss, nil
+		}
+		return 0, 0, cacheQuotaMiss, fmt.Errorf("unexpected token quota decrease script result")
+	}
+	applied, appliedOK := pair[0].(int64)
+	remain, remainOK := pair[1].(int64)
+	if !appliedOK || !remainOK {
+		return 0, 0, cacheQuotaMiss, fmt.Errorf("unexpected token quota decrease script result")
+	}
+	return int(applied), int(remain), cacheQuotaOK, nil
+}
+
+// cacheRollbackTokenQuotaDecrease puts back exactly the amount taken (only the
+// balance counter, never UsedQuota) when the database transaction fails.
+func cacheRollbackTokenQuotaDecrease(id, applied int, key string) error {
+	if applied <= 0 {
+		return nil
+	}
+	result, err := common.RDB.Eval(context.Background(), tokenQuotaDecreaseRollbackScript,
+		[]string{getTokenCacheKey(key)}, applied, id, common.GetTimestamp()).Int()
+	if err != nil {
+		return err
+	}
+	if result != 1 {
+		return fmt.Errorf("token quota cache decrease rollback missed")
+	}
+	return nil
 }
 
 func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResult, error) {

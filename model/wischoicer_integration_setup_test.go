@@ -147,14 +147,15 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		t.Fatalf("auto-migrate %s schema: %v", database, err)
 	}
 
-	prevDB := DB
+	prevDB, prevLogDB := DB, LOG_DB
 	prevType := common.MainDatabaseType()
-	DB = db
-	common.SetMainDatabaseType(databaseType)
+	prevLogType := common.LogDatabaseType()
+	DB, LOG_DB = db, db
+	common.SetDatabaseTypes(databaseType, databaseType)
 
 	t.Cleanup(func() {
-		DB = prevDB
-		common.SetMainDatabaseType(prevType)
+		DB, LOG_DB = prevDB, prevLogDB
+		common.SetDatabaseTypes(prevType, prevLogType)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
@@ -275,6 +276,7 @@ var wischoicerIntegrationModels = []any{
 	&Task{},
 	&Token{},
 	&TokenQuotaAdjustment{},
+	&Log{},
 	&UserSubscription{},
 	&SubscriptionPlan{},
 }

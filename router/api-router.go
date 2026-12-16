@@ -355,6 +355,8 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
 			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
 			tokenRoute.GET("/:id", controller.GetToken)
+			// 机器调用方（Scoped PAT）用的只读原语：按 token 查区间实际净消费，停用或已软删的令牌也能查。
+			tokenRoute.GET("/:id/usage-summary", middleware.DisableCache(), controller.GetTokenUsageSummary)
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
 			// 机器调用方（Scoped PAT）用的两个原语：原子建 Key（响应含明文 key）、幂等增量调额。
 			tokenRoute.POST("/ensure", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.EnsureToken)

@@ -2,17 +2,22 @@ package model
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -900,6 +905,22 @@ func truncateWischoicerTables(t *testing.T) {
 // captureSysError 捕获 common.SysError 写入 gin.DefaultErrorWriter 的输出，供测试断言
 // 降级路径/溢出告警被正确审计。SysError 读取 writer 时持 LogWriterMu.RLock，替换/恢复
 // 用 Lock 同步。测试串行运行，不存在并发干扰。
+// captureSysLog 同 captureSysError，捕获 common.SysLog 写入 gin.DefaultWriter 的输出。
+func captureSysLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	common.LogWriterMu.Lock()
+	orig := gin.DefaultWriter
+	gin.DefaultWriter = buf
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter = orig
+		common.LogWriterMu.Unlock()
+	})
+	return buf
+}
+
 func captureSysError(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	buf := &bytes.Buffer{}
@@ -1608,7 +1629,10 @@ func TestAdjustTokenQuota_RejectsForeignDeletedUnlimitedAndInvalid(t *testing.T)
 		"unknown token":       {func(r *AdjustTokenQuotaRequest) { r.TokenID = 999999 }, ErrTokenQuotaAdjustmentNotFound},
 		"unlimited token":     {func(r *AdjustTokenQuotaRequest) { r.TokenID = unlimited.Id }, ErrTokenQuotaAdjustmentInvalid},
 		"zero delta":          {func(r *AdjustTokenQuotaRequest) { r.Delta = 0 }, ErrTokenQuotaAdjustmentInvalid},
-		"negative delta":      {func(r *AdjustTokenQuotaRequest) { r.Delta = -5 }, ErrTokenQuotaAdjustmentInvalid},
+		"decrease above max":  {func(r *AdjustTokenQuotaRequest) { r.Delta = -5; r.MaxRemainQuota = 4 }, ErrTokenQuotaAdjustmentInvalid},
+		"reject flag on add":  {func(r *AdjustTokenQuotaRequest) { r.RejectIfInsufficient = true }, ErrTokenQuotaAdjustmentInvalid},
+		"foreign decrease":    {func(r *AdjustTokenQuotaRequest) { r.TokenID = foreign.Id; r.Delta = -100 }, ErrTokenQuotaAdjustmentNotFound},
+		"deleted decrease":    {func(r *AdjustTokenQuotaRequest) { r.TokenID = deleted.Id; r.Delta = -100 }, ErrTokenQuotaAdjustmentNotFound},
 		"empty key":           {func(r *AdjustTokenQuotaRequest) { r.IdempotencyKey = "" }, ErrTokenQuotaAdjustmentInvalid},
 		"key with whitespace": {func(r *AdjustTokenQuotaRequest) { r.IdempotencyKey = "recharge ORD" }, ErrTokenQuotaAdjustmentInvalid},
 		"key too long":        {func(r *AdjustTokenQuotaRequest) { r.IdempotencyKey = strings.Repeat("k", 129) }, ErrTokenQuotaAdjustmentInvalid},
@@ -1840,4 +1864,873 @@ func TestAdjustTokenQuota_RequiresPositiveCap(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 1000, result.RemainQuota)
+}
+
+// ---------------------------------------------------------------------------
+// 令牌安全减额：与加额共用幂等流水，余额不足时按实际可扣减额结算或整笔拒绝
+// ---------------------------------------------------------------------------
+
+func decreaseRequest(userID, tokenID, amount int, key string) AdjustTokenQuotaRequest {
+	return AdjustTokenQuotaRequest{UserID: userID, TokenID: tokenID, Delta: -amount, IdempotencyKey: key, MaxRemainQuota: testMaxTokenQuota}
+}
+
+// 减额只扣余额、不动已用额度；扣到 0 与消费耗尽同一语义：状态变 Exhausted、令牌不可用，
+// 之后加额恢复可用。余额不足时按实际可扣减额结算并如实返回。
+func TestAdjustTokenQuota_DecreaseClampsToBalanceAndExhaustsToken(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "decrease", "decrease-key-0000000000000000000000001", common.TokenStatusEnabled, 100,
+		func(token *Token) { token.UsedQuota = 40 })
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, "quota:DEC-1"))
+	require.NoError(t, err)
+	assert.False(t, result.Duplicate)
+	assert.Equal(t, -30, result.Delta)
+	assert.Equal(t, -30, result.AppliedDelta)
+	assert.Equal(t, 70, result.RemainQuota)
+	assert.Equal(t, common.TokenStatusEnabled, result.Status)
+
+	// 请求 100，余额只有 70：按 70 结算，扣到 0。
+	result, err = AdjustTokenQuota(decreaseRequest(70001, token.Id, 100, "quota:DEC-2"))
+	require.NoError(t, err)
+	assert.Equal(t, -100, result.Delta)
+	assert.Equal(t, -70, result.AppliedDelta, "the caller learns how much was really taken")
+	assert.Equal(t, 0, result.RemainQuota)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+	stored := reloadToken(t, token.Id)
+	assert.Equal(t, 0, stored.RemainQuota)
+	assert.Equal(t, 40, stored.UsedQuota, "an admin decrease is not consumption")
+	assert.Equal(t, common.TokenStatusExhausted, stored.Status)
+	_, err = ValidateUserToken(token.Key)
+	assert.ErrorIs(t, err, ErrTokenInvalid)
+	var ledger TokenQuotaAdjustment
+	require.NoError(t, DB.Where("idempotency_key = ?", "quota:DEC-2").First(&ledger).Error)
+	assert.Equal(t, -100, ledger.Delta, "the ledger keeps the requested amount so a replay is recognised")
+	assert.Equal(t, 70, ledger.RemainBefore)
+	assert.Equal(t, 0, ledger.RemainAfter)
+
+	// 余额已是 0：仍作为一次已结算的请求落账，实际扣 0。
+	result, err = AdjustTokenQuota(decreaseRequest(70001, token.Id, 50, "quota:DEC-3"))
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.AppliedDelta)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+
+	// 加额照旧恢复可用。
+	result, err = AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: token.Id, Delta: 50, IdempotencyKey: "quota:DEC-4", MaxRemainQuota: testMaxTokenQuota})
+	require.NoError(t, err)
+	assert.Equal(t, 50, result.AppliedDelta)
+	assert.Equal(t, common.TokenStatusEnabled, result.Status)
+	_, err = ValidateUserToken(token.Key)
+	require.NoError(t, err)
+}
+
+// 「不足即拒」：余额不够扣满就整笔拒绝，不落流水、不动余额；余额为负同样拒绝。
+func TestAdjustTokenQuota_DecreaseRejectsWhenBalanceInsufficient(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "reject", "reject-key-00000000000000000000000001", common.TokenStatusEnabled, 70)
+	req := decreaseRequest(70001, token.Id, 100, "quota:REJ-1")
+	req.RejectIfInsufficient = true
+
+	_, err := AdjustTokenQuota(req)
+	require.ErrorIs(t, err, ErrTokenQuotaInsufficient)
+	assert.Equal(t, 70, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, req.IdempotencyKey))
+
+	// 被拒的请求没有落账：同一把键在余额够用时可以成功，恰好扣满也可以。
+	req.Delta = -70
+	result, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.Equal(t, -70, result.AppliedDelta)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+
+	req = decreaseRequest(70001, token.Id, 1, "quota:REJ-2")
+	req.RejectIfInsufficient = true
+	_, err = AdjustTokenQuota(req)
+	require.ErrorIs(t, err, ErrTokenQuotaInsufficient)
+
+	// 结算追扣留下的负余额：可扣减额是 0。按实际结算时扣 0，不足即拒时拒绝。
+	negative := seedManagedToken(t, 70001, "negative", "reject-key-00000000000000000000000002", common.TokenStatusEnabled, -5)
+	req = decreaseRequest(70001, negative.Id, 1, "quota:REJ-3")
+	req.RejectIfInsufficient = true
+	_, err = AdjustTokenQuota(req)
+	require.ErrorIs(t, err, ErrTokenQuotaInsufficient)
+	req.RejectIfInsufficient = false
+	result, err = AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.AppliedDelta, "a negative balance has nothing left to take")
+	assert.Equal(t, -5, result.RemainQuota)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+}
+
+// 减额重放返回已落账的实际扣减量与当前余额，不再扣；同键换金额或换令牌返回冲突。
+func TestAdjustTokenQuota_DecreaseReplayReturnsAppliedAmountWithoutDecreasingAgain(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "replay", "replay-key-00000000000000000000000001", common.TokenStatusEnabled, 40)
+	other := seedManagedToken(t, 70001, "replay-b", "replay-key-00000000000000000000000002", common.TokenStatusEnabled, 40)
+	req := decreaseRequest(70001, token.Id, 100, "quota:REPLAY")
+
+	first, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.Equal(t, -40, first.AppliedDelta)
+
+	// 之后的加额改变了余额：重放报告当前余额，扣减量仍是首次落账的那笔。
+	_, err = AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: token.Id, Delta: 90, IdempotencyKey: "quota:REPLAY-topup", MaxRemainQuota: testMaxTokenQuota})
+	require.NoError(t, err)
+	replay, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.True(t, replay.Duplicate)
+	assert.Equal(t, -100, replay.Delta)
+	assert.Equal(t, -40, replay.AppliedDelta)
+	assert.Equal(t, 90, replay.RemainQuota)
+	assert.Equal(t, 90, reloadToken(t, token.Id).RemainQuota)
+
+	changed := req
+	changed.Delta = -40
+	_, err = AdjustTokenQuota(changed)
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentConflict, "a clamped decrease still replays as its requested amount")
+	changed = req
+	changed.TokenID = other.Id
+	_, err = AdjustTokenQuota(changed)
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentConflict)
+	assert.Equal(t, 40, reloadToken(t, other.Id).RemainQuota)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 70001, req.IdempotencyKey))
+}
+
+// 减额是收紧，对已停用、已过期的令牌照常生效，且不改写它们的原状态；
+// 被管理员隐藏或不限额的令牌仍然拒绝。
+func TestAdjustTokenQuota_DecreaseAppliesToDisabledAndExpiredTokens(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	disabled := seedManagedToken(t, 70001, "disabled", "decrease-state-00000000000000000000001", common.TokenStatusDisabled, 30)
+	expired := seedManagedToken(t, 70001, "expired", "decrease-state-00000000000000000000002", common.TokenStatusExpired, 30)
+	hidden := seedManagedToken(t, 70001, "hidden", "decrease-state-00000000000000000000003", common.TokenStatusEnabled, 30,
+		func(token *Token) { token.Hidden = true })
+	unlimited := seedManagedToken(t, 70001, "unlimited", "decrease-state-00000000000000000000004", common.TokenStatusEnabled, 30,
+		func(token *Token) { token.UnlimitedQuota = true })
+
+	for i, token := range []*Token{disabled, expired} {
+		result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, fmt.Sprintf("quota:STATE-%d", i)))
+		require.NoError(t, err)
+		assert.Equal(t, -30, result.AppliedDelta)
+		assert.Equal(t, token.Status, result.Status, "exhaustion must not overwrite the token's own status")
+		assert.Equal(t, token.Status, reloadToken(t, token.Id).Status)
+		assert.Equal(t, 0, reloadToken(t, token.Id).RemainQuota)
+	}
+	_, err := AdjustTokenQuota(decreaseRequest(70001, hidden.Id, 30, "quota:STATE-hidden"))
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound)
+	_, err = AdjustTokenQuota(decreaseRequest(70001, unlimited.Id, 30, "quota:STATE-unlimited"))
+	require.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid)
+	assert.Equal(t, 30, reloadToken(t, unlimited.Id).RemainQuota)
+}
+
+// 减额的流水写入后令牌更新失败：整笔回滚，不留流水，同一个键重试可以成功。
+func TestAdjustTokenQuota_DecreaseRollsBackWithLedger(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "decrease-rollback", "decrease-state-00000000000000000000005", common.TokenStatusEnabled, 10)
+	injected := errors.New("injected: token update failure")
+	const callback = "test:token_quota_decrease_failure"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			_ = tx.AddError(injected)
+		}
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove(callback) })
+
+	req := decreaseRequest(70001, token.Id, 500, "quota:DEC-ROLLBACK")
+	_, err := AdjustTokenQuota(req)
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, 10, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, req.IdempotencyKey))
+
+	require.NoError(t, DB.Callback().Update().Remove(callback))
+	result, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	assert.False(t, result.Duplicate)
+	assert.Equal(t, -10, result.AppliedDelta)
+	assert.Equal(t, 0, reloadToken(t, token.Id).RemainQuota)
+}
+
+// sqliteQuotaDSNs 覆盖部署里见过的两种 SQLite 连接串：代码默认的 WAL + BEGIN IMMEDIATE，
+// 以及只带 busy_timeout 的回滚日志 + 延迟事务（靠 runWischoicerTx 的 BUSY 重试兜底）。
+var sqliteQuotaDSNs = map[string]string{
+	"wal-immediate":     "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate",
+	"rollback-deferred": "_pragma=busy_timeout(5000)",
+}
+
+// useFileSQLiteDB 建一个多连接的临时文件 SQLite，让事务真的并发，而不是排队等同一个连接。
+func useFileSQLiteDB(t *testing.T, dsnParams string, models ...any) {
+	t.Helper()
+	originalDB, originalLogDB := DB, LOG_DB
+	db, err := gorm.Open(sqlite.Open("file:"+filepath.Join(t.TempDir(), "quota.db")+"?"+dsnParams), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(8)
+	require.NoError(t, db.AutoMigrate(models...))
+	DB, LOG_DB = db, db
+	t.Cleanup(func() {
+		DB, LOG_DB = originalDB, originalLogDB
+		require.NoError(t, sqlDB.Close())
+	})
+}
+
+// 并发减额：每笔只扣到自己看到的那部分，扣减总额不超过余额，余额不会变负，
+// 落账的扣减量与余额对得上；同键并发只扣一次。
+func TestAdjustTokenQuota_ConcurrentDecreasesNeverOverdraw(t *testing.T) {
+	for flavor, dsn := range sqliteQuotaDSNs {
+		t.Run(flavor, func(t *testing.T) {
+			useFileSQLiteDB(t, dsn, &User{}, &Token{}, &TokenQuotaAdjustment{})
+			seedWischoicerUser(t, 70001, 0)
+			const callers = 12
+			results := make([]*AdjustTokenQuotaResult, callers)
+			errs := make([]error, callers)
+			var wg sync.WaitGroup
+
+			token := seedManagedToken(t, 70001, "distinct-keys", "concurrent-decrease-00000000000000000001", common.TokenStatusEnabled, 100)
+			for i := range callers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					results[i], errs[i] = AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, fmt.Sprintf("quota:CONC-%d", i)))
+				}()
+			}
+			wg.Wait()
+
+			taken := 0
+			for i := range callers {
+				require.NoError(t, errs[i])
+				assert.LessOrEqual(t, results[i].AppliedDelta, 0)
+				assert.GreaterOrEqual(t, results[i].RemainQuota, 0, "no caller may observe a negative balance")
+				taken -= results[i].AppliedDelta
+			}
+			assert.Equal(t, 100, taken, "the callers together take exactly the balance")
+			stored := reloadToken(t, token.Id)
+			assert.Equal(t, 0, stored.RemainQuota)
+			assert.Equal(t, common.TokenStatusExhausted, stored.Status)
+
+			replay := seedManagedToken(t, 70001, "same-key", "concurrent-decrease-00000000000000000002", common.TokenStatusEnabled, 100)
+			for i := range callers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					results[i], errs[i] = AdjustTokenQuota(decreaseRequest(70001, replay.Id, 40, "quota:CONC-same"))
+				}()
+			}
+			wg.Wait()
+			applied := 0
+			for i := range callers {
+				require.NoError(t, errs[i])
+				assert.Equal(t, -40, results[i].AppliedDelta)
+				if !results[i].Duplicate {
+					applied++
+				}
+			}
+			assert.Equal(t, 1, applied, "exactly one caller applies the decrease")
+			assert.Equal(t, 60, reloadToken(t, replay.Id).RemainQuota)
+			assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 70001, "quota:CONC-same"))
+		})
+	}
+}
+
+// 减额撞上并发预扣：两者只能分掉同一份余额——预扣成功则减额只扣到剩下的 30（余额归 0），
+// 减额先扣满 70 则预扣被拒（余额 30）。两种串行顺序各自给出一种结果，并发时的结果必须是其中之一；
+// 余额不为负，已用额度只记预扣成功的那笔。
+func TestAdjustTokenQuota_DecreaseRacesWithReserve(t *testing.T) {
+	for flavor, dsn := range sqliteQuotaDSNs {
+		t.Run(flavor, func(t *testing.T) {
+			useFileSQLiteDB(t, dsn, &User{}, &Token{}, &TokenQuotaAdjustment{})
+			seedWischoicerUser(t, 70001, 0)
+
+			for i := range 12 {
+				token := seedManagedToken(t, 70001, fmt.Sprintf("reserve-%d", i), fmt.Sprintf("reserve-race-%032d", i), common.TokenStatusEnabled, 100)
+				reserve := func() (bool, error) { return TryReserveTokenQuota(token.Id, token.Key, 70, false) }
+				decrease := func() (*AdjustTokenQuotaResult, error) {
+					return AdjustTokenQuota(decreaseRequest(70001, token.Id, 70, fmt.Sprintf("quota:RACE-%d", i)))
+				}
+
+				var reserved bool
+				var result *AdjustTokenQuotaResult
+				var reserveErr, decreaseErr error
+				switch i % 3 {
+				case 0: // 先预扣后减额
+					reserved, reserveErr = reserve()
+					result, decreaseErr = decrease()
+				case 1: // 先减额后预扣
+					result, decreaseErr = decrease()
+					reserved, reserveErr = reserve()
+				default: // 并发
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() { defer wg.Done(); reserved, reserveErr = reserve() }()
+					go func() { defer wg.Done(); result, decreaseErr = decrease() }()
+					wg.Wait()
+				}
+				require.NoError(t, reserveErr)
+				require.NoError(t, decreaseErr)
+				wantTaken, wantUsed, wantRemain := 70, 0, 30
+				if reserved {
+					wantTaken, wantUsed, wantRemain = 30, 70, 0
+				}
+				stored := reloadToken(t, token.Id)
+				assert.Equal(t, -wantTaken, result.AppliedDelta, "round %d", i)
+				assert.Equal(t, wantUsed, stored.UsedQuota, "round %d", i)
+				assert.Equal(t, wantRemain, stored.RemainQuota, "round %d: reserve and decrease split the same balance", i)
+				if i%3 == 1 {
+					assert.False(t, reserved, "a reservation larger than the decreased balance is refused")
+				}
+			}
+		})
+	}
+}
+
+// 减额撞上结算追扣与退款：增量串行之后账目恒等——减额只扣一次，已用额度只随消费侧变化。
+func TestAdjustTokenQuota_DecreaseRacesWithSettleAndRefund(t *testing.T) {
+	cases := []struct {
+		name       string
+		apply      func(token *Token) error
+		wantRemain int
+		wantUsed   int
+	}{
+		{"settle-extra", func(token *Token) error { return DecreaseTokenQuota(token.Id, token.Key, 5) }, 5, 85},
+		{"refund", func(token *Token) error { return IncreaseTokenQuota(token.Id, token.Key, 80) }, 90, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFileSQLiteDB(t, sqliteQuotaDSNs["wal-immediate"], &User{}, &Token{}, &TokenQuotaAdjustment{})
+			seedWischoicerUser(t, 70001, 0)
+			for i := range 8 {
+				token := seedManagedToken(t, 70001, fmt.Sprintf("%s-%d", tc.name, i), fmt.Sprintf("%s-race-%024d", tc.name, i),
+					common.TokenStatusEnabled, 100)
+				reserved, err := TryReserveTokenQuota(token.Id, token.Key, 80, false)
+				require.NoError(t, err)
+				require.True(t, reserved)
+
+				var result *AdjustTokenQuotaResult
+				var decreaseErr, consumptionErr error
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); consumptionErr = tc.apply(token) }()
+				go func() {
+					defer wg.Done()
+					result, decreaseErr = AdjustTokenQuota(decreaseRequest(70001, token.Id, 10, fmt.Sprintf("quota:SETTLE-%s-%d", tc.name, i)))
+				}()
+				wg.Wait()
+				require.NoError(t, consumptionErr)
+				require.NoError(t, decreaseErr)
+				assert.Equal(t, -10, result.AppliedDelta)
+				stored := reloadToken(t, token.Id)
+				assert.Equal(t, tc.wantRemain, stored.RemainQuota)
+				assert.Equal(t, tc.wantUsed, stored.UsedQuota)
+			}
+		})
+	}
+}
+
+// 开了 Redis 且批量落库时，预扣以缓存余额为准、数据库落后；减额同样先在缓存里扣，
+// 已经预扣、数据库还没跟上的额度不会被减额再算一遍。只动余额计数，已用额度不变。
+func TestAdjustTokenQuota_DecreaseFollowsCachedBalanceWhenRedisEnabled(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis", "redis-decrease-key-00000000000000000000001", common.TokenStatusEnabled, 100)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, "quota:REDIS-1"))
+	require.NoError(t, err)
+	assert.Equal(t, 70, result.RemainQuota)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 70, cached.RemainQuota)
+	assert.Equal(t, 0, cached.UsedQuota)
+	assert.Equal(t, 70, reloadToken(t, token.Id).RemainQuota, "the decrease itself reaches the database without waiting for the batch")
+
+	// 预扣 60 只进队列：缓存剩 10，数据库仍是 70。减 50 只扣得到剩下的 10。
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 60, false)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	assert.Equal(t, 70, reloadToken(t, token.Id).RemainQuota, "a queued reservation has not reached the database yet")
+
+	result, err = AdjustTokenQuota(decreaseRequest(70001, token.Id, 50, "quota:REDIS-2"))
+	require.NoError(t, err)
+	assert.Equal(t, -10, result.AppliedDelta, "the decrease is bounded by the cached balance, not the lagging database row")
+	assert.Equal(t, 0, result.RemainQuota)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+	cached, err = cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 0, cached.RemainQuota)
+	assert.Equal(t, 60, cached.UsedQuota)
+	stored := reloadToken(t, token.Id)
+	assert.Equal(t, 60, stored.RemainQuota, "the database keeps its own delta and catches up when the batch flushes")
+	assert.Equal(t, common.TokenStatusExhausted, stored.Status)
+	_, err = ValidateUserToken(token.Key)
+	assert.ErrorIs(t, err, ErrTokenInvalid)
+}
+
+// 开了 Redis 且批量落库时，减额与预扣并发：两者在缓存里串行，只能分掉同一份余额。
+// 预扣成功则缓存归 0，减额先扣满则缓存剩 30 且预扣被拒；缓存与数据库都不为负，
+// 数据库的变化恰好等于减额量（预扣还在队列里）。
+func TestAdjustTokenQuota_DecreaseRacesWithCachedReserve(t *testing.T) {
+	useFileSQLiteDB(t, sqliteQuotaDSNs["wal-immediate"], &User{}, &Token{}, &TokenQuotaAdjustment{})
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+
+	for i := range 12 {
+		token := seedManagedToken(t, 70001, fmt.Sprintf("redis-reserve-%d", i), fmt.Sprintf("redis-reserve-%032d", i), common.TokenStatusEnabled, 100)
+		var reserved bool
+		var result *AdjustTokenQuotaResult
+		var reserveErr, decreaseErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); reserved, reserveErr = TryReserveTokenQuota(token.Id, token.Key, 70, false) }()
+		go func() {
+			defer wg.Done()
+			result, decreaseErr = AdjustTokenQuota(decreaseRequest(70001, token.Id, 70, fmt.Sprintf("quota:REDIS-RACE-%d", i)))
+		}()
+		wg.Wait()
+		require.NoError(t, reserveErr)
+		require.NoError(t, decreaseErr)
+		cached, err := cacheGetTokenByKey(token.Key)
+		require.NoError(t, err)
+		wantCache, wantTaken, wantUsed := 30, -70, 0
+		if reserved {
+			wantCache, wantTaken, wantUsed = 0, -30, 70
+		}
+		assert.Equal(t, wantCache, cached.RemainQuota, "round %d: the cache never goes negative", i)
+		assert.Equal(t, wantTaken, result.AppliedDelta, "round %d", i)
+		assert.Equal(t, wantUsed, cached.UsedQuota, "round %d", i)
+		assert.GreaterOrEqual(t, reloadToken(t, token.Id).RemainQuota, 0, "round %d", i)
+		assert.Equal(t, 100+result.AppliedDelta, reloadToken(t, token.Id).RemainQuota, "round %d", i)
+	}
+}
+
+// 缓存里已经扣掉、数据库事务却失败：缓存被作废，读者重新从数据库取，拿到的仍是减额前的余额。
+func TestAdjustTokenQuota_DecreaseDropsCacheWhenTransactionFails(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-rollback", "redis-decrease-key-00000000000000000000002", common.TokenStatusEnabled, 100)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	injected := errors.New("injected: token update failure")
+	const callback = "test:token_quota_decrease_cache_failure"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			_ = tx.AddError(injected)
+		}
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove(callback) })
+
+	_, err = AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, "quota:REDIS-ROLLBACK"))
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	// 回滚只是把缓存里的扣减退回，提交后还会作废缓存；两者都不留明文 Key。
+	// 回滚把缓存里的扣减退回；提交后的作废只是另一层保险。
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 100, cached.RemainQuota, "a rolled-back decrease must not stay in the cache")
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 100, reloaded.RemainQuota)
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, "quota:REDIS-ROLLBACK"))
+}
+
+// 不走批量落库时数据库就是真相：减额提交后缓存被作废，之后的读者从数据库重新取，
+// 看到的是与数据库一致的状态（扣到 0 即 Exhausted）。
+func TestAdjustTokenQuota_DecreaseDropsCacheAfterCommitOutsideBatchMode(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-drop", "redis-decrease-key-00000000000000000000003", common.TokenStatusEnabled, 100)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 100, "quota:REDIS-DROP"))
+	require.NoError(t, err)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+	_, err = cacheGetTokenByKey(token.Key)
+	require.Error(t, err, "the pre-decrease cache entry must not survive the commit")
+	// 让围栏提前到期，观察读者重新水合之后看到的状态。
+	require.NoError(t, common.RDB.Del(context.Background(), getTokenCacheFenceKey(token.Key)).Err())
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 0, reloaded.RemainQuota)
+	assert.Equal(t, common.TokenStatusExhausted, reloaded.Status)
+}
+
+// 缓存里没有这把令牌时先用锁定的行水合再扣，之后的预扣继续与减额在缓存里串行。
+func TestAdjustTokenQuota_DecreaseHydratesColdCache(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-cold", "redis-decrease-key-00000000000000000000004", common.TokenStatusEnabled, 100)
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 40, "quota:REDIS-COLD"))
+	require.NoError(t, err)
+	assert.Equal(t, 60, result.RemainQuota)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 60, cached.RemainQuota)
+	assert.Equal(t, 60, reloadToken(t, token.Id).RemainQuota)
+
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 50, false)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	cached, err = cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 10, cached.RemainQuota, "later reservations keep using the cache the decrease went through")
+}
+
+// 缓存里没有这把令牌、又有别的变更立着围栏时退回数据库：结果以数据库为准，
+// 围栏期内预扣同样走数据库的条件更新，不会被旧快照放行。
+func TestAdjustTokenQuota_DecreaseFallsBackToDatabaseBehindFence(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-fenced", "redis-decrease-key-00000000000000000000005", common.TokenStatusEnabled, 100)
+	require.NoError(t, invalidateTokenCacheForMutation(token.Key))
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 40, "quota:REDIS-FENCE"))
+	require.NoError(t, err)
+	assert.Equal(t, 60, result.RemainQuota)
+	assert.Equal(t, 60, reloadToken(t, token.Id).RemainQuota)
+	_, err = cacheGetTokenByKey(token.Key)
+	require.Error(t, err, "the fence keeps the cold cache cold")
+
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 70, false)
+	require.NoError(t, err)
+	assert.False(t, reserved, "a reservation larger than the decreased balance is refused")
+	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 50, false)
+	require.NoError(t, err)
+	assert.True(t, reserved)
+	assert.Equal(t, 10, reloadToken(t, token.Id).RemainQuota)
+}
+
+// Redis 配置开启但不可用：减额失败且不动数据库，不带着可能过期的缓存继续扣。
+func TestAdjustTokenQuota_DecreaseFailsClosedWhenRedisIsUnavailable(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	server := useUserCacheMiniRedis(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-down", "redis-decrease-key-00000000000000000000006", common.TokenStatusEnabled, 100)
+	server.Close()
+
+	_, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, "quota:REDIS-DOWN"))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrTokenQuotaInsufficient)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, "quota:REDIS-DOWN"))
+}
+
+// ---------------------------------------------------------------------------
+// 按 token 查区间实际净消费
+// ---------------------------------------------------------------------------
+
+func seedTokenLog(t *testing.T, userID, tokenID, logType, quota int, createdAt int64) {
+	t.Helper()
+	require.NoError(t, LOG_DB.Create(&Log{
+		UserId: userID, TokenId: tokenID, Type: logType, Quota: quota, CreatedAt: createdAt,
+	}).Error)
+}
+
+// 消费计正、退款计负，区间是闭区间、按日志记录时间归属；区间外、别的令牌、别的日志类型都不算。
+// 令牌停用或软删后仍可查；他人的令牌和被管理员隐藏的令牌按不存在处理。
+func TestGetTokenUsageSummary_NetsConsumptionForTokenInWindow(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	t.Cleanup(func() { DB.Exec("DELETE FROM logs") })
+	seedWischoicerUser(t, 70001, 0)
+	seedWischoicerUser(t, 70002, 0)
+	token := seedManagedToken(t, 70001, "usage", "usage-key-000000000000000000000000001", common.TokenStatusEnabled, 0)
+	other := seedManagedToken(t, 70001, "usage-b", "usage-key-000000000000000000000000002", common.TokenStatusEnabled, 0)
+	hidden := seedManagedToken(t, 70001, "usage-hidden", "usage-key-000000000000000000000000003", common.TokenStatusEnabled, 0,
+		func(token *Token) { token.Hidden = true })
+	foreign := seedManagedToken(t, 70002, "usage-foreign", "usage-key-000000000000000000000000004", common.TokenStatusEnabled, 0)
+
+	start := int64(1_750_000_000)
+	end := start + 7*24*60*60
+	seedTokenLog(t, 70001, token.Id, LogTypeConsume, 100, start)
+	seedTokenLog(t, 70001, token.Id, LogTypeConsume, 50, start+100)
+	seedTokenLog(t, 70001, token.Id, LogTypeRefund, 30, start+200)
+	seedTokenLog(t, 70001, token.Id, LogTypeConsume, 70, end)
+	seedTokenLog(t, 70001, token.Id, LogTypeConsume, 999, start-1)
+	seedTokenLog(t, 70001, token.Id, LogTypeConsume, 999, end+1)
+	seedTokenLog(t, 70001, token.Id, LogTypeError, 500, start+300)
+	seedTokenLog(t, 70001, token.Id, LogTypeManage, 500, start+300)
+	seedTokenLog(t, 70001, other.Id, LogTypeConsume, 700, start+400)
+	seedTokenLog(t, 70002, token.Id, LogTypeConsume, 800, start+500)
+
+	summary, err := GetTokenUsageSummary(70001, token.Id, start, end)
+	require.NoError(t, err)
+	assert.Equal(t, &TokenUsageSummary{
+		TokenId: token.Id, StartTimestamp: start, EndTimestamp: end,
+		GrossConsumedQuota: 220, RefundedQuota: 30, NetConsumedQuota: 190, RequestCount: 3, RefundCount: 1,
+	}, summary)
+
+	// 没有日志的区间是 0。
+	summary, err = GetTokenUsageSummary(70001, token.Id, end+10, end+20)
+	require.NoError(t, err)
+	assert.Equal(t, 0, summary.NetConsumedQuota)
+	assert.Equal(t, int64(0), summary.RequestCount)
+
+	// 令牌停用、软删之后仍然可查，数字不变。
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusDisabled).Error)
+	require.NoError(t, DB.Delete(token).Error)
+	summary, err = GetTokenUsageSummary(70001, token.Id, start, end)
+	require.NoError(t, err)
+	assert.Equal(t, 190, summary.NetConsumedQuota)
+
+	for name, query := range map[string][4]int64{
+		"foreign token":     {70001, int64(foreign.Id), start, end},
+		"other user's view": {70002, int64(token.Id), start, end},
+		"hidden token":      {70001, int64(hidden.Id), start, end},
+		"unknown token":     {70001, 999999, start, end},
+	} {
+		_, err := GetTokenUsageSummary(int(query[0]), int(query[1]), query[2], query[3])
+		assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound, name)
+	}
+	for name, query := range map[string][4]int64{
+		"missing start":       {70001, int64(token.Id), 0, end},
+		"missing end":         {70001, int64(token.Id), start, 0},
+		"start after end":     {70001, int64(token.Id), end, start},
+		"window over 92 days": {70001, int64(token.Id), start, start + FeatureUsageMaxWindowSeconds + 1},
+	} {
+		_, err := GetTokenUsageSummary(int(query[0]), int(query[1]), query[2], query[3])
+		assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid, name)
+	}
+	_, err = GetTokenUsageSummary(0, token.Id, start, end)
+	assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentInvalid)
+}
+
+// 消费日志被关掉时净消费无从算起：明确拒绝，不拿 0 冒充「没有消费」。
+func TestGetTokenUsageSummary_RefusesWhenConsumeLoggingDisabled(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "usage-off", "usage-key-000000000000000000000000005", common.TokenStatusEnabled, 0)
+	enabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = enabled })
+
+	_, err := GetTokenUsageSummary(70001, token.Id, 1_750_000_000, 1_750_000_100)
+	require.ErrorIs(t, err, ErrTokenUsageLogDisabled)
+}
+
+// 区间查询走 logs (token_id, created_at) 复合索引；索引由启动迁移补上，重复迁移幂等、既有日志不丢。
+func TestTokenUsageSummary_UsesTokenCreatedIndexAndMigratesIdempotently(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	t.Cleanup(func() { DB.Exec("DELETE FROM logs") })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "usage-index", "usage-key-000000000000000000000000006", common.TokenStatusEnabled, 0)
+	for i := range 200 {
+		seedTokenLog(t, 70001, token.Id+i%4, LogTypeConsume, 1, int64(1_750_000_000+i*60))
+	}
+
+	var sqliteVersion string
+	require.NoError(t, LOG_DB.Raw("SELECT sqlite_version()").Scan(&sqliteVersion).Error)
+	t.Logf("sqlite %s", sqliteVersion)
+
+	const index = "idx_logs_token_id_created_at"
+	require.NoError(t, DB.Migrator().DropIndex(&Log{}, index), "start from the schema the released version creates")
+	require.False(t, DB.Migrator().HasIndex(&Log{}, index))
+	for range 2 {
+		require.NoError(t, DB.AutoMigrate(&Log{}))
+		assert.True(t, DB.Migrator().HasIndex(&Log{}, index))
+	}
+
+	query := tokenUsageSummaryQuery(LOG_DB.Session(&gorm.Session{DryRun: true}), 70001, token.Id, 1_750_000_000, 1_750_010_000).
+		Scan(&tokenUsageSummaryRow{})
+	var plan []struct{ Detail string }
+	require.NoError(t, LOG_DB.Raw("EXPLAIN QUERY PLAN "+query.Statement.SQL.String(), query.Statement.Vars...).Scan(&plan).Error)
+	require.NotEmpty(t, plan)
+	t.Logf("usage summary plan: %s", plan[len(plan)-1].Detail)
+	assert.Contains(t, plan[len(plan)-1].Detail, "idx_logs_token_id_created_at", plan[len(plan)-1].Detail)
+
+	var count int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Where("token_id = ?", token.Id).Count(&count).Error)
+	assert.Equal(t, int64(50), count, "existing log rows survive the migration")
+}
+
+// 批量落库模式下数据库落后于缓存，围栏又挡住缓存：拿不到权威余额就失败关闭，不动任何一边。
+func TestAdjustTokenQuota_DecreaseFailsClosedWhenFencedInBatchMode(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-fenced-batch", "redis-decrease-key-00000000000000000000007", common.TokenStatusEnabled, 100)
+	require.NoError(t, invalidateTokenCacheForMutation(token.Key))
+
+	_, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, "quota:REDIS-FENCE-BATCH"))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrTokenQuotaInsufficient)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(0), countTokenQuotaAdjustments(t, 70001, "quota:REDIS-FENCE-BATCH"))
+}
+
+// 审计之外另有一条结构化日志：带 token_id、user_id、delta、周期与幂等键，绝不含明文 Key。
+func TestAdjustTokenQuota_LogsAdjustmentWithoutKey(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	logs := captureSysLog(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "logged", "log-key-000000000000000000000000000001", common.TokenStatusEnabled, 100)
+	req := decreaseRequest(70001, token.Id, 100, "quota:LOG")
+	req.Period = "2026-W51"
+
+	_, err := AdjustTokenQuota(req)
+	require.NoError(t, err)
+	line := logs.String()
+	assert.Contains(t, line, "token_id="+strconv.Itoa(token.Id))
+	assert.Contains(t, line, "user_id=70001")
+	assert.Contains(t, line, "delta=-100")
+	assert.Contains(t, line, "applied_delta=-100")
+	assert.Contains(t, line, "period=2026-W51")
+	assert.Contains(t, line, "idempotency_key=quota:LOG")
+	assert.NotContains(t, line, token.Key)
+}
+
+// 缓存扣减不走字符串拼数：额度到 1e15 量级（Lua 的 tostring 会写成科学计数法）也按整数原样结算。
+func TestAdjustTokenQuota_DecreaseKeepsLargeQuotaExactThroughCache(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	// 批量模式下缓存提交后保留，才看得到缓存里的余额。
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	const balance = 1 << 51
+	token := seedManagedToken(t, 70001, "redis-large", "redis-decrease-key-00000000000000000000008", common.TokenStatusEnabled, balance)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+
+	result, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
+		UserID: 70001, TokenID: token.Id, Delta: -(1 << 50), IdempotencyKey: "quota:REDIS-LARGE", MaxRemainQuota: 1 << 52})
+	require.NoError(t, err)
+	assert.Equal(t, -(1 << 50), result.AppliedDelta)
+	assert.Equal(t, 1<<50, result.RemainQuota)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 1<<50, cached.RemainQuota)
+	assert.Equal(t, 1<<50, reloadToken(t, token.Id).RemainQuota)
+}
+
+// 缓存里的余额被结算追扣打成负数时：按实际结算扣 0、余额保持负数，不足即拒照常拒绝，缓存不会被加回去。
+func TestAdjustTokenQuota_DecreaseTreatsNegativeCachedBalanceAsEmpty(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-negative", "redis-decrease-key-00000000000000000000009", common.TokenStatusEnabled, 100)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	require.NoError(t, common.RDB.HIncrBy(context.Background(), getTokenCacheKey(token.Key), "RemainQuota", -105).Err())
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 10, "quota:REDIS-NEGATIVE"))
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.AppliedDelta)
+	assert.Equal(t, -5, result.RemainQuota)
+	assert.Equal(t, common.TokenStatusExhausted, result.Status)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, -5, cached.RemainQuota, "a decrease must never add quota back, not even to a negative balance")
+
+	req := decreaseRequest(70001, token.Id, 10, "quota:REDIS-NEGATIVE-REJECT")
+	req.RejectIfInsufficient = true
+	_, err = AdjustTokenQuota(req)
+	require.ErrorIs(t, err, ErrTokenQuotaInsufficient)
+	cached, err = cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, -5, cached.RemainQuota)
+}
+
+// 作废缓存的 DEL 失败时会留下「围栏立着、旧快照还在」：这份旧余额不能用，减额退回数据库的真实余额。
+func TestAdjustTokenQuota_DecreaseIgnoresStaleCacheBehindFence(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-stale", "redis-decrease-key-00000000000000000000010", common.TokenStatusEnabled, 100)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	// 数据库已经被别的事务改成 30，缓存里的 100 是旧快照；围栏立着，但哈希没被删掉。
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).Update("remain_quota", 30).Error)
+	require.NoError(t, common.RDB.Set(context.Background(), getTokenCacheFenceKey(token.Key), 1, 10*time.Second).Err())
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 50, "quota:REDIS-STALE"))
+	require.NoError(t, err)
+	assert.Equal(t, -30, result.AppliedDelta, "the stale cached balance must not be spent")
+	assert.Equal(t, 0, reloadToken(t, token.Id).RemainQuota)
+	_, err = cacheGetTokenByKey(token.Key)
+	require.Error(t, err, "the stale cache entry is dropped after the commit")
+}
+
+// 缓存扣减之后事务因 SQLite BUSY 整笔重试：重试前缓存已退回，只扣一次。
+func TestAdjustTokenQuota_DecreaseRetriesFromCleanCacheAfterBusy(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-busy", "redis-decrease-key-00000000000000000000011", common.TokenStatusEnabled, 100)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	busy := errors.New("database is locked (5) (SQLITE_BUSY)")
+	const callback = "test:token_quota_decrease_busy_once"
+	attempts := 0
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" && attempts == 0 {
+			attempts++
+			_ = tx.AddError(busy)
+		}
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove(callback) })
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 30, "quota:REDIS-BUSY"))
+	require.NoError(t, err)
+	assert.Equal(t, 1, attempts)
+	assert.Equal(t, -30, result.AppliedDelta)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 70, cached.RemainQuota)
+	assert.Equal(t, 70, reloadToken(t, token.Id).RemainQuota)
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 70001, "quota:REDIS-BUSY"))
+}
+
+// 批量模式下缓存过期、数据库还欠着已入队的预扣：冷缓存要按「数据库 + 待落库增量」水合，
+// 否则会把已经预占出去的额度再减一遍。
+func TestAdjustTokenQuota_DecreaseHydratesColdCacheWithPendingBatchDeltas(t *testing.T) {
+	prepareTokenQuotaTables(t)
+	useUserCacheMiniRedis(t)
+	batch := common.BatchUpdateEnabled
+	common.BatchUpdateEnabled = true
+	t.Cleanup(func() { common.BatchUpdateEnabled = batch })
+	seedWischoicerUser(t, 70001, 0)
+	token := seedManagedToken(t, 70001, "redis-pending", "redis-decrease-key-00000000000000000000012", common.TokenStatusEnabled, 100)
+
+	// 预扣 60：缓存变 40，数据库的 -60 还在批量队列里；随后缓存过期被清掉。
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 60, false)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	assert.Equal(t, 100, reloadToken(t, token.Id).RemainQuota)
+	require.NoError(t, common.RDB.Del(context.Background(), getTokenCacheKey(token.Key)).Err())
+
+	result, err := AdjustTokenQuota(decreaseRequest(70001, token.Id, 50, "quota:REDIS-PENDING"))
+	require.NoError(t, err)
+	assert.Equal(t, -40, result.AppliedDelta, "the pending reservation is not available to take")
+	assert.Equal(t, 0, result.RemainQuota)
+	assert.Equal(t, 60, reloadToken(t, token.Id).RemainQuota, "the decrease itself still reaches the database")
 }

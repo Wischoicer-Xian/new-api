@@ -667,7 +667,7 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 }
 
 // 机器调用方（Scoped PAT）用的钱包与令牌原语走真实鉴权链：钱包的读、写两个 scope
-// 不互相放行，令牌写 scope 不被读 scope 拿到，ensure 在路由层放行之后仍要由处理函数
+// 不互相放行，令牌读、写两个 scope 也不互相放行，ensure 在路由层放行之后仍要由处理函数
 // 复核 reveal scope。
 func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 	setupDashboardAuthMiddlewareTest(t)
@@ -701,6 +701,7 @@ func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 	router.POST("/api/wallet/recharges", UserAuth(), ok)
 	router.POST("/api/token/ensure", UserAuth(), ensureStub)
 	router.POST("/api/token/:id/quota", UserAuth(), ok)
+	router.GET("/api/token/:id/usage-summary", UserAuth(), ok)
 	call := func(method, path, token string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(method, path, nil)
 		request.Header.Set("Authorization", "Bearer "+token)
@@ -726,6 +727,8 @@ func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 		{"api_key:write with reveal passes both", http.MethodPost, "/api/token/ensure", revealer, http.StatusOK, `{"id":`},
 		{"api_key:read cannot adjust quota", http.MethodPost, "/api/token/1/quota", keyReader, http.StatusForbidden, routeDenied},
 		{"api_key:write adjusts quota", http.MethodPost, "/api/token/1/quota", keyWriter, http.StatusOK, `{"id":`},
+		{"api_key:read reads the usage summary", http.MethodGet, "/api/token/1/usage-summary", keyReader, http.StatusOK, `{"id":`},
+		{"api_key:write alone cannot read the usage summary", http.MethodGet, "/api/token/1/usage-summary", keyWriter, http.StatusForbidden, routeDenied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := call(test.method, test.path, test.token)
