@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -636,12 +637,33 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 	assert.False(t, c.Writer.Written())
 }
 
+// disableTaskSubmissionQuotaReminders 关掉额度提醒，避免 gopool 后台任务读取夹具的全局状态。
+// 默认站点开关为 true、提醒阈值为 1000，夹具的用户余额恰好落在阈值内。
+func disableTaskSubmissionQuotaReminders(t *testing.T) {
+	t.Helper()
+	previous := common.QuotaRemindEnabled
+	common.QuotaRemindEnabled = false
+	t.Cleanup(func() {
+		drainTaskSubmissionPool(t)
+		common.QuotaRemindEnabled = previous
+	})
+}
+
+// drainTaskSubmissionPool 等待 gopool 后台任务（缓存增量）跑完。
+// 这些 goroutine 会读 model.DB 与 common.RedisEnabled 等全局状态，夹具在恢复它们前必须排空。
+func drainTaskSubmissionPool(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 3*time.Second, 5*time.Millisecond,
+		"gopool workers must finish before the fixture restores global state")
+}
+
 // setupTaskSubmissionDatabase opens the dialect selected by
 // TEST_TASK_DB_DIALECT (SQLite in memory by default) and records every task
 // INSERT in events so tests can assert the reserve → insert → settle order.
 // Without migrate the task table does not exist and inserts fail.
 func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *gorm.DB {
 	t.Helper()
+	disableTaskSubmissionQuotaReminders(t)
 	previousDB := model.DB
 	var models []any
 	if migrate {
@@ -657,7 +679,10 @@ func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *
 		*events = append(*events, "insert")
 	}))
 	model.DB = database
-	t.Cleanup(func() { model.DB = previousDB })
+	t.Cleanup(func() {
+		drainTaskSubmissionPool(t)
+		model.DB = previousDB
+	})
 	return database
 }
 
@@ -1155,6 +1180,7 @@ func TestExecuteTaskSubmissionRetainsStrictHoldUntilTerminal(t *testing.T) {
 		{name: "immediate terminal task settles now", immediateTerminal: true, wantRemain: 20, wantWallet: 920},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			disableTaskSubmissionQuotaReminders(t)
 			previousLogConsume := common.LogConsumeEnabled
 			common.LogConsumeEnabled = false
 			t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsume })
@@ -1168,6 +1194,7 @@ func TestExecuteTaskSubmissionRetainsStrictHoldUntilTerminal(t *testing.T) {
 			common.SetDatabaseTypes(dialect, dialect)
 			common.RedisEnabled, common.MemoryCacheEnabled = false, false
 			t.Cleanup(func() {
+				drainTaskSubmissionPool(t)
 				model.DB, model.LOG_DB = previousDB, previousLogDB
 				common.SetDatabaseTypes(previousMain, previousLog)
 				common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemoryCache
