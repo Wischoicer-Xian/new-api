@@ -120,6 +120,23 @@ func registerCredentialTaskPlugin(t *testing.T, key string) *pluginruntime.Loade
 	return plugin
 }
 
+func TestApiNebulaStaticKeyIsolation(t *testing.T) {
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+		ChannelType: constant.ChannelTypeTaskPlugin, ApiKey: "second",
+	}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+	task := model.InitTask("apinebula-connect", info)
+	require.NotEmpty(t, task.PrivateData.SubmitKeyDigest)
+	require.Empty(t, task.PrivateData.Key)
+	adaptor := &TaskAdaptor{}
+	for _, keys := range []string{"first\nsecond", "second\nfirst", "second"} {
+		key, err := adaptor.taskCredentialLine(t.Context(), keys, task)
+		require.NoError(t, err)
+		assert.Equal(t, "second", key)
+	}
+	_, err := adaptor.taskCredentialLine(t.Context(), "first\nthird", task)
+	require.Error(t, err)
+}
+
 func taskCredentialLine(t *testing.T, plugin, access, account string, expiresAt int64) string {
 	t.Helper()
 	line, err := pluginruntime.Credential{Plugin: plugin, Data: json.RawMessage(`{"access":"` + access + `","refresh":"refresh-` + access + `"}`),
