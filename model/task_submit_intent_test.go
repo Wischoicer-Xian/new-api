@@ -114,6 +114,24 @@ func TestTaskSubmitIntentRecoverableStates(t *testing.T) {
 	assert.Equal(t, int64(2), count)
 }
 
+func TestInlineArtifactConflictRollsBackTask(t *testing.T) {
+	db := setupTaskSubmitIntentTestDB(t)
+	require.NoError(t, db.AutoMigrate(&Task{}, &TaskArtifactBlob{}))
+	task := &Task{TaskID: "task_inline", Status: TaskStatusSuccess, Platform: "apinebula-connect"}
+	blob := TaskArtifactBlob{TaskID: task.TaskID, ArtifactKey: "image"}
+	require.NoError(t, db.Create(&blob).Error)
+	blob.ID = 0
+	_, intent, err := CreateOrGetTaskSubmitIntent(&TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "inline", RequestHash: "hash-a"})
+	require.NoError(t, err)
+	require.Error(t, task.InsertWithArtifact(t.Context(), intent, &blob))
+	var stored TaskSubmitIntent
+	require.NoError(t, db.First(&stored, intent.ID).Error)
+	assert.Equal(t, TaskSubmitIntentStateRecording, stored.State)
+	var count int64
+	require.NoError(t, db.Model(&Task{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
 func TestTaskIntentAndTaskCommitAtomically(t *testing.T) {
 	db := setupTaskSubmitIntentTestDB(t)
 	require.NoError(t, db.AutoMigrate(&Task{}))

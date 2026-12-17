@@ -531,6 +531,9 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("unexpected SSE response for a JSON submission"), "plugin_submit_response_invalid", http.StatusBadGateway)
 	}
 	replyLimit := submitReplyLimit(c)
+	if a.plugin.Meta.Key == "apinebula-connect" && a.submit != nil && strings.HasSuffix(a.submit.URL, "/v1/chat/completions") {
+		replyLimit = min(maxInlineFileBytes(), 36<<20)
+	}
 	if eventStream {
 		// Every failure after accepting this stream is non-retryable: the
 		// upstream may already have performed billable work.
@@ -598,7 +601,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	// Only an immediate terminal result goes unpersisted; any other task data
 	// is stored and keeps the persisted limit.
 	dataLimit := int64(maxTaskPluginPersistedJSONBytes)
-	if parsed.Immediate != nil && (parsed.Immediate.Status == "SUCCESS" || parsed.Immediate.Status == "FAILURE") {
+	if pluginruntime.DiscardsImmediateResult(c) && parsed.Immediate != nil && (parsed.Immediate.Status == "SUCCESS" || parsed.Immediate.Status == "FAILURE") {
 		dataLimit = replyLimit
 	}
 	var taskData []byte
@@ -1194,7 +1197,7 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		if parseErr != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 			return nil, fmt.Errorf("credentialless artifact request URL must be absolute HTTP(S)")
 		}
-	} else if !strings.HasPrefix(strings.TrimSpace(descriptor.URL), "data:") {
+	} else if a.plugin.Meta.Key != "apinebula-connect" || !strings.HasPrefix(descriptor.URL, "data:image/") {
 		if err = pluginruntime.ValidateRequestURL(descriptor.URL, a.info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
 			return nil, err
 		}
@@ -1517,6 +1520,9 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 	if err = pluginruntime.ValidateRequestURL(descriptor.URL, info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
 		logger.LogDebug(c, "task_plugin subsystem=adaptor event=build_submit_failed plugin=%q stage=validate_url reason=url_not_allowed", a.plugin.Meta.Key)
 		return nil, err
+	}
+	if a.plugin.Meta.Key == "apinebula-connect" && strings.HasSuffix(descriptor.URL, "/v1/chat/completions") && !service.GetTaskArtifactStore().Enabled() {
+		return nil, errors.New("synchronous image models require task artifact storage")
 	}
 	if descriptor.Action != "" {
 		info.Action = descriptor.Action

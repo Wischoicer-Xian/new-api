@@ -957,8 +957,17 @@ func executeTaskSubmissionWith(
 			logger.LogWarn(c, common.LogText("task plugin route %s %s declares retainResult: false but returned an asynchronous result; retaining task %s", pinned.Route.Method, pinned.Route.Path, task.TaskID))
 		}
 	}
+	var inlineBlob *model.TaskArtifactBlob
+	if task.Platform == "apinebula-connect" && result.Immediate != nil && task.Status == model.TaskStatusSuccess {
+		blob, err := service.PrepareInlineImage(task.TaskID, task.PrivateData.ResultURL)
+		if err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "invalid_inline_image", http.StatusBadGateway)
+		}
+		inlineBlob = blob
+		task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+	}
 	diagnostics.insertStart(task)
-	if insertErr := task.InsertWithIntent(c.Request.Context(), submitIntent, insertOmits...); insertErr != nil {
+	if insertErr := task.InsertWithArtifact(c.Request.Context(), submitIntent, inlineBlob, insertOmits...); insertErr != nil {
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
@@ -979,7 +988,7 @@ func executeTaskSubmissionWith(
 		// A synchronous image model delivers the finished picture inside the
 		// submit reply, and nothing polls the task afterwards. Store it now so
 		// the artifact endpoints can serve it like any polled task's output.
-		if task.Status == model.TaskStatusSuccess {
+		if task.Status == model.TaskStatusSuccess && inlineBlob == nil {
 			if persistErr := service.PersistTaskArtifactsForSubmit(c.Request.Context(), result.Adaptor, task); persistErr != nil {
 				logger.LogWarn(c, common.LogText("task plugin %s inline artifact persist failed: %s", task.Platform, persistErr.Error()))
 			}
