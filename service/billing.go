@@ -57,6 +57,20 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 }
 
 // ---------------------------------------------------------------------------
+// StrictSettleQuota 返回受限子 Key 本次结算实际生效的消费：超过预扣的部分不追，按预扣封顶；
+// 普通令牌原样返回。结算、消费日志、用户与渠道用量都必须用它，才能与钱包、子 Key 的实扣对得上，
+// 否则受限 Key 超额时日志与按日志聚合的净消费会高于实际扣费。
+func StrictSettleQuota(relayInfo *relaycommon.RelayInfo, actualQuota int) int {
+	if relayInfo == nil || !relayInfo.TokenStrictQuotaCap {
+		return actualQuota
+	}
+	preConsumed := relayInfo.FinalPreConsumedQuota
+	if relayInfo.Billing != nil {
+		preConsumed = relayInfo.Billing.GetPreConsumedQuota()
+	}
+	return min(actualQuota, max(preConsumed, 0))
+}
+
 // SettleBilling — 后结算辅助函数
 // ---------------------------------------------------------------------------
 
@@ -64,7 +78,9 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
 	if relayInfo.Billing != nil {
+		// 受限子 Key 终态只退不追：日志、通知与结算都按封顶后的实际消费口径。
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
+		actualQuota = StrictSettleQuota(relayInfo, actualQuota)
 		delta := actualQuota - preConsumed
 
 		if delta > 0 {

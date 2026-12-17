@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -868,6 +869,11 @@ func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task 
 	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {
 		RefundTaskQuota(ctx, task, task.FailReason)
 	}
+	if task.Status == model.TaskStatusSuccess {
+		// 成功任务的终态兜底：按次计费、表达式求值失败保留预扣等路径不经过 RecalculateTaskQuota，
+		// 在途预占也要在这里释放并留下预扣额；hold 已释放时是 no-op，不会重复扣回。
+		settleStrictTaskTokenQuota(task, task.Quota)
+	}
 	reportFinalTask(task)
 }
 
@@ -903,6 +909,13 @@ func persistTaskArtifacts(ctx context.Context, adaptor TaskPollingAdaptor, task 
 		if err != nil || descriptor == nil {
 			return fmt.Errorf("build artifact %s download: %w", artifact.Key, err)
 		}
+		if inline, ok := taskArtifactInlineData(descriptor.URL); ok {
+			_, persistErr := store.Persist(ctx, task, artifact, inline)
+			if persistErr != nil {
+				return fmt.Errorf("persist artifact %s: %w", artifact.Key, persistErr)
+			}
+			continue
+		}
 		req, err := buildTaskArtifactRequest(ctx, descriptor)
 		if err != nil {
 			return fmt.Errorf("build artifact %s request: %w", artifact.Key, err)
@@ -931,6 +944,24 @@ func persistTaskArtifacts(ctx context.Context, adaptor TaskPollingAdaptor, task 
 	return nil
 }
 
+// PersistTaskArtifactsForSubmit stores the artifacts of a task that reached a
+// terminal state during submission. Such a task is never polled, so this is
+// its only chance to persist an inline result. The caller passes the adaptor
+// already initialized with the submit's relay info, because artifact requests
+// are built from that channel context.
+func PersistTaskArtifactsForSubmit(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task) error {
+	if task == nil || task.Status != model.TaskStatusSuccess {
+		return nil
+	}
+	if adaptor == nil {
+		return nil
+	}
+	if _, ok := adaptor.(TaskArtifactPersistenceAdaptor); !ok {
+		return nil
+	}
+	return persistTaskArtifacts(ctx, adaptor, task)
+}
+
 var taskArtifactHTTPClient *http.Client
 
 // SetTaskArtifactHTTPClientForTest replaces the artifact download client. It
@@ -951,6 +982,24 @@ func buildTaskArtifactRequest(ctx context.Context, descriptor *TaskArtifactConte
 		req.Header.Set(name, value)
 	}
 	return req, nil
+}
+
+// taskArtifactInlineData decodes an artifact a plugin delivered inline as a
+// data URL, which is how a synchronous image model returns its picture. The
+// ok bit is false for every other URL, which keeps ordinary downloads on the
+// HTTP path. The decoded stream is bounded by the artifact store itself.
+func taskArtifactInlineData(rawURL string) (io.Reader, bool) {
+	comma := strings.Index(rawURL, ",")
+	if !strings.HasPrefix(rawURL, "data:") || comma < 0 {
+		return nil, false
+	}
+	header := rawURL[len("data:"):comma]
+	payload := rawURL[comma+1:]
+	var reader io.Reader = strings.NewReader(payload)
+	if strings.HasSuffix(header, ";base64") {
+		reader = base64.NewDecoder(base64.StdEncoding, reader)
+	}
+	return reader, true
 }
 
 // bulkFailedTasks are the tasks of upstream ids a bulk update failed.

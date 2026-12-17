@@ -1181,6 +1181,9 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		return nil, fmt.Errorf("plugin returned an unsupported artifact request method")
 	}
 	if descriptor.Credentialless {
+		if strings.HasPrefix(strings.TrimSpace(descriptor.URL), "data:") {
+			return nil, fmt.Errorf("credentialless artifact requests cannot use a data URL")
+		}
 		if method != http.MethodGet && method != http.MethodHead {
 			return nil, fmt.Errorf("credentialless artifact requests must use GET or HEAD")
 		}
@@ -1191,8 +1194,10 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 		if parseErr != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 			return nil, fmt.Errorf("credentialless artifact request URL must be absolute HTTP(S)")
 		}
-	} else if err = pluginruntime.ValidateRequestURL(descriptor.URL, a.info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
-		return nil, err
+	} else if !strings.HasPrefix(strings.TrimSpace(descriptor.URL), "data:") {
+		if err = pluginruntime.ValidateRequestURL(descriptor.URL, a.info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
+			return nil, err
+		}
 	}
 	var body []byte
 	if descriptor.Body != nil {

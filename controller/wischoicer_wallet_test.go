@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -311,15 +312,15 @@ func TestWalletList_PassesOwnerAndLimit(t *testing.T) {
 // 并把主库类型切到 SQLite，cleanup 恢复。
 func setupWalletMachineTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	prevDB := model.DB
+	prevDB, prevLogDB := model.DB, model.LOG_DB
 	prevMainType, prevLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	prevRedis := common.RedisEnabled
 	dbFile := filepath.Join(t.TempDir(), "wallet-machine.db")
 	db, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.WischoicerRechargeCredit{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.TokenQuotaHold{}, &model.WischoicerRechargeCredit{}))
 	db.Exec("PRAGMA busy_timeout = 5000")
-	model.DB = db
+	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	common.RedisEnabled = false
 	for _, id := range []int{42, 43} {
@@ -329,7 +330,7 @@ func setupWalletMachineTestDB(t *testing.T) *gorm.DB {
 		}).Error)
 	}
 	t.Cleanup(func() {
-		model.DB = prevDB
+		model.DB, model.LOG_DB = prevDB, prevLogDB
 		common.SetDatabaseTypes(prevMainType, prevLogType)
 		common.RedisEnabled = prevRedis
 	})
@@ -683,4 +684,297 @@ func TestEnsureTokenAndQuotaAdjust_AuditParamsNeverContainKey(t *testing.T) {
 	assert.Equal(t, "recharge:ORD-A", params["idempotency_key"])
 	assert.Equal(t, false, params["duplicate"])
 	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyTokenAuditSucceeded))
+}
+
+// ---------------------------------------------------------------------------
+// #26 PR-A 端点：幂等减额与按 token 查区间净消费
+// ---------------------------------------------------------------------------
+
+// 减额端点复用加额端点的信封与错误码，如实返回「请求量」「实际扣减量」「剩余额度」；
+// clampToZero 省略时按实际可扣减额结算，clampToZero=false 要求扣满，不足返回 409。
+func TestDecreaseTokenQuotaEndpoint_ClampsRejectsAndReplays(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	var own, sibling, other model.Token
+	for _, token := range []*model.Token{
+		{UserId: 42, Name: "decrease-own", Key: "{{SECRET_9vdx1k7p}}", Status: common.TokenStatusEnabled, RemainQuota: 100},
+		{UserId: 42, Name: "decrease-sibling", Key: "{{SECRET_51ak9jfx}}", Status: common.TokenStatusEnabled, RemainQuota: 100},
+		{UserId: 43, Name: "decrease-other", Key: "{{SECRET_r7bgv2ce}}", Status: common.TokenStatusEnabled, RemainQuota: 100},
+	} {
+		require.NoError(t, db.Create(token).Error)
+	}
+	for name, target := range map[string]*model.Token{"decrease-own": &own, "decrease-sibling": &sibling, "decrease-other": &other} {
+		require.NoError(t, db.Where("name = ?", name).First(target).Error)
+	}
+	caller := machineCaller
+	caller.params = map[string]string{"id": strconv.Itoa(own.Id)}
+	call := func(body string, params map[string]string) *httptest.ResponseRecorder {
+		current := caller
+		if params != nil {
+			current.params = params
+		}
+		return callWalletMachine(t, current, "POST", "/api/token/"+current.params["id"]+"/quota", body, AdjustTokenQuota)
+	}
+
+	w := call(`{"delta":-300,"idempotencyKey":"quota:DEC-1","period":"2026-W51"}`, nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data := decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, float64(own.Id), data["tokenId"])
+	assert.Equal(t, float64(-300), data["delta"])
+	assert.Equal(t, float64(-100), data["appliedDelta"])
+	assert.Equal(t, float64(0), data["remainQuota"])
+	assert.Equal(t, float64(common.TokenStatusEnabled), data["status"], "a decrease never rewrites the token's status")
+	assert.Equal(t, false, data["duplicate"])
+	assert.NotContains(t, w.Body.String(), "sk-")
+
+	// 重放返回同一笔实际扣减量，不再扣。
+	w = call(`{"delta":-300,"idempotencyKey":"quota:DEC-1","period":"2026-W51"}`, nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	data = decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, true, data["duplicate"])
+	assert.Equal(t, float64(-100), data["appliedDelta"])
+	assert.Equal(t, float64(0), data["remainQuota"])
+
+	// 先补额度再测「不足即拒」：余额保持 50，同一把键随后可以成功扣满。
+	_, err := model.AdjustTokenQuota(model.AdjustTokenQuotaRequest{
+		UserID: 42, TokenID: own.Id, Delta: 50, IdempotencyKey: "quota:DEC-TOPUP", MaxRemainQuota: 1 << 40})
+	require.NoError(t, err)
+	w = call(`{"delta":-100,"idempotencyKey":"quota:DEC-2","clampToZero":false}`, nil)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	assert.Equal(t, "QUOTA_INSUFFICIENT", decodeWalletBody(t, w)["code"])
+	var stored model.Token
+	require.NoError(t, db.Where("id = ?", own.Id).First(&stored).Error)
+	assert.Equal(t, 50, stored.RemainQuota)
+	w = call(`{"delta":-50,"idempotencyKey":"quota:DEC-2","clampToZero":false}`, nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, float64(-50), decodeWalletBody(t, w)["data"].(map[string]any)["appliedDelta"])
+
+	for name, tc := range map[string]struct {
+		params map[string]string
+		body   string
+		status int
+		code   string
+	}{
+		"clampToZero false on add": {nil, `{"delta":1,"idempotencyKey":"k:b","clampToZero":false}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"bad period":               {nil, `{"delta":-1,"idempotencyKey":"k:c","period":"2026 W51"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"period too long":          {nil, `{"delta":-1,"idempotencyKey":"k:d","period":"` + strings.Repeat("p", 65) + `"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"zero delta":               {nil, `{"delta":0,"idempotencyKey":"k:e"}`, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"someone else's token":     {map[string]string{"id": strconv.Itoa(other.Id)}, `{"delta":-300,"idempotencyKey":"quota:DEC-1"}`, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"same key other token":     {map[string]string{"id": strconv.Itoa(sibling.Id)}, `{"delta":-300,"idempotencyKey":"quota:DEC-1"}`, http.StatusConflict, "QUOTA_ADJUSTMENT_CONFLICT"},
+		"same key other amount":    {nil, `{"delta":-200,"idempotencyKey":"quota:DEC-1"}`, http.StatusConflict, "QUOTA_ADJUSTMENT_CONFLICT"},
+	} {
+		w := call(tc.body, tc.params)
+		require.Equal(t, tc.status, w.Code, "%s: %s", name, w.Body.String())
+		assert.Equal(t, tc.code, decodeWalletBody(t, w)["code"], name)
+	}
+	// 冲突与越权都没有动别人的余额。
+	for _, name := range []string{"decrease-sibling", "decrease-other"} {
+		var untouched model.Token
+		require.NoError(t, db.Where("name = ?", name).First(&untouched).Error)
+		assert.Equal(t, 100, untouched.RemainQuota, name)
+	}
+}
+
+// 减额的审计参数带全字段、结构化日志不带明文 Key；scope 不足被拒。
+func TestDecreaseTokenQuotaEndpoint_AuditAndStructuredLog(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	require.NoError(t, db.Create(&model.Token{
+		UserId: 42, Name: "decrease-audit", Key: "{{SECRET_c4nqz9bf}}", Status: common.TokenStatusEnabled, RemainQuota: 100,
+	}).Error)
+	caller := machineCaller
+	caller.params = map[string]string{"id": "1"}
+	capture := &bytes.Buffer{}
+	common.LogWriterMu.Lock()
+	original := gin.DefaultWriter
+	gin.DefaultWriter = capture
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter = original
+		common.LogWriterMu.Unlock()
+	})
+
+	w, c := callWalletMachineContext(t, caller, "POST", "/api/token/1/quota",
+		`{"delta":-30,"idempotencyKey":"quota:AUDIT","period":"2026-W51"}`, AdjustTokenQuota)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	params, ok := common.GetContextKeyType[model.AuditFields](c, constant.ContextKeyTokenAuditParams)
+	require.True(t, ok)
+	assert.Equal(t, 1, params["id"])
+	assert.Equal(t, -30, params["delta"])
+	assert.Equal(t, "quota:AUDIT", params["idempotency_key"])
+	assert.Equal(t, "2026-W51", params["period"])
+	assert.Equal(t, -30, params["applied_delta"])
+	assert.Equal(t, 70, params["remain_quota"])
+	assert.Equal(t, false, params["duplicate"])
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyTokenAuditSucceeded))
+	for name, value := range params {
+		assert.NotContains(t, fmt.Sprint(value), "{{SECRET_c4nqz9bf}}", "audit param %q", name)
+	}
+	line := capture.String()
+	assert.Contains(t, line, "token quota adjustment: ")
+	assert.Contains(t, line, "token_id=1")
+	assert.Contains(t, line, "user_id=42")
+	assert.Contains(t, line, "delta=-30")
+	assert.Contains(t, line, "applied_delta=-30")
+	assert.Contains(t, line, "idempotency_key=quota:AUDIT")
+	assert.Contains(t, line, "period=2026-W51")
+	assert.NotContains(t, line, "{{SECRET_c4nqz9bf}}")
+
+}
+
+// 净消费查询：平铺信封、camelCase、区间上限与参数校验、停用/软删后仍可查、跨用户被拒。
+func TestGetTokenUsageSummary_ReturnsNetConsumptionOnlyForOwnToken(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	var own, other model.Token
+	for _, token := range []*model.Token{
+		{UserId: 42, Name: "usage-own", Key: "{{SECRET_ht8bwp2m}}", Status: common.TokenStatusEnabled},
+		{UserId: 43, Name: "usage-other", Key: "{{SECRET_vk3nd9se}}", Status: common.TokenStatusEnabled},
+	} {
+		require.NoError(t, db.Create(token).Error)
+	}
+	require.NoError(t, db.Where("name = ?", "usage-own").First(&own).Error)
+	require.NoError(t, db.Where("name = ?", "usage-other").First(&other).Error)
+	const start = 1_750_000_000
+	for _, log := range []*model.Log{
+		{UserId: 42, TokenId: own.Id, Type: model.LogTypeConsume, Quota: 100, CreatedAt: start},
+		{UserId: 42, TokenId: own.Id, Type: model.LogTypeConsume, Quota: 50, CreatedAt: start + 100},
+		{UserId: 42, TokenId: own.Id, Type: model.LogTypeRefund, Quota: 30, CreatedAt: start + 200},
+		{UserId: 42, TokenId: own.Id, Type: model.LogTypeConsume, Quota: 999, CreatedAt: start + 8*24*60*60},
+		{UserId: 43, TokenId: other.Id, Type: model.LogTypeConsume, Quota: 700, CreatedAt: start + 300},
+	} {
+		require.NoError(t, db.Create(log).Error)
+	}
+	caller := machineCaller
+	caller.params = map[string]string{"id": strconv.Itoa(own.Id)}
+
+	w := callWalletMachine(t, caller, "GET",
+		fmt.Sprintf("/api/token/%d/usage-summary?startTimestamp=%d&endTimestamp=%d", own.Id, start, start+7*24*60*60),
+		"", GetTokenUsageSummary)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	body := decodeWalletBody(t, w)
+	assert.NotContains(t, body, "success")
+	assert.NotContains(t, body, "data")
+	assert.Equal(t, float64(own.Id), body["tokenId"])
+	assert.Equal(t, float64(150), body["grossConsumedQuota"])
+	assert.Equal(t, float64(30), body["refundedQuota"])
+	assert.Equal(t, float64(120), body["netConsumedQuota"])
+	assert.Equal(t, float64(2), body["requestCount"])
+	assert.Equal(t, float64(1), body["refundCount"])
+	assert.NotContains(t, w.Body.String(), "{{SECRET_ht8bwp2m}}")
+
+	// 停用 + 软删后仍可查，数字不变。
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", own.Id).Update("status", common.TokenStatusDisabled).Error)
+	require.NoError(t, db.Delete(&own).Error)
+	w = callWalletMachine(t, caller, "GET",
+		fmt.Sprintf("/api/token/%d/usage-summary?startTimestamp=%d&endTimestamp=%d", own.Id, start, start+7*24*60*60),
+		"", GetTokenUsageSummary)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, float64(120), decodeWalletBody(t, w)["netConsumedQuota"])
+
+	// 参数与归属：他人令牌 / 越权调用者 / 区间上限 / 非法时间戳 / 非法 id。
+	foreign := caller
+	foreign.params = map[string]string{"id": strconv.Itoa(other.Id)}
+	foreignUser := caller
+	foreignUser.userID = 43
+	goodRange := fmt.Sprintf("?startTimestamp=%d&endTimestamp=%d", start, start+7*24*60*60)
+	for name, tc := range map[string]struct {
+		caller walletMachineCaller
+		query  string
+		status int
+		code   string
+	}{
+		"foreign token":       {foreign, goodRange, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"other user's view":   {foreignUser, goodRange, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"missing range":       {caller, "", http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"start after end":     {caller, fmt.Sprintf("?startTimestamp=%d&endTimestamp=%d", start+100, start), http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"window over 92 days": {caller, fmt.Sprintf("?startTimestamp=%d&endTimestamp=%d", start, start+93*24*60*60), http.StatusBadRequest, "INVALID_ARGUMENT"},
+		"bad timestamp":       {caller, "?startTimestamp=abc&endTimestamp=1750000100", http.StatusBadRequest, "INVALID_ARGUMENT"},
+	} {
+		target := fmt.Sprintf("/api/token/%s/usage-summary%s", tc.caller.params["id"], tc.query)
+		w := callWalletMachine(t, tc.caller, "GET", target, "", GetTokenUsageSummary)
+		require.Equal(t, tc.status, w.Code, "%s: %s", name, w.Body.String())
+		body := decodeWalletBody(t, w)
+		assert.Equal(t, tc.code, body["code"], name)
+		assert.NotContains(t, body, "success", "%s: new endpoints use the flat error body", name)
+	}
+	badID := caller
+	badID.params = map[string]string{"id": "abc"}
+	w = callWalletMachine(t, badID, "GET", "/api/token/abc/usage-summary?startTimestamp=1750000000&endTimestamp=1750000100", "", GetTokenUsageSummary)
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Equal(t, "INVALID_ARGUMENT", decodeWalletBody(t, w)["code"])
+
+	enabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = enabled })
+	w = callWalletMachine(t, caller, "GET",
+		fmt.Sprintf("/api/token/%d/usage-summary?startTimestamp=%d&endTimestamp=%d", own.Id, start, start+7*24*60*60),
+		"", GetTokenUsageSummary)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	assert.Equal(t, "USAGE_LOGS_DISABLED", decodeWalletBody(t, w)["code"])
+}
+
+// 在途预占只读查询：平铺信封、camelCase、停用/软删仍可查、越权被拒、无明文 Key。
+func TestGetTokenInFlight_ReturnsOnlyOwnActiveHolds(t *testing.T) {
+	db := setupWalletMachineTestDB(t)
+	own := model.Token{UserId: 42, Name: "hold-own", Key: "{{SECRET_p9pml54x}}", Status: common.TokenStatusEnabled}
+	other := model.Token{UserId: 43, Name: "hold-other", Key: "{{SECRET_zv9cdwbd}}", Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&own).Error)
+	require.NoError(t, db.Create(&other).Error)
+	for _, hold := range []*model.TokenQuotaHold{
+		{HoldID: "hold:one", UserId: 42, TokenId: own.Id, Quota: 30, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusActive, ReservedAt: 100},
+		{HoldID: "hold:two", UserId: 42, TokenId: own.Id, Quota: 20, Source: model.TokenQuotaHoldSourceTask, Status: model.TokenQuotaHoldStatusActive, ReservedAt: 101},
+		{HoldID: "hold:done", UserId: 42, TokenId: own.Id, Quota: 999, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusReleased, ReservedAt: 99, ReleasedAt: 102, ReleasedBy: model.TokenQuotaHoldReleasedBySettle},
+		{HoldID: "hold:foreign", UserId: 43, TokenId: other.Id, Quota: 700, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusActive, ReservedAt: 100},
+	} {
+		require.NoError(t, db.Create(hold).Error)
+	}
+	caller := machineCaller
+	caller.params = map[string]string{"id": strconv.Itoa(own.Id)}
+	w := callWalletMachine(t, caller, "GET", fmt.Sprintf("/api/token/%d/in-flight", own.Id), "", GetTokenInFlight)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	body := decodeWalletBody(t, w)
+	assert.NotContains(t, body, "success")
+	assert.NotContains(t, body, "data")
+	assert.Equal(t, float64(own.Id), body["tokenId"])
+	assert.Equal(t, float64(50), body["inFlightQuota"])
+	assert.Equal(t, float64(2), body["activeCount"])
+	items, ok := body["items"].([]any)
+	require.True(t, ok)
+	require.Len(t, items, 2)
+	first, ok := items[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "hold:one", first["holdId"])
+	assert.Equal(t, model.TokenQuotaHoldSourceSync, first["source"])
+	assert.Equal(t, float64(30), first["quota"])
+	assert.Equal(t, float64(100), first["reservedAt"])
+	assert.Equal(t, model.TokenQuotaHoldStatusActive, first["status"])
+	assert.NotContains(t, w.Body.String(), "{{SECRET_p9pml54x}}")
+
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", own.Id).Update("status", common.TokenStatusDisabled).Error)
+	require.NoError(t, db.Delete(&own).Error)
+	w = callWalletMachine(t, caller, "GET", fmt.Sprintf("/api/token/%d/in-flight", own.Id), "", GetTokenInFlight)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, float64(50), decodeWalletBody(t, w)["inFlightQuota"])
+
+	foreign := caller
+	foreign.params = map[string]string{"id": strconv.Itoa(other.Id)}
+	foreignUser := caller
+	foreignUser.userID = 43
+	badID := caller
+	badID.params = map[string]string{"id": "abc"}
+	for name, tc := range map[string]struct {
+		caller walletMachineCaller
+		status int
+		code   string
+	}{
+		"foreign token":     {foreign, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"other user's view": {foreignUser, http.StatusNotFound, "TOKEN_NOT_FOUND"},
+		"bad id":            {badID, http.StatusBadRequest, "INVALID_ARGUMENT"},
+	} {
+		w := callWalletMachine(t, tc.caller, "GET", "/api/token/"+tc.caller.params["id"]+"/in-flight", "", GetTokenInFlight)
+		require.Equal(t, tc.status, w.Code, "%s: %s", name, w.Body.String())
+		assert.Equal(t, tc.code, decodeWalletBody(t, w)["code"], name)
+	}
+	w = callWalletMachine(t, walletMachineCaller{}, "GET", "/api/token/1/in-flight", "", GetTokenInFlight)
+	assert.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
 }

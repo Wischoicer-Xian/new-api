@@ -155,6 +155,20 @@ Redis 限流使用原子 Lua 固定窗口，替代旧的近似滑动窗口 List 
 - 用户被禁用期间，其令牌全部不可用，重新启用后恢复；注销或删除用户时，其令牌被删除。
 - 最后使用时间和 IP 每个令牌每分钟最多更新一次；更新失败不影响请求。
 
+## 企业专用 Scoped PAT（受信内部签发）
+
+`/api/internal/wischoicer/identity/scoped-pat` 下的 `ensure` / `rotate` / `revoke` 三个 POST 接口只认独立服务令牌 `X-Wischoicer-Identity-Token`（`WISCHOICER_IDENTITY_TOKEN`），不接受用户会话，也不接受 PAT 调用；响应带 `Cache-Control: no-store`，失败只有状态码：401 令牌缺失或错误、400 参数非法、403 三元组不匹配或身份/账号/系统令牌不可用、500 内部错误。
+
+公共请求体是 `cloud_id`、`user_id`、`token_id`、`purpose`、`scopes`（可选）。`purpose` 只接受 `enterprise_admin`；`scopes` 是调用方声明期望范围，不是请求额外权限，恰为固定集合 `api_key:read`、`api_key:write`、`api_key:reveal` 才放行，超范围或缩窄都回 400。user 侧不发送这个字段。三元组必须解析到一条未撤销、账号与系统令牌均可用的 `WischoicerIdentity`；`Resolve` 的失败一律 403，不区分「查不到」与「归属错」。
+
+`ensure` 首次创建返回 `created=true` 与 `access_token` 明文，再次调用返回 `created=false` 且不带明文、`access_token_id` 不变；`rotate` 撤销旧令牌后返回新明文；`revoke` 撤销全部并返回 `revoked_count`，没有可撤的也成功。公共响应字段 `cloud_id`、`user_id`、`purpose`、`access_token_id`、`scopes`，其中 `scopes` 是固定顺序的 JSON 字符串数组 `["api_key:read","api_key:write","api_key:reveal"]`（`revoke` 后为 `[]`）。属性由接口固定：不过期、名称固定、grant 固定；明文只出现一次，库里只有 SHA-256 指纹，审计沿用 `access_token.generate` / `access_token.revoke` 的 `token_ref`。
+
+`user_access_tokens.purpose` 是区分专用 PAT 与用户自建 PAT 的可靠标记，个人令牌为 NULL，`enterprise_admin` 为专用令牌；改名不影响它。控制台的改名、改 grant、删除入口对这把 PAT 与对其他 PAT 一致，不加拦截：`ensure` 在响应里回报实际 `scopes`，调用方可据此 `rotate` 复位；「主动撤销后不得由补发任务恢复」由 wischoicer-user 掌握，new-api 对撤销幂等、不记忆意图。`rotate` 不幂等，并发轮换时只有最后一次返回的明文有效，调用方按 `(user, purpose)` 串行化。
+
+调用方拿这把 PAT 调 `POST /api/token/ensure`、`POST /api/token/:id/quota` 等接口时，用 `Authorization: Bearer nap_<43 位>`（也兼容单值 `Authorization: nap_<43 位>`），不需要其它请求头；`New-Api-User` 不参与鉴权。`POST /api/token/ensure` 返回子 Key 明文，处理函数还要求 PAT 持有 `api_key:reveal`。路由规则按 `middleware/access_token_routes.go` 声明，鉴权失败：无凭据或指纹不存在 401 `AUTH_UNAUTHORIZED`、过期 401 `ACCESS_TOKEN_EXPIRED`、scope 不足 403 `ACCESS_TOKEN_SCOPE_DENIED`、用户被禁用 401 `AUTH_USER_DISABLED`。
+
+**不变量与风险**：同一 `(user_id, purpose)` 至多一把生效中的专用 PAT，由事务内的行锁顺序（身份行 → 用户行 → 系统令牌行 → PAT 行）加 `(user_id, purpose)` 查重保证，另有提交前的同事务计数断言，超过一把即回滚。**没有数据库级唯一索引**：GORM 复合 `uniqueIndex` tag 在 MySQL / PostgreSQL 旧库升级时会触发 `AutoMigrate` 失败（试图 DROP 推断出的 `uni_<table>_<column>` 外键），因此只加 `purpose` 列和普通索引，且该表不进 `migrateDB()` 的 `AutoMigrate` 列表，改由 `migrateEnterprisePATPurpose`（`HasColumn` + 显式 `ADD COLUMN` / `CREATE INDEX`，幂等）迁移。代价是绕过该事务直接写库不会被告警；三库并发 `ensure` / `rotate` 用例覆盖锁与计数断言，`TestEnterprisePATRevokeLocksTokenRows` 断言读 existing 的 `FOR UPDATE`。个人 PAT 上限统计排除 `purpose IS NOT NULL`，专用 PAT 不占个人 20 把配额。
+
 ## 临时鉴权流程与二次验证
 
 OAuth state、2FA pending、Passkey ceremony、Telegram bind 等临时状态存放在 `auth_flows`。客户端只持有随机 `flow_token`，数据库仅保存 HMAC 摘要；流程具有用途、provider、intent、用户和登录会话绑定，并且只能原子消费一次。OAuth 注册的 affiliate code 也随登录 AuthFlow 保存。

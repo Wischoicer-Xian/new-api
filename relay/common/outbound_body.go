@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"io"
 
 	"github.com/QuantumNous/new-api/common"
@@ -29,4 +30,24 @@ func NewOutboundJSONBody(data []byte) (body common.ReplayableBody, closer io.Clo
 		return nil, nil, err
 	}
 	return common.NewReplayableBodyReader(storage), storage, nil
+}
+
+// staticReplayableBody 是一次请求内的改写体：不需要 BodyStorage 的磁盘 / 内存记账，
+// 生命周期与出站请求一致，读完后由调用方丢弃。
+type staticReplayableBody struct {
+	data   []byte
+	reader *bytes.Reader
+}
+
+// NewStaticReplayableBody 把内存里改写好的请求体包成可回放的出站体。
+func NewStaticReplayableBody(data []byte) common.ReplayableBody {
+	return &staticReplayableBody{data: data, reader: bytes.NewReader(data)}
+}
+
+func (b *staticReplayableBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
+
+func (b *staticReplayableBody) Size() int64 { return int64(len(b.data)) }
+
+func (b *staticReplayableBody) NewReader() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(b.data)), nil
 }

@@ -24,7 +24,9 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 
@@ -616,45 +618,218 @@ func TestAdjustTokenQuota_DatabaseSameKeyAcrossTokensOnlyOneWins(t *testing.T) {
 	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 60023, "recharge:IT-2"))
 }
 
-// 从上一版结构（没有 token_quota_adjustments）升级：迁移可重复执行，既有令牌数据不变。
-func TestTokenQuotaAdjustment_DatabaseUpgradeFromReleasedSchema(t *testing.T) {
+// 真实 InnoDB / PostgreSQL 行锁下：并发减额与既有加额用同一条流水，只有一次生效，
+// 请求量与实际扣减量如实落账，余额不为负。
+func TestAdjustTokenQuota_DatabaseConcurrentDecreasesAndAdds(t *testing.T) {
 	setupWischoicerIntegrationDB(t)
-	seedWischoicerUser(t, 60024, 0)
-	token := seedManagedToken(t, 60024, "studio-it-u-4", "it-quota-key-00000000000000000000000025", common.TokenStatusEnabled, 7)
-	require.NoError(t, DB.Migrator().DropTable(&TokenQuotaAdjustment{}))
-	require.False(t, DB.Migrator().HasTable(&TokenQuotaAdjustment{}))
-	// 首次迁移只走建表路径，三种数据库都可行。
-	require.NoError(t, DB.AutoMigrate(&TokenQuotaAdjustment{}))
+	seedWischoicerUser(t, 60031, 0)
+	token := seedManagedToken(t, 60031, "concurrent", "concurrent-decrease-it-0000000000000000001", common.TokenStatusEnabled, 100)
+	base := AdjustTokenQuotaRequest{UserID: 60031, TokenID: token.Id, MaxRemainQuota: testMaxTokenQuota}
 
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		// 已知阻塞（基线即如此，与本次改动无关）：当前 gorm postgres v1.5.2 + pgx v5.9.2 下，
-		// 对已存在的表做 AutoMigrate 会在 ColumnTypes 报 insufficient arguments，Token / User 等
-		// 基线模型同样如此，任何 PostgreSQL 部署的第二次启动都过不了迁移。这里把这个失败钉住：
-		// 驱动升级后本断言会先红，届时把这一段换成下面 else 分支的真正断言。在此之前
-		// PostgreSQL 上只验证了建表路径与索引创建幂等，重复启动迁移未验证。
-		_, tokenColumns := DB.Migrator().ColumnTypes(&Token{})
-		_, userColumns := DB.Migrator().ColumnTypes(&User{})
-		require.ErrorContains(t, tokenColumns, "insufficient arguments", "the blocker is expected to hit baseline models too")
-		require.ErrorContains(t, userColumns, "insufficient arguments", "the blocker is expected to hit baseline models too")
-		require.ErrorContains(t, DB.AutoMigrate(&TokenQuotaAdjustment{}), "insufficient arguments")
-		for range 2 {
-			require.NoError(t, DB.Migrator().CreateIndex(&TokenQuotaAdjustment{}, "uk_token_adj_user_idem"))
-			require.NoError(t, DB.Migrator().CreateIndex(&TokenQuotaAdjustment{}, "idx_token_adj_token_created"))
+	const callers = 12
+	results := make([]*AdjustTokenQuotaResult, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := base
+			req.Delta, req.IdempotencyKey = -30, fmt.Sprintf("dec:IT-%d", i)
+			results[i], errs[i] = AdjustTokenQuota(req)
+		}()
+	}
+	wg.Wait()
+	taken := 0
+	for i := range callers {
+		require.NoError(t, errs[i])
+		assert.LessOrEqual(t, results[i].AppliedDelta, 0)
+		assert.GreaterOrEqual(t, results[i].RemainQuota, 0)
+		taken -= results[i].AppliedDelta
+	}
+	assert.Equal(t, 100, taken, "the decreases together take exactly the balance")
+	stored := reloadToken(t, token.Id)
+	assert.Equal(t, 0, stored.RemainQuota)
+	assert.Equal(t, common.TokenStatusEnabled, stored.Status, "a decrease never rewrites the token's status")
+
+	// 同键并发：一半减额、一半加额，只允许一笔流水；另一半返回冲突。
+	conflictToken := seedManagedToken(t, 60031, "conflict", "concurrent-decrease-it-0000000000000000002", common.TokenStatusEnabled, 100)
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := base
+			req.TokenID, req.IdempotencyKey = conflictToken.Id, "dec:IT-same"
+			if i%2 == 0 {
+				req.Delta = -30
+			} else {
+				req.Delta = 30
+			}
+			results[i], errs[i] = AdjustTokenQuota(req)
+		}()
+	}
+	wg.Wait()
+	applied, conflicts, appliedDelta := 0, 0, 0
+	for i := range callers {
+		if errs[i] != nil {
+			assert.ErrorIs(t, errs[i], ErrTokenQuotaAdjustmentConflict, "call %d", i)
+			conflicts++
+			continue
 		}
-	} else {
-		// 只重迁本次新增的表：夹具用的是裸驱动，重迁 tokens / users 会撞上驱动对旧 uni_ 约束名的既有处理，
-		// 那部分在生产的迁移方言与 token_migration.go 里，不在本次改动范围。
-		for range 2 {
-			require.NoError(t, DB.AutoMigrate(&TokenQuotaAdjustment{}))
+		if !results[i].Duplicate {
+			applied++
+			appliedDelta = results[i].AppliedDelta
 		}
 	}
-	assert.True(t, DB.Migrator().HasTable(&TokenQuotaAdjustment{}))
-	assert.True(t, DB.Migrator().HasIndex(&TokenQuotaAdjustment{}, "uk_token_adj_user_idem"))
-	assert.True(t, DB.Migrator().HasIndex(&TokenQuotaAdjustment{}, "idx_token_adj_token_created"))
-	assert.Equal(t, 7, reloadToken(t, token.Id).RemainQuota, "existing token rows survive the upgrade")
+	assert.Equal(t, 1, applied)
+	assert.Equal(t, callers/2, conflicts, "every call with the other direction must conflict")
+	assert.Equal(t, int64(1), countTokenQuotaAdjustments(t, 60031, "dec:IT-same"))
+	assert.Equal(t, 100+appliedDelta, reloadToken(t, conflictToken.Id).RemainQuota)
+}
 
-	result, err := AdjustTokenQuota(AdjustTokenQuotaRequest{
-		UserID: 60024, TokenID: token.Id, Delta: 3, IdempotencyKey: "recharge:IT-UPGRADE", MaxRemainQuota: testMaxTokenQuota})
+// 真实行锁下减额撞上并发预扣：只能分掉同一份余额，余额不为负，也没有双扣。
+func TestAdjustTokenQuota_DatabaseDecreaseRacesWithReserve(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	seedWischoicerUser(t, 60032, 0)
+
+	const callers = 8
+	for i := range callers {
+		token := seedManagedToken(t, 60032, fmt.Sprintf("race-%d", i), fmt.Sprintf("reserve-it-%032d", i), common.TokenStatusEnabled, 100)
+		var reserved bool
+		var result *AdjustTokenQuotaResult
+		var reserveErr, decreaseErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); reserved, reserveErr = TryReserveTokenQuota(token.Id, token.Key, 70, false) }()
+		go func() {
+			defer wg.Done()
+			result, decreaseErr = AdjustTokenQuota(AdjustTokenQuotaRequest{
+				UserID: 60032, TokenID: token.Id, Delta: -70,
+				IdempotencyKey: fmt.Sprintf("dec:RACE-%d", i), MaxRemainQuota: testMaxTokenQuota})
+		}()
+		wg.Wait()
+		require.NoError(t, reserveErr)
+		require.NoError(t, decreaseErr)
+		wantTaken, wantUsed, wantRemain := -70, 0, 30
+		if reserved {
+			wantTaken, wantUsed, wantRemain = -30, 70, 0
+		}
+		stored := reloadToken(t, token.Id)
+		assert.Equal(t, wantTaken, result.AppliedDelta, "round %d", i)
+		assert.Equal(t, wantUsed, stored.UsedQuota, "round %d", i)
+		assert.Equal(t, wantRemain, stored.RemainQuota, "round %d", i)
+	}
+}
+
+// 真实三库上的净消费聚合：索引由 AutoMigrate 建出，消费与退款都计入，
+// 停用/软删的令牌仍可查，跨用户令牌被拒。
+func TestGetTokenUsageSummary_DatabaseNetsConsumptionForDisabledAndDeletedToken(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	seedWischoicerUser(t, 60033, 0)
+	seedWischoicerUser(t, 60034, 0)
+	token := seedManagedToken(t, 60033, "usage", "usage-it-00000000000000000000000001", common.TokenStatusEnabled, 0)
+	other := seedManagedToken(t, 60033, "usage-b", "usage-it-00000000000000000000000002", common.TokenStatusEnabled, 0)
+	foreign := seedManagedToken(t, 60034, "usage-foreign", "usage-it-00000000000000000000000003", common.TokenStatusEnabled, 0)
+	const start = int64(1_750_000_000)
+	end := start + 7*24*60*60
+	for _, log := range []*Log{
+		{UserId: 60033, TokenId: token.Id, Type: LogTypeConsume, Quota: 100, CreatedAt: start},
+		{UserId: 60033, TokenId: token.Id, Type: LogTypeRefund, Quota: 30, CreatedAt: start + 100},
+		{UserId: 60033, TokenId: token.Id, Type: LogTypeConsume, Quota: 50, CreatedAt: end},
+		{UserId: 60033, TokenId: token.Id, Type: LogTypeConsume, Quota: 999, CreatedAt: end + 1},
+		{UserId: 60033, TokenId: other.Id, Type: LogTypeConsume, Quota: 700, CreatedAt: start + 200},
+	} {
+		require.NoError(t, LOG_DB.Create(log).Error)
+	}
+	// 这把令牌在区间之前还有很长的历史，同一用户别的令牌在区间内也有很多日志：
+	// 只按 token_id 会多读历史，只按时间会多读别的令牌，只有 (token_id, created_at) 两头都省。
+	for i := range 1200 {
+		require.NoError(t, LOG_DB.Create(&Log{
+			UserId: 60033, TokenId: token.Id, Type: LogTypeConsume, Quota: 1, CreatedAt: start - 200_000 + int64(i)*100,
+		}).Error)
+	}
+	for i := range 1600 {
+		require.NoError(t, LOG_DB.Create(&Log{
+			UserId: 60033, TokenId: token.Id + 10 + i%40, Type: LogTypeConsume, Quota: 1, CreatedAt: start + int64(i%1000),
+		}).Error)
+	}
+	assertUsageSummaryPlanUsesIndex(t)
+
+	summary, err := GetTokenUsageSummary(60033, token.Id, start, end)
 	require.NoError(t, err)
-	assert.Equal(t, 10, result.RemainQuota)
+	assert.Equal(t, &TokenUsageSummary{
+		TokenId: token.Id, StartTimestamp: start, EndTimestamp: end,
+		GrossConsumedQuota: 150, RefundedQuota: 30, NetConsumedQuota: 120, RequestCount: 2, RefundCount: 1,
+	}, summary)
+
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusDisabled).Error)
+	require.NoError(t, DB.Delete(token).Error)
+	summary, err = GetTokenUsageSummary(60033, token.Id, start, end)
+	require.NoError(t, err)
+	assert.Equal(t, 120, summary.NetConsumedQuota)
+	_, err = GetTokenUsageSummary(60033, foreign.Id, start, end)
+	assert.ErrorIs(t, err, ErrTokenQuotaAdjustmentNotFound)
+
+	// 升级路径：上一版没有这个索引，启动迁移补上；重复执行幂等、既有日志不丢。
+	const index = "idx_logs_token_id_created_at"
+	require.NoError(t, DB.Migrator().DropIndex(&Log{}, index))
+	var before int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Count(&before).Error)
+	for range 2 {
+		require.NoError(t, DB.AutoMigrate(&Log{}))
+		assert.True(t, DB.Migrator().HasIndex(&Log{}, index))
+	}
+	var after int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Count(&after).Error)
+	assert.Equal(t, before, after, "existing log rows survive the migration")
+	assertUsageSummaryPlanUsesIndex(t)
+}
+
+// assertUsageSummaryPlanUsesIndex 用真实的聚合 SQL 看执行计划：区间查询必须走
+// (token_id, created_at) 复合索引，不能是全表扫描。
+func assertUsageSummaryPlanUsesIndex(t *testing.T) {
+	t.Helper()
+	query := tokenUsageSummaryQuery(LOG_DB.Session(&gorm.Session{DryRun: true}), 60033, 1, 1_750_000_000, 1_750_010_000).
+		Scan(&tokenUsageSummaryRow{})
+	sql, vars := query.Statement.SQL.String(), query.Statement.Vars
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		// 夹具表是刚建的，没有统计信息时 PostgreSQL 在几个等价索引之间随便挑一个；
+		// 生产表有 autoanalyze 的统计，这里先 ANALYZE 还原这个前提，再关掉顺序扫描。
+		var plan []struct {
+			Plan string `gorm:"column:QUERY PLAN"`
+		}
+		require.NoError(t, LOG_DB.Transaction(func(tx *gorm.DB) error {
+			for _, statement := range []string{"ANALYZE logs", "SET LOCAL enable_seqscan = off"} {
+				if err := tx.Exec(statement).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Raw("EXPLAIN "+sql, vars...).Scan(&plan).Error
+		}))
+		texts := make([]string, 0, len(plan))
+		for _, row := range plan {
+			texts = append(texts, row.Plan)
+		}
+		assertPlan(t, strings.Join(texts, "\n"), "Seq Scan")
+		return
+	}
+	var plan []struct {
+		Type         string
+		PossibleKeys string `gorm:"column:possible_keys"`
+		Key          string
+		Extra        string
+	}
+	require.NoError(t, LOG_DB.Raw("EXPLAIN "+sql, vars...).Scan(&plan).Error)
+	texts := make([]string, 0, len(plan))
+	for _, row := range plan {
+		texts = append(texts, fmt.Sprintf("type=%s possible_keys=%s key=%s extra=%s", row.Type, row.PossibleKeys, row.Key, row.Extra))
+	}
+	assertPlan(t, strings.Join(texts, "\n"), "type=ALL")
+}
+
+func assertPlan(t *testing.T, plan, fullScanMarker string) {
+	t.Helper()
+	t.Logf("usage summary plan:\n%s", plan)
+	assert.Contains(t, plan, "idx_logs_token_id_created_at", "the range query must use the (token_id, created_at) index")
+	assert.NotContains(t, plan, fullScanMarker, "the range query must not be a full table scan")
 }

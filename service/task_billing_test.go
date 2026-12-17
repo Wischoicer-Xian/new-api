@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -25,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestMain(m *testing.M) {
@@ -305,6 +310,168 @@ func TestTaskBillingOtherOmitsEmptyUsageFacts(t *testing.T) {
 	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(expression)), other["expr_b64"])
 	assert.Equal(t, "base", other["matched_tier"])
 	assert.NotContains(t, other, "usage_facts")
+}
+
+// TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution pins the async
+// submit call site (service.SnapshotTaskAttribution): the submit-time freeze
+// goes through the managed-owner confirmation, and settle/refund keep reading
+// the frozen snapshot without validating again.
+func TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution(t *testing.T) {
+	require.NoError(t, model.DB.AutoMigrate(&model.WischoicerIdentity{}))
+	t.Cleanup(func() { model.DB.Where("1 = 1").Delete(&model.WischoicerIdentity{}) })
+	const ownerID = 7151
+	require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
+		CloudID: "abdef12345678951", UserID: ownerID, TokenID: 8151,
+	}).Error)
+
+	submit := func(enterpriseID, appUserID string) *model.Task {
+		gin.SetMode(gin.TestMode)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Request.Header.Set(common.HeaderWischoicerSourceService, common.WischoicerSourceContentWorkstation)
+		c.Request.Header.Set(common.HeaderWischoicerInternalFunction, "true")
+		c.Request.Header.Set(common.HeaderWischoicerBizTaskID, "biz-video-1")
+		c.Request.Header.Set(common.HeaderWischoicerAppUserID, appUserID)
+		if enterpriseID != "" {
+			c.Request.Header.Set(common.HeaderWischoicerAccountID, enterpriseID)
+		}
+		c.Set("id", ownerID)
+		c.Set("token_id", 8151)
+		task := &model.Task{TaskID: "task_attr_1", UserId: ownerID}
+		SnapshotTaskAttribution(task, c)
+		return task
+	}
+
+	member := submit("", "abdef1234567member")
+	assert.Nil(t, member.PrivateData.Wischoicer, "a member's login id must not be frozen as the enterprise id")
+
+	primary := submit("", "abdef12345678951")
+	require.NotNil(t, primary.PrivateData.Wischoicer)
+	assert.Equal(t, "abdef12345678951", primary.PrivateData.Wischoicer.AccountID)
+	assert.Equal(t, "abdef12345678951", primary.PrivateData.Wischoicer.AppUserID)
+
+	split := submit("ent-0000000000000051", "member-000000000051")
+	require.NotNil(t, split.PrivateData.Wischoicer)
+	assert.Equal(t, "ent-0000000000000051", split.PrivateData.Wischoicer.AccountID)
+	assert.Equal(t, "member-000000000051", split.PrivateData.Wischoicer.AppUserID)
+
+	// settle/refund reuse the submit-time snapshot even after the owner mapping
+	// is revoked: no re-validation happens on the settlement path.
+	require.NoError(t, model.DB.Model(&model.WischoicerIdentity{}).Where("user_id = ?", ownerID).Update("revoked_at", 1).Error)
+	other := taskBillingOther(primary).Snapshot()
+	w, ok := other["wischoicer"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "abdef12345678951", w["account_id"])
+	assert.Equal(t, "abdef12345678951", w["app_user_id"])
+}
+
+// TestAsyncSubmitResolvesAttributionOnce pins the whole submit chain
+// (SnapshotTaskAttribution -> LogTaskConsumption -> RecordConsumeLog): the
+// managed-owner decision is made once per request and shared by the frozen
+// snapshot and the submit consume log, including a rejected decision and a
+// transient lookup error that recovers before the consume log is written.
+func TestAsyncSubmitResolvesAttributionOnce(t *testing.T) {
+	cases := []struct {
+		name           string
+		cloudID        string
+		appUserID      string
+		failFirstQuery bool
+	}{
+		{name: "rejected member", cloudID: "abdef12345678961", appUserID: "abdef1234567member"},
+		{name: "first lookup fails then recovers", cloudID: "abdef12345678962", appUserID: "abdef12345678962", failFirstQuery: true},
+		{name: "confirmed primary account", cloudID: "abdef12345678963", appUserID: "abdef12345678963"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			require.NoError(t, model.DB.AutoMigrate(&model.WischoicerIdentity{}))
+			t.Cleanup(func() { model.DB.Where("1 = 1").Delete(&model.WischoicerIdentity{}) })
+			const ownerID, channelID = 7161, 7162
+			seedUser(t, ownerID, 10_000)
+			seedChannel(t, channelID)
+			require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
+				CloudID: tc.cloudID, UserID: ownerID, TokenID: 8161,
+			}).Error)
+
+			var queries atomic.Int32
+			const hook = "test:count_attribution_owner_lookups"
+			require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Dest.(*model.WischoicerIdentity); ok {
+					if n := queries.Add(1); tc.failFirstQuery && n == 1 {
+						tx.AddError(assert.AnError)
+					}
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, model.DB.Callback().Query().Remove(hook)) })
+
+			var logLines strings.Builder
+			common.LogWriterMu.Lock()
+			previousErrorWriter := gin.DefaultErrorWriter
+			previousInfoWriter := gin.DefaultWriter
+			gin.DefaultErrorWriter = &logLines
+			gin.DefaultWriter = &logLines
+			common.LogWriterMu.Unlock()
+			t.Cleanup(func() {
+				common.LogWriterMu.Lock()
+				gin.DefaultErrorWriter = previousErrorWriter
+				gin.DefaultWriter = previousInfoWriter
+				common.LogWriterMu.Unlock()
+			})
+
+			gin.SetMode(gin.TestMode)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			c.Request.Header.Set(common.HeaderWischoicerSourceService, common.WischoicerSourceContentWorkstation)
+			c.Request.Header.Set(common.HeaderWischoicerInternalFunction, "true")
+			c.Request.Header.Set(common.HeaderWischoicerFeatureCode, "video_creation")
+			c.Request.Header.Set(common.HeaderWischoicerBizTaskID, "biz-video-chain")
+			c.Request.Header.Set(common.HeaderWischoicerAppUserID, tc.appUserID)
+			c.Set("id", ownerID)
+			c.Set("token_id", 8161)
+			c.Set("token_name", "test_token")
+			c.Set(common.RequestIdKey, "req-async-chain")
+			info := &relaycommon.RelayInfo{
+				UserId: ownerID, TokenId: 8161, OriginModelName: "test-model", UsingGroup: "default",
+				ChannelMeta:   &relaycommon.ChannelMeta{ChannelId: channelID},
+				TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+				PriceData:     types.PriceData{ModelPrice: 0.02, Quota: 100, GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1}},
+			}
+			task := makeTask(ownerID, channelID, 100, 8161, BillingSourceWallet, 0)
+
+			SnapshotTaskAttribution(task, c)
+			LogTaskConsumption(c, info, task)
+
+			assert.EqualValues(t, 1, queries.Load(), "the owner lookup must happen once per request")
+			warns := strings.Count(logLines.String(), "wischoicer attribution rejected")
+			assert.LessOrEqual(t, warns, 1, "at most one rejection Warn per request")
+
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			w, hasAttribution := other["wischoicer"].(map[string]any)
+			frozen := task.PrivateData.Wischoicer
+
+			switch tc.name {
+			case "confirmed primary account":
+				require.NotNil(t, frozen)
+				require.True(t, hasAttribution)
+				assert.Equal(t, tc.cloudID, frozen.AccountID)
+				assert.Equal(t, tc.cloudID, w["account_id"])
+				assert.Equal(t, tc.appUserID, w["app_user_id"])
+				assert.Equal(t, common.WischoicerStageSubmit, w["billing_stage"])
+				assert.Equal(t, 0, warns)
+			default:
+				assert.Nil(t, frozen, "submit-time snapshot must stay empty")
+				assert.False(t, hasAttribution, "submit consume log must not diverge from the snapshot")
+				assert.Equal(t, 1, warns)
+			}
+
+			// The log path remains usable even when the lookup failed.
+			logger.LogInfo(c, "submit log continues")
+			assert.Contains(t, logLines.String(), "submit log continues")
+		})
+	}
 }
 
 func callLogTaskConsumption(t *testing.T, info *relaycommon.RelayInfo, task *model.Task) *model.Log {
@@ -1824,4 +1991,416 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
 	}
+}
+
+// PR-B 回归：受限子 Key 的异步任务终态只退不追，RecalculateTaskQuota 不把余额扣成负数。
+func TestRecalculateTaskQuota_StrictCapOnlyRefunds(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+	const userID, tokenID, channelID = 990, 990, 990
+	const preConsumed, actualQuota = 80, 130
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-task-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+
+	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("strict cap overrun"))
+
+	assert.Equal(t, 20, getTokenRemainQuota(t, tokenID), "不得追扣 50")
+	assert.Equal(t, preConsumed, getTokenUsedQuota(t, tokenID))
+	assert.Equal(t, preConsumed, task.Quota)
+}
+
+// PR-B 裁决回归：终态释放优先 PrivateData.PublicTaskID，与预扣阶段 holdId 统一。
+func TestReleaseStrictTaskHold_PrefersPublicTaskID(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	seedUser(t, 995, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: 995, UserId: 995, Key: "strict-public-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: 80, StrictQuotaCap: true,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_1", UserId: 995, TokenId: 995,
+		Quota: 80, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(995, 0, 80, 995, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	task.TaskID = "legacy_task_id"
+	task.PrivateData.PublicTaskID = "task_public_1"
+	task.PrivateData.SubmitRequestId = "legacy_request_id"
+	settleStrictTaskTokenQuota(task, 80)
+	assert.Equal(t, 20, getTokenRemainQuota(t, 995), "释放后按实际消费扣回，不多退")
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_1").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}
+
+// PR-B R1 回归（阻断 2）：差额退款只走一次 hold 释放，不再叠加 taskAdjustTokenQuota 双倍退款。
+func TestRecalculateTaskQuota_StrictDeltaRefundReleasesOnce(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 991, 991, 991
+	const preConsumed, actualQuota = 80, 30
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-refund-delta-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r1", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	task.TaskID = "task_public_r1"
+	task.PrivateData.PublicTaskID = "task_public_r1"
+
+	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("strict cap refund"))
+
+	assert.Equal(t, 70, getTokenRemainQuota(t, tokenID), "只退回未消费的 50，不叠加全额退款")
+	assert.Equal(t, actualQuota, getTokenUsedQuota(t, tokenID))
+	assert.Equal(t, actualQuota, task.Quota)
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_r1").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}
+
+// PR-B R1 回归（阻断 2）：按次计费等不经过差额结算的成功任务也要在终态释放 hold 并留下预扣额。
+func TestFinalizeTerminalTask_StrictPerCallSuccessReleasesHold(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 992, 992, 992
+	const preConsumed = 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-percall-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r2", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	task.TaskID = "task_public_r2"
+	task.PrivateData.PublicTaskID = "task_public_r2"
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.BillingContext.PerCallBilling = true
+
+	finalizeTerminalTask(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+
+	assert.Equal(t, 20, getTokenRemainQuota(t, tokenID), "按次成功留下预扣额")
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_r2").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+	assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, hold.ReleasedBy)
+}
+
+// PR-B R1 回归（阻断 2）：预扣精确命中的成功任务同样释放 hold。
+func TestRecalculateTaskQuota_StrictExactSettleReleasesHold(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 993, 993, 993
+	const preConsumed = 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-exact-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r3", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	task.TaskID = "task_public_r3"
+	task.PrivateData.PublicTaskID = "task_public_r3"
+
+	RecalculateTaskQuota(ctx, task, preConsumed, common.NewMessage("exact settle"))
+
+	assert.Equal(t, 20, getTokenRemainQuota(t, tokenID))
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", "task_public_r3").First(&hold).Error)
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, hold.Status)
+}
+
+// PR-B R1 回归（阻断 2）：提交结果未知时 hold 按预扣结算，人工退款时资金与子 Key 一并退回。
+func TestRefundTaskQuota_StrictAfterUnknownSubmitSettle(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	ctx := context.Background()
+	const userID, tokenID, channelID = 994, 994, 994
+	const preConsumed = 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: "strict-unknown-key", Status: common.TokenStatusEnabled,
+		RemainQuota: 20, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: "task_public_r4", UserId: userID, TokenId: tokenID,
+		Quota: preConsumed, Source: model.TokenQuotaHoldSourceTask,
+		Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(),
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	task.TaskID = "task_public_r4"
+	task.PrivateData.PublicTaskID = "task_public_r4"
+	// 提交结果未知：hold 按预扣结算（消费留在子 Key，与资金侧一致）。
+	_, _, released, err := model.SettleTokenQuotaHold("task_public_r4", preConsumed, model.TokenQuotaHoldReleasedBySettle)
+	require.NoError(t, err)
+	require.True(t, released)
+
+	assert.True(t, RefundTaskQuota(ctx, task, "manual review refund"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, tokenID), "人工退款时 hold 已按预扣结算，子 Key 一并退回")
+}
+
+// seedStrictTaskHold 立一把受限子 Key（余额 100、已预扣 80）与它在途的 hold，返回带终态快照的任务。
+func seedStrictTaskHold(t *testing.T, userID int, key, holdID string) *model.Task {
+	t.Helper()
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
+	const tokenID, channelID, preConsumed = 9950, 9950, 80
+	seedUser(t, userID, 10000)
+	require.NoError(t, model.DB.Create(&model.Token{
+		Id: tokenID, UserId: userID, Key: key, Status: common.TokenStatusEnabled,
+		RemainQuota: 100 - preConsumed, UsedQuota: preConsumed, StrictQuotaCap: true,
+	}).Error)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
+	require.NoError(t, model.DB.Create(&model.TokenQuotaHold{
+		HoldID: holdID, UserId: userID, TokenId: tokenID, Quota: preConsumed,
+		Source: model.TokenQuotaHoldSourceTask, Status: model.TokenQuotaHoldStatusActive,
+		ReservedAt: common.GetTimestamp(), RequestId: "req:" + holdID,
+	}).Error)
+	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	task.TaskID = holdID
+	task.PrivateData.PublicTaskID = holdID
+	// 终态只看提交时快照进任务的策略位，不回读令牌行。
+	task.PrivateData.StrictQuotaCap = true
+	return task
+}
+
+func holdReleaseState(t *testing.T, holdID string) (status, releasedBy string) {
+	t.Helper()
+	var hold model.TokenQuotaHold
+	require.NoError(t, model.DB.Where("hold_id = ?", holdID).First(&hold).Error)
+	return hold.Status, hold.ReleasedBy
+}
+
+// R2 回归（变异 C）：失败退款只走一次 hold 释放，hold 不再留在途等孤儿回收双退。
+func TestRefundTaskQuota_StrictFailureReleasesHoldOnce(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9951
+	task := seedStrictTaskHold(t, userID, "strict-refund-once-key", "task_r2_refund")
+	wallet := getUserQuota(t, userID)
+
+	require.True(t, RefundTaskQuota(ctx, task, "upstream failed"))
+
+	status, releasedBy := holdReleaseState(t, "task_r2_refund")
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, status, "退款必须释放 hold")
+	assert.Equal(t, model.TokenQuotaHoldReleasedByRefund, releasedBy)
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "只退一次 80")
+	assert.Equal(t, wallet+80, getUserQuota(t, userID), "资金同样只退一次")
+
+	reclaimed, err := model.ReclaimExpiredTokenQuotaHolds(common.GetTimestamp()+model.TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Zero(t, reclaimed, "已释放的 hold 不会被孤儿回收再退一次")
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950))
+}
+
+// R2 回归（变异 D）：提交结果未知时 hold 按预扣结算，与资金侧保留预扣一致，人工退款时一并退回。
+func TestSettleStrictQuotaHoldForUnknownSubmit_KeepsReservedCharge(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9952
+	task := seedStrictTaskHold(t, userID, "strict-unknown-submit-key", "task_r2_unknown")
+	wallet := getUserQuota(t, userID)
+
+	info := &relaycommon.RelayInfo{
+		UserId: userID, TokenId: 9950, TokenKey: "strict-unknown-submit-key",
+		TokenStrictQuotaCap: true, StrictQuotaHoldID: "task_r2_unknown", RequestId: "req:task_r2_unknown",
+		Billing: &unknownSubmitBilling{preConsumed: 80},
+	}
+	SettleStrictQuotaHoldForUnknownSubmit(info)
+
+	status, releasedBy := holdReleaseState(t, "task_r2_unknown")
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, status, "资金保留预扣时 hold 也要结算，不能留给扫表全额退回")
+	assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, releasedBy)
+	assert.Equal(t, 20, getTokenRemainQuota(t, 9950), "子 Key 留下预扣额")
+	assert.Equal(t, wallet, getUserQuota(t, userID), "未知提交不动资金")
+
+	// 人工核对后决定退款：资金与子 Key 一并退回。
+	require.True(t, RefundTaskQuota(ctx, task, "manual review refund"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950))
+	assert.Equal(t, wallet+80, getUserQuota(t, userID))
+}
+
+type unknownSubmitBilling struct{ preConsumed int }
+
+func (b *unknownSubmitBilling) Settle(int) error            { return nil }
+func (*unknownSubmitBilling) Refund(*gin.Context)           {}
+func (*unknownSubmitBilling) NeedsRefund() bool             { return false }
+func (b *unknownSubmitBilling) GetPreConsumedQuota() int    { return b.preConsumed }
+func (*unknownSubmitBilling) Reserve(int) error             { return nil }
+func (*unknownSubmitBilling) ReserveBeforeSubmit(int) error { return nil }
+
+// injectStrictCapReadFailure 让「读令牌行 strict_quota_cap」的查询一律报错，返回命中次数。
+// Pluck 把列写进 SELECT 子句而不是 Statement.Selects，所以两处都要看；
+// 守卫用例 TestInjectStrictCapReadFailure_MatchesPluckOnTokenRow 钉住这段匹配确实命中。
+func injectStrictCapReadFailure(t *testing.T) *int {
+	t.Helper()
+	const callback = "test:fail_strict_cap_read"
+	strictReads := new(int)
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Table != "tokens" {
+			return
+		}
+		hit := false
+		for _, column := range tx.Statement.Selects {
+			hit = hit || column == "strict_quota_cap"
+		}
+		if selectClause, ok := tx.Statement.Clauses["SELECT"].Expression.(clause.Select); ok {
+			for _, column := range selectClause.Columns {
+				hit = hit || column.Name == "strict_quota_cap"
+			}
+		}
+		if hit {
+			*strictReads++
+			tx.AddError(errors.New("injected strict quota cap read failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callback) })
+	return strictReads
+}
+
+// 守卫：故障注入必须命中 Pluck("strict_quota_cap") 这种读法，否则上面两条「终态不读令牌行」的用例是空转。
+func TestInjectStrictCapReadFailure_MatchesPluckOnTokenRow(t *testing.T) {
+	truncate(t)
+	seedStrictTaskHold(t, 9955, "strict-guard-key", "task_r2_guard")
+	strictReads := injectStrictCapReadFailure(t)
+	var capped bool
+	err := model.DB.Unscoped().Model(&model.Token{}).Where("id = ?", 9950).Pluck("strict_quota_cap", &capped).Error
+	require.ErrorContains(t, err, "injected strict quota cap read failure")
+	assert.Equal(t, 1, *strictReads)
+}
+
+// R2 回归（重要 2）：任务终态不再回读令牌行的策略位。把「读 strict_quota_cap 就报错」的故障注入进去，
+// 失败退款照常只退一次——复审里读失败后 100→180 的场景不再出现。
+func TestStrictTaskRefund_NeverReadsTokenRow(t *testing.T) {
+	ctx := context.Background()
+	strictReads := injectStrictCapReadFailure(t)
+	task := seedStrictTaskHold(t, 9953, "strict-read-fail-refund-key", "task_r2_read_fail")
+
+	require.True(t, RefundTaskQuota(ctx, task, "upstream failed"))
+	status, releasedBy := holdReleaseState(t, "task_r2_read_fail")
+	assert.Equal(t, model.TokenQuotaHoldStatusReleased, status)
+	assert.Equal(t, model.TokenQuotaHoldReleasedByRefund, releasedBy)
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "只退一次 80")
+
+	reclaimed, err := model.ReclaimExpiredTokenQuotaHolds(common.GetTimestamp()+model.TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Zero(t, reclaimed, "hold 已释放，孤儿回收不得再退 80")
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "余额不得变成 180")
+	assert.Zero(t, *strictReads, "任务终态不再读令牌行的策略位")
+}
+
+// R2 回归（重要 2）：成功终态同样不读令牌行，差额只退一次——复审里读失败后 70→120 的场景不再出现。
+func TestStrictTaskSettle_NeverReadsTokenRow(t *testing.T) {
+	ctx := context.Background()
+	strictReads := injectStrictCapReadFailure(t)
+	task := seedStrictTaskHold(t, 9954, "strict-read-fail-settle-key", "task_r2_read_fail_ok")
+
+	RecalculateTaskQuota(ctx, task, 30, common.NewMessage("actual below reserve"))
+	assert.Equal(t, 70, getTokenRemainQuota(t, 9950), "只退回差额 50")
+
+	task.Status = model.TaskStatusSuccess
+	finalizeTerminalTask(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	assert.Equal(t, 70, getTokenRemainQuota(t, 9950), "终态兜底是 no-op，余额不得变成 120")
+	assert.Zero(t, *strictReads, "任务终态不再读令牌行的策略位")
+}
+
+// R3 回归（重要 1）：hold 被孤儿回收、释放记录又被 7 天清理后，迟到退款不能把子 Key 再退一笔。
+func TestRefundTaskQuota_StrictLateRefundAfterHoldCleanupDoesNotCreditToken(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9956
+	task := seedStrictTaskHold(t, userID, "strict-late-refund-key", "task_r3_late_refund")
+	wallet := getUserQuota(t, userID)
+	now := common.GetTimestamp()
+
+	reclaimed, err := model.ReclaimExpiredTokenQuotaHolds(now+model.TokenQuotaHoldTimeoutSeconds+1, 200)
+	require.NoError(t, err)
+	assert.Equal(t, 1, reclaimed, "2 小时后孤儿回收全额退回")
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950))
+
+	retained, err := model.DeleteReleasedTokenQuotaHolds(now + model.TokenQuotaHoldTimeoutSeconds + 10)
+	require.NoError(t, err)
+	assert.Zero(t, retained, "保留期内不得清理释放记录")
+
+	deleted, err := model.DeleteReleasedTokenQuotaHolds(now + model.TokenQuotaHoldTimeoutSeconds + model.TokenQuotaHoldRetentionSeconds + 2)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted, "释放记录过保留期后被清理")
+	var holdCount int64
+	require.NoError(t, model.DB.Model(&model.TokenQuotaHold{}).Where("hold_id = ?", "task_r3_late_refund").Count(&holdCount).Error)
+	assert.Zero(t, holdCount)
+
+	require.True(t, RefundTaskQuota(ctx, task, "late failure"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "查不到 hold 也不得退化成增量退款，余额不得变成 180")
+	assert.Equal(t, wallet+80, getUserQuota(t, userID), "资金退款与日志照常")
+}
+
+// R3 回归（重要 1）：读 hold 释放原因失败时 fail-closed，子 Key 与资金不双退。
+func TestRefundTaskQuota_StrictHoldReasonReadFailureIsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	const userID = 9957
+	task := seedStrictTaskHold(t, userID, "strict-hold-read-fail-key", "task_r3_hold_read_fail")
+	_, _, released, err := model.SettleTokenQuotaHold("task_r3_hold_read_fail", 0, model.TokenQuotaHoldReleasedByRefund)
+	require.NoError(t, err)
+	require.True(t, released)
+	wallet := getUserQuota(t, userID)
+
+	const callback = "test:fail_hold_release_reason_read"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		// 只让 TokenQuotaHoldReleaseReason 的投影读失败，避免把前面的 CAS 事务一起打断。
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "token_quota_holds" &&
+			len(tx.Statement.Selects) == 2 && tx.Statement.Selects[0] == "status" && tx.Statement.Selects[1] == "released_by" {
+			tx.AddError(errors.New("injected hold release reason read failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callback) })
+
+	require.True(t, RefundTaskQuota(ctx, task, "upstream failed"))
+	assert.Equal(t, 100, getTokenRemainQuota(t, 9950), "读失败不叠加增量退款")
+	assert.Equal(t, wallet+80, getUserQuota(t, userID), "资金退款照常")
 }

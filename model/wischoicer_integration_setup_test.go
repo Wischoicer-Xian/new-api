@@ -147,14 +147,15 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		t.Fatalf("auto-migrate %s schema: %v", database, err)
 	}
 
-	prevDB := DB
+	prevDB, prevLogDB := DB, LOG_DB
 	prevType := common.MainDatabaseType()
-	DB = db
-	common.SetMainDatabaseType(databaseType)
+	prevLogType := common.LogDatabaseType()
+	DB, LOG_DB = db, db
+	common.SetDatabaseTypes(databaseType, databaseType)
 
 	t.Cleanup(func() {
-		DB = prevDB
-		common.SetMainDatabaseType(prevType)
+		DB, LOG_DB = prevDB, prevLogDB
+		common.SetDatabaseTypes(prevType, prevLogType)
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
@@ -262,7 +263,7 @@ func closeSilently(db *gorm.DB) {
 // aggregate funding matrix: token deduction + funding source choice requires these
 // tables on every database. The default subscription_first path queries
 // user_subscriptions, so the integration DB must migrate these for the concurrency matrix.
-// TokenQuotaAdjustment 是令牌幂等调额流水，随 Token 一起建。
+// TokenQuotaAdjustment 是令牌幂等调额流水，TokenQuotaHold 是在途预占，随 Token 一起建。
 var wischoicerIntegrationModels = []any{
 	&User{},
 	&TopUp{},
@@ -275,6 +276,8 @@ var wischoicerIntegrationModels = []any{
 	&Task{},
 	&Token{},
 	&TokenQuotaAdjustment{},
+	&TokenQuotaHold{},
+	&Log{},
 	&UserSubscription{},
 	&SubscriptionPlan{},
 }

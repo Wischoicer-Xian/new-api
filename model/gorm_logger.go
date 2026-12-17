@@ -95,3 +95,9 @@ func SanitizedDBErrorText(err error) string {
 	}
 	return sanitizeDBError(err).Error()
 }
+
+// SanitizeDBError 无条件收敛数据库驱动错误，供任何会写服务端日志的 HTTP
+// 错误路径使用。DEBUG=true 也不能把可能内联数据值的驱动原文写进日志。
+func SanitizeDBError(err error) error {
+	return sanitizeDBError(err)
+}

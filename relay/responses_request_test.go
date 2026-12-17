@@ -143,3 +143,48 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 	require.NotNil(t, apiErr, "egress must read the reasoning item the finalizer added")
 	assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
 }
+
+// R2 回归（变异 J）：Responses 的透传分支同样按受限子 Key 的输出上限改写请求体，
+// null 这类上游按未设置处理的写法也会被写成上限；普通令牌仍然原样透传。
+func TestPrepareResponsesRequestTightensPassthroughBodyForStrictToken(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = true
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	for _, tc := range []struct {
+		name, raw string
+		strict    bool
+		want      string
+	}{
+		{name: "strict token rewrites an oversized cap", strict: true,
+			raw: `{"model":"gpt-4o","input":"hi","max_output_tokens":999999}`, want: "300"},
+		{name: "strict token rewrites a null cap", strict: true,
+			raw: `{"model":"gpt-4o","input":"hi","max_output_tokens":null}`, want: "300"},
+		{name: "strict token injects the missing cap", strict: true,
+			raw: `{"model":"gpt-4o","input":"hi"}`, want: "300"},
+		{name: "plain token keeps the original body", raw: `{"model":"gpt-4o","input":"hi","max_output_tokens":null}`, want: "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4o")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.openai.com/v1")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
+
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(tc.raw), &req))
+			info := relaycommon.GenRelayInfoResponses(c, &req)
+			info.TokenStrictQuotaCap, info.StrictMaxOutputTokens = tc.strict, 300
+
+			_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+			require.Nil(t, apiErr)
+			t.Cleanup(func() { require.NoError(t, closer.Close()) })
+			wire, err := io.ReadAll(body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, gjson.GetBytes(wire, "max_output_tokens").Raw, string(wire))
+		})
+	}
+}

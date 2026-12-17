@@ -133,6 +133,12 @@ type TaskPrivateData struct {
 	// 从这里复用原始提交链路 ID；无快照时回 null。
 	SubmitRequestId         string `json:"submit_request_id,omitempty"`
 	SubmitUpstreamRequestId string `json:"submit_upstream_request_id,omitempty"`
+	// PublicTaskID 是提交前预生成的公开任务 ID，也是受限子 Key 在途预占的 holdId，
+	// 落库供轮询 / 退款阶段与 #39 的业务预占记录对账。
+	PublicTaskID string `json:"public_task_id,omitempty"`
+	// StrictQuotaCap 是提交时令牌「受限子 Key」策略位的快照：终态结算只看它，不再回读令牌行，
+	// 一次读库失败也不会把受限任务当成普通任务去叠加增量退款。
+	StrictQuotaCap bool `json:"strict_quota_cap,omitempty"`
 	// ResponsesBackground records that the openai_responses create request
 	// asked for background:true. Every task is durable and survives client
 	// disconnect regardless; this only echoes the protocol-level request
@@ -288,7 +294,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 	}
 	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" && p.ChannelRevisionID == 0 &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
-		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
+		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.PublicTaskID == "" && !p.StrictQuotaCap &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
 		!p.ResultDiscarded && p.RequestPlugins == nil {
 		return nil, nil
@@ -349,6 +355,7 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 		taskID = GenerateTaskID()
 	}
 
+	privateData.PublicTaskID = taskID
 	t := &Task{
 		TaskID:      taskID,
 		UserId:      relayInfo.UserId,

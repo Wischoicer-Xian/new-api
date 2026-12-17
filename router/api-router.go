@@ -34,6 +34,11 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
 	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
 	ssoRouter.POST("/internal/wischoicer/identity", middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
+	// #31 企业专用 Scoped PAT：供 wischoicer-user 为主账号自动签发、轮换、撤销固定属性的
+	// PAT。三元组核验归属；只认独立服务令牌。NoStore 在鉴权中间件之前，401 也带 no-store。
+	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)
+	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/rotate", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RotateEnterprisePAT)
+	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RevokeEnterprisePAT)
 	ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
 	// RFC v4 §2 N1: SSO v2 浏览器入口。仅在 WischoicerSsoEnabled=true（boot 已校验 origin/
 	// authorize-url 合法）时挂载；SsoRateLimit 先于 handler（429 不建 flow，不写 auth_flows）。
@@ -355,6 +360,9 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
 			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
 			tokenRoute.GET("/:id", controller.GetToken)
+			// 机器调用方（Scoped PAT）用的只读原语：按 token 查区间实际净消费，停用或已软删的令牌也能查。
+			tokenRoute.GET("/:id/usage-summary", middleware.DisableCache(), controller.GetTokenUsageSummary)
+			tokenRoute.GET("/:id/in-flight", middleware.DisableCache(), controller.GetTokenInFlight)
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
 			// 机器调用方（Scoped PAT）用的两个原语：原子建 Key（响应含明文 key）、幂等增量调额。
 			tokenRoute.POST("/ensure", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.EnsureToken)

@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 
@@ -117,7 +118,8 @@ func createImageTask(c *gin.Context, operation service.ImageOperation) {
 	if setting, ok := common.GetContextKeyType[relaykitdto.UserSetting](c, constant.ContextKeyUserSetting); ok {
 		input.AcceptUnsetRatioModel = setting.AcceptUnsetRatioModel
 	}
-	if attr := common.ParseWischoicerAttribution(c.Request.Header); attr != nil {
+	// 归因须经属主确认：缺企业头时未确认主账号的归因不传入，快照与预扣日志都不带它。
+	if attr := model.ResolveWischoicerAttribution(c); attr != nil {
 		if payload, mErr := common.Marshal(attr); mErr == nil {
 			input.Attribution = payload
 		}

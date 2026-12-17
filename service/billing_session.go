@@ -42,13 +42,68 @@ type BillingSession struct {
 // Settle 根据实际消耗额度进行结算。
 // 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
 // 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
+//
+// 受限子 Key（有在途 hold）只退不追：实际消费超过预扣时按预扣封顶，子 Key 侧不再走增量，
+// 而是经由 hold 的 CAS 释放并把实际消费留下。资金来源照常结算，不能因为子 Key 封顶而漏退或漏结。
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.settled {
 		return nil
 	}
+	holdID := ""
+	if s.relayInfo.TokenStrictQuotaCap && s.relayInfo.StrictQuotaHoldID != "" && !s.relayInfo.IsPlayground {
+		holdID = s.relayInfo.StrictQuotaHoldID
+	}
+	if s.relayInfo.TokenStrictQuotaCap && actualQuota > s.preConsumedQuota {
+		logger.LogWarn(nil, fmt.Sprintf("strict token quota cap: settle %d exceeds reserve %d, tokenId=%d userId=%d",
+			actualQuota, s.preConsumedQuota, s.relayInfo.TokenId, s.relayInfo.UserId))
+		actualQuota = s.preConsumedQuota
+	}
 	delta := actualQuota - s.preConsumedQuota
+
+	if holdID != "" {
+		if delta != 0 {
+			if !s.fundingSettled {
+				if err := s.funding.Settle(delta); err != nil {
+					return err
+				}
+				s.fundingSettled = true
+			}
+			if sub, ok := s.funding.(*SubscriptionFunding); ok {
+				s.relayInfo.SubscriptionPostDelta += sub.settledDelta
+			}
+		}
+		if s.relayInfo.RetainStrictQuotaHold {
+			// 异步任务提交阶段：hold 留到任务终态，只把在途额度收敛到本次提交额。
+			if delta < 0 {
+				if _, _, err := model.ShrinkTokenQuotaHold(holdID, actualQuota); err != nil {
+					common.SysError(fmt.Sprintf("failed to shrink token quota hold at task submit: tokenId=%d userId=%d holdId=%s actual=%d preConsumed=%d",
+						s.relayInfo.TokenId, s.relayInfo.UserId, holdID, actualQuota, s.preConsumedQuota))
+					return err
+				}
+			}
+			s.preConsumedQuota = actualQuota
+			s.tokenConsumed = actualQuota
+			s.relayInfo.FinalPreConsumedQuota = actualQuota
+			s.settled = true
+			return nil
+		}
+		_, _, released, err := model.SettleTokenQuotaHold(holdID, actualQuota, model.TokenQuotaHoldReleasedBySettle)
+		if err != nil {
+			// 资金已按 actual 结算而 hold 仍在途：扫表会把它全额退回，子 Key 少记这笔实际消费，带上金额便于对账。
+			common.SysError(fmt.Sprintf("failed to settle token quota hold: tokenId=%d userId=%d holdId=%s actual=%d preConsumed=%d",
+				s.relayInfo.TokenId, s.relayInfo.UserId, holdID, actualQuota, s.preConsumedQuota))
+			return err
+		}
+		if !released {
+			logger.LogWarn(nil, fmt.Sprintf("strict token quota cap: hold already released before settle, tokenId=%d userId=%d holdId=%s",
+				s.relayInfo.TokenId, s.relayInfo.UserId, holdID))
+		}
+		s.settled = true
+		return nil
+	}
+
 	if delta == 0 {
 		s.settled = true
 		return nil
@@ -92,6 +147,18 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	s.refunded = true
 	s.mu.Unlock()
 
+	// 受限子 Key：令牌额度由 hold 的 CAS 释放全额退回，资金来源仍照常退，二者不能只退一边。
+	holdID := ""
+	if s.relayInfo.TokenStrictQuotaCap && s.relayInfo.StrictQuotaHoldID != "" && !s.relayInfo.IsPlayground {
+		holdID = s.relayInfo.StrictQuotaHoldID
+		if _, released, err := model.ReleaseTokenQuotaHold(holdID, model.TokenQuotaHoldReleasedByRefund); err != nil {
+			common.SysError("failed to refund token quota hold: " + err.Error())
+		} else if !released {
+			logger.LogWarn(nil, fmt.Sprintf("strict token quota cap: hold already released before refund, tokenId=%d userId=%d holdId=%s",
+				s.relayInfo.TokenId, s.relayInfo.UserId, holdID))
+		}
+	}
+
 	logger.LogInfo(c, fmt.Sprintf("用户 %d 请求失败, 返还预扣费（token_quota=%s, funding=%s）",
 		s.relayInfo.UserId,
 		logger.FormatQuota(s.tokenConsumed),
@@ -102,7 +169,11 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	tokenId := s.relayInfo.TokenId
 	tokenKey := s.relayInfo.TokenKey
 	isPlayground := s.relayInfo.IsPlayground
+	// 受限子 Key 的令牌额度已经随 hold 释放退回，不再走 IncreaseTokenQuota，否则双退。
 	tokenConsumed := s.tokenConsumed
+	if holdID != "" {
+		tokenConsumed = 0
+	}
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
@@ -227,7 +298,17 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
-			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
+			// 受限子 Key 的预扣与 hold 同事务落库：回滚必须走 hold 的 CAS 释放，
+			// 只把余额加回去会留下幽灵在途，两小时后被孤儿回收再退一次。
+			if s.relayInfo.TokenStrictQuotaCap && s.relayInfo.StrictQuotaHoldID != "" {
+				if _, released, rollbackErr := model.ReleaseTokenQuotaHold(s.relayInfo.StrictQuotaHoldID, model.TokenQuotaHoldReleasedByRefund); rollbackErr != nil {
+					common.SysLog(fmt.Sprintf("error releasing token quota hold (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
+						s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
+				} else if !released {
+					common.SysLog(fmt.Sprintf("token quota hold already released before rollback (userId=%d, tokenId=%d, holdId=%s)",
+						s.relayInfo.UserId, s.relayInfo.TokenId, s.relayInfo.StrictQuotaHoldID))
+				}
+			} else if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
 			}
@@ -329,7 +410,7 @@ func (s *BillingSession) reserveToken(delta int) error {
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume {
+	if s.relayInfo.ForcePreConsume || s.relayInfo.TokenStrictQuotaCap {
 		return false
 	}
 

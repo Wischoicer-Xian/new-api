@@ -115,13 +115,14 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 }
 
 // SnapshotTaskAttribution 冻结异步任务 submit 阶段的业务归因与请求链路 ID 到 task.PrivateData。
-// 在 task.Insert 前调用；归因从请求 header 解析，链路 ID 从 gin.Context 取（此时上游
-// upstream_request_id 已写入 ctx）。供 settle/refund 复用。
+// 在 task.Insert 前调用；归因经 model.ResolveWischoicerAttribution 解析（缺企业头时要先确认
+// 付费 Key 属主，未确认则不冻结），链路 ID 从 gin.Context 取（此时上游 upstream_request_id
+// 已写入 ctx）。供 settle/refund 复用，复用时不再校验。
 func SnapshotTaskAttribution(task *model.Task, c *gin.Context) {
 	if task == nil || c == nil {
 		return
 	}
-	if attr := common.ParseWischoicerAttribution(c.Request.Header); attr != nil {
+	if attr := model.ResolveWischoicerAttribution(c); attr != nil {
 		task.PrivateData.Wischoicer = attr
 	}
 	task.PrivateData.SubmitRequestId = c.GetString(common.RequestIdKey)
@@ -328,7 +329,14 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	}
 
 	// 2. 退还令牌额度
-	taskAdjustTokenQuota(ctx, task, -quota)
+	// 受限子 Key 只走一次 hold 释放：hold 在途时由它全额退回，不叠加 taskAdjustTokenQuota。
+	switch refundStrictTaskTokenQuota(task) {
+	case strictTaskTokenSettledEarlier:
+		// 提交结果未知时 hold 已按预扣结算过，与资金侧一致；现在资金退了，子 Key 也要退。
+		taskAdjustTokenQuota(ctx, task, -quota)
+	case strictTaskTokenNotHeld:
+		taskAdjustTokenQuota(ctx, task, -quota)
+	}
 
 	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变。
 	model.UpdateUserUsedQuota(task.UserId, -quota)
@@ -351,7 +359,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		BillingStage: common.WischoicerStageRefund,
 	})
 
-	// 5. 资金退款完成后再清除持久化标记。
+	// 4. 资金退款完成后再清除持久化标记。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
 	if err := task.UpdateQuota(); err != nil {
@@ -369,11 +377,20 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		return
 	}
 	preConsumedQuota := task.Quota
+	strictCap := task.PrivateData.StrictQuotaCap
+	// 受限子 Key 已按最大可能费用全额预扣：终态只退不追，禁止把余额扣成负数。
+	if strictCap && actualQuota > preConsumedQuota {
+		logger.LogWarn(ctx, fmt.Sprintf("strict token quota cap: task %s actual %d exceeds reserve %d, tokenId=%d",
+			task.TaskID, actualQuota, preConsumedQuota, task.PrivateData.TokenId))
+		actualQuota = preConsumedQuota
+	}
 	quotaDelta := actualQuota - preConsumedQuota
 
 	if quotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(actualQuota), reason.Error()))
+		// 资金不动，但受限子 Key 的在途预占仍要在终态释放并留下这笔实际消费。
+		settleStrictTaskTokenQuota(task, actualQuota)
 		return
 	}
 
@@ -392,13 +409,18 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	}
 
 	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
+	// 受限子 Key 只走一次 hold 释放：释放时原子留下实际消费，不叠加 taskAdjustTokenQuota。
+	if !strictCap {
+		taskAdjustTokenQuota(ctx, task, quotaDelta)
+	}
 
 	task.Quota = actualQuota
 	if err := task.UpdateQuota(); err != nil {
 		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
 	}
-
+	if strictCap {
+		settleStrictTaskTokenQuota(task, actualQuota)
+	}
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量，不能再次增加请求次数。
 	model.UpdateUserUsedQuota(task.UserId, quotaDelta)
 	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
@@ -505,4 +527,117 @@ func EvaluateTaskCompletionUsage(snap *billingexpr.BillingSnapshot, facts map[st
 		err = fmt.Errorf("task completion expression produced an invalid cost")
 	}
 	return result, usage, err
+}
+
+// strictTaskTokenOutcome 是受限子 Key 在异步任务终态时子 Key 侧的处理结果。
+type strictTaskTokenOutcome int
+
+const (
+	// strictTaskTokenNotHeld 表示没有在途 hold 可释放，且调用方没有按非受限 Key 走增量扣减的义务。
+	strictTaskTokenNotHeld strictTaskTokenOutcome = iota
+	// strictTaskTokenByHold 表示本次由 hold 的 CAS 释放完成了子 Key 侧的结算。
+	strictTaskTokenByHold
+	// strictTaskTokenSettledEarlier 表示 hold 此前已按实际消费结算过（提交结果未知时按预扣结算）。
+	strictTaskTokenSettledEarlier
+	// strictTaskTokenAlreadyReturned 表示 hold 此前已由退款或孤儿回收退回、释放记录已过 7 天保留期，
+	// 或本次释放 / 查询失败；这些情形一律不能再动子 Key 余额。
+	strictTaskTokenAlreadyReturned
+)
+
+func strictTaskHoldID(task *model.Task) string {
+	if task == nil {
+		return ""
+	}
+	if holdID := task.PrivateData.PublicTaskID; holdID != "" {
+		return holdID
+	}
+	if task.TaskID != "" {
+		return task.TaskID
+	}
+	return task.PrivateData.SubmitRequestId
+}
+
+// settleStrictTaskTokenQuota 把受限子 Key 的在途预占在任务终态释放，并在同一事务里留下实际消费。
+// 是否受限只看任务提交时的快照（TaskPrivateData.StrictQuotaCap），终态不回读令牌行：
+// 回读一旦失败，受限任务就会被当成普通任务叠加增量，与 hold 的释放一起变成双退。
+// 非受限 Key 返回 strictTaskTokenNotHeld，调用方照旧走 taskAdjustTokenQuota。
+func settleStrictTaskTokenQuota(task *model.Task, actualQuota int) strictTaskTokenOutcome {
+	if task == nil || !task.PrivateData.StrictQuotaCap {
+		return strictTaskTokenNotHeld
+	}
+	holdID := strictTaskHoldID(task)
+	if holdID == "" {
+		return strictTaskTokenNotHeld
+	}
+	holdQuota, credited, released, err := model.SettleTokenQuotaHold(holdID, actualQuota, model.TokenQuotaHoldReleasedBySettle)
+	if err != nil {
+		// hold 仍在途：留给扫表或重试释放，这里绝不改用增量扣减，否则两处都会动余额。
+		logger.LogError(nil, fmt.Sprintf("failed to settle strict token quota hold task=%s holdId=%s: %s", task.TaskID, holdID, err.Error()))
+		return strictTaskTokenAlreadyReturned
+	}
+	if !released {
+		// 终态兜底会再调一次：此前已按实际消费结算过是正常重放；此前已被退款或孤儿回收退回，
+		// 则这一笔实际消费没有留在子 Key 上，需要能被排查到。
+		releasedBy, found, readErr := model.TokenQuotaHoldReleaseReason(holdID)
+		if readErr == nil && found && releasedBy != model.TokenQuotaHoldReleasedBySettle {
+			logger.LogWarn(nil, fmt.Sprintf("strict token quota hold was already returned before task settlement task=%s holdId=%s releasedBy=%s",
+				task.TaskID, holdID, releasedBy))
+		}
+		return strictTaskTokenAlreadyReturned
+	}
+	logger.LogInfo(nil, fmt.Sprintf("strict token quota hold settled task=%s holdId=%s hold=%d charged=%d refunded=%d",
+		task.TaskID, holdID, holdQuota, holdQuota-credited, credited))
+	return strictTaskTokenByHold
+}
+
+// refundStrictTaskTokenQuota 是失败 / 超时退款时的子 Key 侧处理。
+// 快照为受限且 holdId 非空时，只有「此前按预扣结算过」才允许叠加一次增量退款；
+// hold 已退回、释放记录已清理或查询失败都 fail-closed，绝不把「查不到 hold」当成普通 Key 再退一笔。
+func refundStrictTaskTokenQuota(task *model.Task) strictTaskTokenOutcome {
+	if task == nil || !task.PrivateData.StrictQuotaCap {
+		return strictTaskTokenNotHeld
+	}
+	holdID := strictTaskHoldID(task)
+	if holdID == "" {
+		return strictTaskTokenNotHeld
+	}
+	_, _, released, err := model.SettleTokenQuotaHold(holdID, 0, model.TokenQuotaHoldReleasedByRefund)
+	if err != nil {
+		logger.LogError(nil, fmt.Sprintf("failed to refund strict token quota hold task=%s holdId=%s: %s", task.TaskID, holdID, err.Error()))
+		return strictTaskTokenAlreadyReturned
+	}
+	if released {
+		return strictTaskTokenByHold
+	}
+	releasedBy, found, err := model.TokenQuotaHoldReleaseReason(holdID)
+	if err != nil {
+		logger.LogError(nil, fmt.Sprintf("failed to read strict token quota hold task=%s holdId=%s: %s", task.TaskID, holdID, err.Error()))
+		return strictTaskTokenAlreadyReturned
+	}
+	if found && releasedBy == model.TokenQuotaHoldReleasedBySettle {
+		return strictTaskTokenSettledEarlier
+	}
+	if !found {
+		// 释放记录在 7 天保留期后被清理：子 Key 已由退款 / 孤儿回收退回过，不能再按普通 Key 增发。
+		logger.LogWarn(nil, fmt.Sprintf("strict token quota hold release record is gone before task refund task=%s holdId=%s",
+			task.TaskID, holdID))
+	}
+	return strictTaskTokenAlreadyReturned
+}
+
+// SettleStrictQuotaHoldForUnknownSubmit 在提交结果未知、资金侧保留预扣等人工核对时，
+// 让受限子 Key 的 hold 按同一笔预扣结算，两侧口径一致；之后人工决定退款时再一并退回。
+func SettleStrictQuotaHoldForUnknownSubmit(relayInfo *relaycommon.RelayInfo) {
+	if relayInfo == nil || !relayInfo.TokenStrictQuotaCap || relayInfo.StrictQuotaHoldID == "" || relayInfo.Billing == nil {
+		return
+	}
+	preConsumed := relayInfo.Billing.GetPreConsumedQuota()
+	_, _, released, err := model.SettleTokenQuotaHold(relayInfo.StrictQuotaHoldID, preConsumed, model.TokenQuotaHoldReleasedBySettle)
+	if err != nil {
+		logger.LogError(nil, fmt.Sprintf("failed to settle strict token quota hold for unknown submit holdId=%s: %s", relayInfo.StrictQuotaHoldID, err.Error()))
+		return
+	}
+	if !released {
+		logger.LogWarn(nil, fmt.Sprintf("strict token quota hold is no longer active at unknown submit holdId=%s", relayInfo.StrictQuotaHoldID))
+	}
 }

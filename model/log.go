@@ -60,7 +60,7 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
+	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type;index:idx_logs_token_id_created_at,priority:2"`
 	Type              int    `json:"type" gorm:"index:idx_created_at_type"`
 	Content           string `json:"content"`
 	Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
@@ -73,7 +73,7 @@ type Log struct {
 	IsStream          bool   `json:"is_stream"`
 	ChannelId         int    `json:"channel" gorm:"index"`
 	ChannelName       string `json:"channel_name" gorm:"->"`
-	TokenId           int    `json:"token_id" gorm:"default:0;index"`
+	TokenId           int    `json:"token_id" gorm:"default:0;index;index:idx_logs_token_id_created_at,priority:1"`
 	Group             string `json:"group" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
@@ -624,7 +624,8 @@ func copyLogOtherPublicMap(other *LogOther, key string) (map[string]any, bool) {
 
 // injectWischoicerConsumeOther 把业务归因注入同步消费日志的 other。
 // 若 other 已预置 wischoicer（异步 submit 阶段快照），仅补 billing_stage；
-// 否则从请求 header 现解析。无归因时不写入，保证历史普通消耗不被误伤。
+// 否则经 ResolveWischoicerAttribution 解析：缺企业头的归因要先确认付费 Key 属主，
+// 未确认则不写入，登录 ID 不会被记成企业 ID。无归因时不写入，保证历史普通消耗不被误伤。
 func injectWischoicerConsumeOther(other *LogOther, c *gin.Context, billingStage string) *LogOther {
 	if !common.WischoicerIsValidBillingStage(billingStage) {
 		return other
@@ -640,8 +641,7 @@ func injectWischoicerConsumeOther(other *LogOther, c *gin.Context, billingStage 
 	if c == nil || c.Request == nil {
 		return other
 	}
-	attr := common.ParseWischoicerAttribution(c.Request.Header)
-	if attr != nil {
+	if attr := ResolveWischoicerAttribution(c); attr != nil {
 		other.SetPublic("wischoicer", attr.ToOtherMap(billingStage))
 	}
 	return other
