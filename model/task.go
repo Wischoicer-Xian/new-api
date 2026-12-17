@@ -155,6 +155,7 @@ type TaskPrivateData struct {
 	// CredentialAccount is the account of the plugin credential that
 	// submitted the task, which polls the task and fetches its content.
 	CredentialAccount string `json:"credential_account,omitempty"`
+	SubmitKeyDigest   string `json:"submit_key_digest,omitempty"`
 	// ChannelRevisionID references the immutable endpoint, proxy and routing
 	// snapshot. Empty means the task predates snapshots and the current
 	// channel config is used.
@@ -292,7 +293,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		// The submit presenter and report still have the in-memory result.
 		p.ResultURL = ""
 	}
-	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" && p.ChannelRevisionID == 0 &&
+	if p.Key == "" && p.SubmitKeyDigest == "" && p.UpstreamTaskID == "" && p.ResultURL == "" && p.ChannelRevisionID == 0 &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.PublicTaskID == "" && !p.StrictQuotaCap &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
@@ -334,6 +335,8 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeTaskPlugin {
 			if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
 				privateData.CredentialAccount = credential.AccountID
+			} else if platform == "apinebula-connect" && relayInfo.ApiKey != "" {
+				privateData.SubmitKeyDigest = fmt.Sprintf("%x", common.Sha256Raw([]byte(relayInfo.ApiKey)))
 			}
 			// Refer to the immutable revision instead of copying proxy
 			// credentials into every task row.
@@ -626,9 +629,24 @@ func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) 
 }
 
 func (Task *Task) InsertWithIntent(ctx context.Context, intent *TaskSubmitIntent, omitColumns ...string) error {
+	return Task.InsertWithArtifact(ctx, intent, nil, omitColumns...)
+}
+
+func (Task *Task) InsertWithArtifact(ctx context.Context, intent *TaskSubmitIntent, blob *TaskArtifactBlob, omitColumns ...string) error {
 	create := func(tx *gorm.DB) error {
-		if err := tx.Omit(omitColumns...).Create(Task).Error; err != nil || intent == nil {
+		if err := tx.Omit(omitColumns...).Create(Task).Error; err != nil {
 			return err
+		}
+		if blob != nil {
+			if blob.TaskID != Task.TaskID {
+				return fmt.Errorf("artifact task id mismatch")
+			}
+			if err := tx.Create(blob).Error; err != nil {
+				return err
+			}
+		}
+		if intent == nil {
+			return nil
 		}
 		return acceptTaskIntent(tx, intent.ID, Task.TaskID, Task.PrivateData.UpstreamTaskID)
 	}

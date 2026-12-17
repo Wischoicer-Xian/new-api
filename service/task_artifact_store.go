@@ -89,6 +89,9 @@ func SetTaskArtifactStoreForTest(store TaskArtifactStore) func() {
 	return func() { taskArtifactStore = previous }
 }
 
+// DisabledArtifactStoreForTest returns the default upstream-only backend.
+func DisabledArtifactStoreForTest() TaskArtifactStore { return &disabledArtifactStore{} }
+
 // NewDatabaseArtifactStore returns the database-backed artifact store.
 func NewDatabaseArtifactStore() TaskArtifactStore {
 	return &databaseArtifactStore{}
@@ -116,6 +119,29 @@ func (databaseArtifactStore) Resolve(task *model.Task, artifactKey string) (*Sto
 }
 
 func (databaseArtifactStore) Persist(ctx context.Context, task *model.Task, artifact types.TaskArtifact, content io.Reader) (*StoredArtifactRef, error) {
+	blob, err := prepareArtifactBlob(task.TaskID, artifact.Key, content)
+	if err != nil {
+		return nil, err
+	}
+	_, stored, err := model.CreateTaskArtifactBlob(blob)
+	if err != nil {
+		return nil, err
+	}
+	return &StoredArtifactRef{
+		Backend: system_setting.TaskArtifactStoreModeDatabase, ObjectKey: artifact.Key,
+		MimeType: stored.MimeType, Size: stored.SizeBytes,
+	}, nil
+}
+
+func PrepareInlineImage(taskID, rawURL string) (*model.TaskArtifactBlob, error) {
+	reader, ok := taskArtifactInlineData(rawURL)
+	if !ok || !GetTaskArtifactStore().Enabled() {
+		return nil, errors.New("inline images require a data URL and artifact storage")
+	}
+	return prepareArtifactBlob(taskID, "image", reader)
+}
+
+func prepareArtifactBlob(taskID, key string, content io.Reader) (*model.TaskArtifactBlob, error) {
 	body, err := io.ReadAll(io.LimitReader(content, constant.TaskArtifactMaxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read task artifact: %w", err)
@@ -131,17 +157,9 @@ func (databaseArtifactStore) Persist(ctx context.Context, task *model.Task, arti
 		return nil, err
 	}
 	digest := sha256.Sum256(body)
-	blob := &model.TaskArtifactBlob{
-		TaskID: task.TaskID, ArtifactKey: artifact.Key, MimeType: mimeType,
+	return &model.TaskArtifactBlob{
+		TaskID: taskID, ArtifactKey: key, MimeType: mimeType,
 		SizeBytes: int64(len(body)), SHA256: hex.EncodeToString(digest[:]), Content: body, CreatedAt: common.GetTimestamp(),
-	}
-	_, stored, err := model.CreateTaskArtifactBlob(blob)
-	if err != nil {
-		return nil, err
-	}
-	return &StoredArtifactRef{
-		Backend: system_setting.TaskArtifactStoreModeDatabase, ObjectKey: artifact.Key,
-		MimeType: stored.MimeType, Size: stored.SizeBytes,
 	}, nil
 }
 

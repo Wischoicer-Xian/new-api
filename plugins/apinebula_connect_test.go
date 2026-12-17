@@ -2,6 +2,7 @@ package plugins_test
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -135,7 +136,9 @@ func TestApiNebulaConnectChatImageModel(t *testing.T) {
 	assert.Equal(t, "SUCCESS", immediate["status"])
 	assert.Equal(t, imageURL, immediate["url"])
 	taskData := submitted["taskData"].(map[string]any)
-	assert.Equal(t, []any{imageURL}, taskData["images"])
+	assert.Equal(t, true, taskData["storedImage"])
+	assert.Equal(t, "chatcmpl-1", taskData["requestId"])
+	assert.NotContains(t, taskData, "images")
 
 	artifactsValue, err := plugin.Engine.Call(t.Context(), "listArtifacts", map[string]any{
 		"taskId": "task_public", "status": "SUCCESS", "action": "generate", "data": taskData,
@@ -145,7 +148,7 @@ func TestApiNebulaConnectChatImageModel(t *testing.T) {
 	require.Len(t, artifacts, 1)
 	assert.Equal(t, map[string]any{"key": "image", "type": "image"}, artifacts[0])
 	contentDescriptor := callApiNebula(t, plugin, "buildContentRequest", map[string]any{
-		"artifactKey": "image", "data": taskData, "upstreamTaskId": "chatcmpl-1",
+		"artifactKey": "image", "data": map[string]any{"images": []any{imageURL}}, "upstreamTaskId": "chatcmpl-1",
 		"clientRequest": map[string]any{"method": "GET", "headers": map[string]any{}},
 	}).(map[string]any)
 	assert.Equal(t, imageURL, contentDescriptor["url"])
@@ -157,6 +160,39 @@ func TestApiNebulaConnectChatImageModel(t *testing.T) {
 		}}},
 	})
 	require.Error(t, noImage)
+	_, mismatch := plugin.Engine.Call(t.Context(), "parseSubmitResponse", submitContext, map[string]any{
+		"body": map[string]any{"model": "wrong-model", "choices": []any{map[string]any{
+			"message": map[string]any{"content": imageURL},
+		}}},
+	})
+	require.Error(t, mismatch)
+	uppercase := "DATA:IMAGE/JPEG;BASE64," + imageURL[strings.Index(imageURL, ",")+1:]
+	normalized := callApiNebula(t, plugin, "parseSubmitResponse", submitContext, map[string]any{
+		"body": map[string]any{"id": "chatcmpl-1", "model": "gemini-nano-banana-3", "choices": []any{map[string]any{
+			"message": map[string]any{"content": uppercase},
+		}}},
+	}).(map[string]any)
+	assert.Equal(t, imageURL, normalized["immediate"].(map[string]any)["url"])
+	for _, content := range []any{
+		"![one](" + imageURL + ") ![two](" + imageURL + ")",
+		[]any{map[string]any{"image_url": imageURL}, map[string]any{"image_url": imageURL}},
+	} {
+		_, multiple := plugin.Engine.Call(t.Context(), "parseSubmitResponse", submitContext, map[string]any{
+			"body": map[string]any{"id": "chatcmpl-1", "model": "gemini-nano-banana-3", "choices": []any{map[string]any{
+				"message": map[string]any{"content": content},
+			}}},
+		})
+		require.Error(t, multiple)
+	}
+
+	baseContext["upstreamModel"] = "channel-specific"
+	_, denied := plugin.Engine.Call(t.Context(), "buildSubmitRequest", baseContext)
+	require.Error(t, denied)
+	baseContext["config"] = map[string]any{"chat_image_models": "another, channel-specific"}
+	baseContext["apiKey"] = "second-key"
+	second := callApiNebula(t, plugin, "buildSubmitRequest", baseContext).(map[string]any)
+	assert.Equal(t, "channel-specific", second["body"].(map[string]any)["model"])
+	assert.Equal(t, "Bearer second-key", second["headers"].(map[string]any)["Authorization"])
 
 	customHost := apiNebulaRequestContext("generate")
 	customHost["upstreamModel"] = "gemini-nano-banana-3"
