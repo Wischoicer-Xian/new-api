@@ -3,7 +3,6 @@ package controller
 import (
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -17,11 +16,12 @@ import (
 
 // wisImageModel describes one ready image model of the current user's groups.
 type wisImageModel struct {
-	ID                  string   `json:"id"`
-	PluginKey           string   `json:"plugin_key"`
-	SupportedOperations []string `json:"supported_operations"`
-	SupportsAspectRatio bool     `json:"supports_aspect_ratio"`
-	DefaultSize         string   `json:"default_size,omitempty"`
+	ID                    string   `json:"id"`
+	PluginKey             string   `json:"plugin_key"`
+	SupportedOperations   []string `json:"supported_operations"`
+	SupportsAspectRatio   bool     `json:"supports_aspect_ratio"`
+	SupportedAspectRatios []string `json:"supported_aspect_ratios,omitempty"`
+	DefaultSize           string   `json:"default_size,omitempty"`
 }
 
 // ListWisImageModels is GET /v1/tasks/image-models. Only models whose enabled
@@ -48,24 +48,22 @@ func ListWisImageModels(c *gin.Context) {
 			continue
 		}
 		owner, ok := generation.GetByModel(name)
-		if !ok || !owner.Meta.HasTaskPart() || !common.IsImageGenerationModel(name) {
+		// Capabilities come from the plugin's declaration, never from a model
+		// name suffix; a plugin without the declaration is not ready here.
+		if !ok || !owner.Meta.HasTaskPart() || !common.IsImageGenerationModel(name) || owner.Meta.ImageCapabilities == nil {
 			continue
 		}
 		if !wisTaskPriceReady(owner, name) {
 			continue
 		}
-		entry := wisImageModel{
+		capabilities := owner.Meta.ImageCapabilities
+		entries = append(entries, wisImageModel{
 			ID: name, PluginKey: owner.Meta.Key,
-			SupportedOperations: []string{"generate", "edit"},
-			SupportsAspectRatio: true,
-		}
-		switch {
-		case strings.HasSuffix(name, "-flare"), strings.HasSuffix(name, "-sunburst"):
-			entry.DefaultSize = "3840x2160"
-		case strings.HasPrefix(name, "gpt-image-"):
-			entry.DefaultSize = "1024x1024"
-		}
-		entries = append(entries, entry)
+			SupportedOperations:   slices.Clone(capabilities.Operations),
+			SupportsAspectRatio:   len(capabilities.AspectRatios) > 0,
+			SupportedAspectRatios: slices.Clone(capabilities.AspectRatios),
+			DefaultSize:           capabilities.DefaultSize,
+		})
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": entries})
 }

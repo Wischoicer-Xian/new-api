@@ -54,6 +54,10 @@ type RequestDescriptor struct {
 	// artifact's bytes are a base64 string at that path of the JSON reply.
 	ContentPath []any  `json:"contentPath"`
 	MimeType    string `json:"mimeType"`
+	// WisSubmitImage marks a submission whose reply carries a finished inline
+	// image. The host uses it to relax the reply cap and require artifact
+	// storage only for that submission.
+	WisSubmitImage bool `json:"wisSubmitImage,omitempty"`
 	// BodyText is the body as JSON.stringify wrote it, for a plugin that
 	// preserves JSON order: the upstream gets the members in that order.
 	BodyText json.RawMessage `json:"-"`
@@ -75,8 +79,9 @@ type orderedRequestDescriptor struct {
 	BodyType       string            `json:"bodyType"`
 	Parts          []RequestPart     `json:"parts"`
 
-	ContentPath []any  `json:"contentPath"`
-	MimeType    string `json:"mimeType"`
+	ContentPath    []any  `json:"contentPath"`
+	MimeType       string `json:"mimeType"`
+	WisSubmitImage bool   `json:"wisSubmitImage,omitempty"`
 }
 
 // RequestPart is one part of a multipart request descriptor.
@@ -104,7 +109,7 @@ func (p *LoadedPlugin) CallRequestDescriptor(ctx context.Context, hook string, a
 		ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
 		Credentialless: ordered.Credentialless, Action: ordered.Action, Model: ordered.Model,
 		RewriteModel: ordered.RewriteModel, BodyType: ordered.BodyType, Parts: ordered.Parts,
-		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType,
+		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType, WisSubmitImage: ordered.WisSubmitImage,
 	}
 	switch {
 	case len(ordered.Body) == 0 || string(ordered.Body) == "null":
@@ -590,4 +595,13 @@ func (p *LoadedPlugin) callDecode(ctx context.Context, admissionTimeout time.Dur
 	value, text, err := p.Engine.CallPathWithMemberJSON(ctx, admissionTimeout, p.Meta.JSONTextMember("requestBody"), exportName, members, request)
 	result, _ := value.(map[string]any)
 	return DecodedRequest{Value: value, Result: result, RequestBodyText: text}, err
+}
+
+// SubmitDescriptorClaims reports whether the submit descriptor declares a
+// boolean host marker at its top level. It never inspects the request body.
+func SubmitDescriptorClaims(descriptor RequestDescriptor, name string) bool {
+	if name != "wisSubmitImage" {
+		return false
+	}
+	return descriptor.WisSubmitImage
 }

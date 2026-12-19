@@ -8,7 +8,6 @@ export const meta = {
   },
   version: "2.0.0",
   author: { name: "Wischoicer" },
-  requiredCapabilities: ["immediate-image@1"],
   baseUrl: "https://apinebula.cc",
   // Provider channels may fetch models and relay synchronous images from the
   // image host; task submissions use the channel's own base URL.
@@ -25,7 +24,7 @@ export const meta = {
     { incoming_path: "/v1/models", upstream_path: "/v1/models" },
     { incoming_path: "/v1/images/generations", upstream_path: "/v1/images/generations", pass_through_body_enabled: true },
     { incoming_path: "/v1/images/edits", upstream_path: "/v1/images/edits", pass_through_body_enabled: true },
-    { incoming_path: "/v1beta/models/:modelAction", upstream_path: "/v1beta/models/:modelAction", pass_through_body_enabled: true },
+    { incoming_path: "/v1beta/models/{model}:generateContent", upstream_path: "/v1beta/models/{model}:generateContent", pass_through_body_enabled: true },
   ],
   usageSchema: {
     image_count: {
@@ -42,6 +41,11 @@ export const meta = {
       },
       description: { en: "Image operation", zh: "图片操作" },
     },
+  },
+  imageCapabilities: {
+    supported_operations: ["generate", "edit"],
+    supported_aspect_ratios: ["1:1", "3:2", "2:3", "16:9", "9:16", "4:3", "3:4"],
+    default_size: "1024x1024",
   },
   usageExamples: [
     { label: "generate one image", facts: { image_count: 1, operation: "generate" } },
@@ -108,42 +112,49 @@ function validateRequest(body) {
   return { operation: operation, prompt: trimmed(body.prompt), quality: quality, aspect: aspect, size: size };
 }
 
-// Edit inputs arrive either as uploaded file placeholders, data URLs or plain
-// URL strings. Gemini's native endpoint only accepts inlineData base64 parts.
-function editImages(body, gemini) {
-  if (body.images === undefined) return [];
+// Edit inputs arrive as requestBody.images entries and multipart files in
+// ctx.files. A FileReference.ref is request_file:<field>[#<index>]; the host
+// replaces that placeholder with the file bytes. A dataUrl entry carries the
+// same bytes inline for callers that do not upload a file part.
+function editImages(body, ctx, gemini) {
+  if (body.images === undefined && (!Array.isArray(ctx.files) || ctx.files.length === 0)) return [];
   if (body.operation !== "edit") throw new Error("images are only supported for edit");
-  if (!Array.isArray(body.images) || body.images.length < 1 || body.images.length > 8) {
-    throw new Error("images must contain between 1 and 8 entries");
+  const entries = [];
+  if (body.images !== undefined) {
+    if (!Array.isArray(body.images) || body.images.length < 1 || body.images.length > 8) {
+      throw new Error("images must contain between 1 and 8 entries");
+    }
+    for (const entry of body.images) {
+      const item = objectValue(entry);
+      const value = trimmed(item.dataUrl) || trimmed(item.image_url) || trimmed(item.url) || (typeof entry === "string" ? trimmed(entry) : "");
+      entries.push({ ref: trimmed(item.__fileRef), mimeType: trimmed(item.mimeType), value: value, imageUrl: trimmed(item.image_url) || trimmed(item.url) });
+    }
   }
-  return body.images.map(function (entry) {
-    const item = objectValue(entry);
-    if (item.__fileRef !== undefined) {
-      const ref = trimmed(item.__fileRef);
-      if (!/^request_file:[^\s]+$/.test(ref)) throw new Error("images entry has an invalid file reference");
-      const placeholder = { __fileRef: ref, encoding: "dataUrl", maxBytes: 20 << 20 };
-      if (trimmed(item.mimeType)) placeholder.mimeType = trimmed(item.mimeType);
-      return placeholder;
-    }
-    const url = trimmed(item.image_url) || trimmed(item.url) || (typeof entry === "string" ? trimmed(entry) : "");
-    if (!url) throw new Error("every images entry requires an image");
+  const files = Array.isArray(ctx.files) ? ctx.files : [];
+  for (const file of files) {
+    const ref = trimmed(objectValue(file).ref);
+    const match = /^request_file:images(?:#\d+)?$/.exec(ref);
+    if (!match) continue;
+    entries.push({ ref: ref, mimeType: trimmed(objectValue(file).mimeType), value: "", imageUrl: "" });
+  }
+  if (entries.length < 1 || entries.length > 8) throw new Error("images must contain between 1 and 8 entries");
+  return entries.map(function (entry) {
     if (gemini) {
-      const match = /^data:image\/[a-z0-9.+-]+;base64,/i.exec(url);
-      if (!match) throw new Error("Gemini edits require inline image data");
-      return { mimeType: url.slice(5, match[0].indexOf(";")).toLowerCase(), data: url.slice(match[0].length).replace(/\s/g, "") };
+      const match = /^data:image\/[a-z0-9.+-]+;base64,/i.exec(entry.value);
+      if (entry.ref) return { mimeType: entry.mimeType || "image/png", placeholder: { __fileRef: entry.ref, encoding: "base64", maxBytes: 20 << 20 } };
+      if (!match) throw new Error("Gemini edits require inline image data or an uploaded file");
+      return { mimeType: entry.value.slice(5, match[0].indexOf(";")).toLowerCase(), data: entry.value.slice(match[0].length).replace(/\s/g, "") };
     }
-    if (!/^https?:\/\/\S+$/i.test(url)) throw new Error("images entry must be a valid http or https URL");
-    return { url: url };
+    if (entry.ref) return { placeholder: { __fileRef: entry.ref, encoding: "dataUrl", mimeType: entry.mimeType || "image/png", maxBytes: 20 << 20 } };
+    if (!/^https?:\/\/\S+$/i.test(entry.value)) throw new Error("images entry must be a valid http or https URL");
+    return { url: entry.value };
   });
 }
 
 function geminiOutboundBody(request, images) {
   const content = [{ text: request.prompt }];
   for (const image of images) {
-    const data = image.__fileRef
-      ? { __fileRef: image.__fileRef, encoding: "dataUrl", mimeType: image.mimeType || "image/png", maxBytes: 20 << 20 }
-      : image.data;
-    content.push({ inlineData: { mimeType: image.mimeType || "image/png", data: data } });
+    content.push({ inlineData: { mimeType: image.mimeType || "image/png", data: image.placeholder || image.data } });
   }
   const imageConfig = { imageSize: request.quality === "high" ? "2K" : "1K" };
   if (request.aspect) imageConfig.aspectRatio = ASPECT_RATIOS[request.aspect];
@@ -163,7 +174,7 @@ function asyncOutboundBody(request, model, images) {
   if (request.quality && !isFourK(model)) body.quality = request.quality;
   if (images.length) {
     body.images = images.map(function (image) {
-      return { image_url: image.__fileRef || image.url };
+      return { image_url: image.placeholder || image.url };
     });
   }
   return body;
@@ -175,7 +186,7 @@ function outboundBody(ctx) {
   const model = upstreamModelName(ctx);
   if (!model) throw new Error("upstream model mapping is required");
   const gemini = isGemini(model);
-  const images = editImages(body, gemini);
+  const images = editImages(body, ctx, gemini);
   if (request.operation === "edit" && !images.length) throw new Error("images are required for edit");
   const vendorPath = gemini
     ? "/v1beta/models/" + encodeURIComponent(model) + ":generateContent"
@@ -223,13 +234,15 @@ export function buildSubmitRequest(ctx) {
   const body = objectValue(ctx.requestBody);
   if (!ctx.model || body.model !== ctx.model) throw new Error("request model does not match the pinned model");
   const outbound = outboundBody(ctx);
-  return {
+  const descriptor = {
     url: outbound.url,
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
     body: outbound.body,
     action: outbound.operation,
   };
+  if (outbound.gemini) descriptor.wisSubmitImage = true;
+  return descriptor;
 }
 
 export function parseSubmitResponse(ctx, response) {

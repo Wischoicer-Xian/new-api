@@ -196,6 +196,34 @@ func TestWisAutoSubmitRejectsUnknownModel(t *testing.T) {
 }
 
 // TestWisImageModelsFiltersUnpricedModels checks the readiness endpoint.
+// TestWisImageModelsOnlyDeclaresPluginCapabilities guards the readiness
+// endpoint against publishing constant capabilities for another task plugin.
+func TestWisImageModelsOnlyDeclaresPluginCapabilities(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	plugin := registerWisImagePlugin(t)
+	database := swapNativeTestDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"wan2.6-image":0.03}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "ali", Key: "sk-ali",
+		Status: common.ChannelStatusEnabled, Models: "wan2.6-image", Group: "default"}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "alibaba"})
+	require.NoError(t, database.Create(&channel).Error)
+	require.NoError(t, database.Create(&model.Ability{Group: "default", Model: "wan2.6-image", ChannelId: channel.Id, Enabled: true}).Error)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/tasks/image-models", nil)
+	common.SetContextKey(c, constant.ContextKeyUserId, 7)
+	common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+	ListWisImageModels(c)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Empty(t, gjson.Get(recorder.Body.String(), "data").Array(), recorder.Body.String())
+	assert.Equal(t, plugin.Meta.ImageCapabilities.Operations, []string{"generate", "edit"})
+}
+
 func TestWisImageModelsFiltersUnpricedModels(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	plugin := registerWisImagePlugin(t)
@@ -236,13 +264,14 @@ func TestWisImageModelsFiltersUnpricedModels(t *testing.T) {
 		gjson.Get(body, "data.0.supported_operations.0").Str, gjson.Get(body, "data.0.supported_operations.1").Str,
 	})
 	assert.True(t, gjson.Get(body, "data.0.supports_aspect_ratio").Bool())
+	assert.Equal(t, "1024x1024", gjson.Get(body, "data.0.default_size").Str)
 	assert.Equal(t, "1024x1024", gjson.Get(body, "data.1.default_size").Str)
-	assert.Empty(t, gjson.Get(body, "data.0.default_size").Str)
+	assert.Equal(t, 7, len(gjson.Get(body, "data.0.supported_aspect_ratios").Array()))
 	assert.Equal(t, plugin.Meta.Key, gjson.Get(body, "data.1.plugin_key").Str)
 }
 
-// TestWisImmediateImageArtifactIsAtomicallyStored checks that any task plugin
-// declaring immediate-image@1 gets the same large inline artifact write.
+// TestWisImmediateImageArtifactIsAtomicallyStored checks that a submit
+// descriptor declaring an inline image result gets the atomic artifact write.
 func TestWisImmediateImageArtifactIsAtomicallyStored(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()

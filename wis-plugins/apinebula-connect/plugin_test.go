@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/pluginkit"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -64,12 +65,18 @@ func TestPluginManifestAndRelayRoutes(t *testing.T) {
 	assert.NotContains(t, plugin.Meta.Models, "apinebula-gpt-image-2")
 	assert.NotContains(t, plugin.Meta.Models, "apinebula-gpt-image-2.6")
 	assert.Contains(t, plugin.Meta.Models, "gpt-image-2.6")
-	assert.True(t, plugin.Meta.HasImmediateImageCapability())
+	require.NotNil(t, plugin.Meta.ImageCapabilities)
+	assert.Equal(t, []string{"generate", "edit"}, plugin.Meta.ImageCapabilities.Operations)
 	paths := make([]string, 0, len(plugin.Meta.Relay))
 	for _, route := range plugin.Meta.Relay {
 		paths = append(paths, route.IncomingPath)
 	}
-	assert.Equal(t, []string{"/v1/models", "/v1/images/generations", "/v1/images/edits", "/v1beta/models/:modelAction"}, paths)
+	assert.Equal(t, []string{"/v1/models", "/v1/images/generations", "/v1/images/edits", "/v1beta/models/{model}:generateContent"}, paths)
+	config := dto.AdvancedCustomConfig{Routes: plugin.Meta.Relay}
+	for _, path := range []string{"/v1beta/models/gemini-3.1-flash-image:generateContent", "/v1beta/models/gemini-3.1-flash-image:streamGenerateContent"} {
+		_, found := config.MatchPath(path)
+		assert.True(t, found, path)
+	}
 	require.NoError(t, pluginkit.ValidateV1Meta(plugin.Meta))
 }
 
@@ -149,30 +156,28 @@ func TestGeminiNativeSubmitAndImmediateArtifact(t *testing.T) {
 	}))
 }
 
-func TestGeminiEditAcceptsFileRefAndDataURLAsInlineData(t *testing.T) {
+func TestGeminiEditAcceptsFileReferencesAndInlineData(t *testing.T) {
 	plugin := loadPlugin(t)
-	for _, input := range []any{
-		map[string]any{"__fileRef": "request_file:input_reference"},
-		"data:image/png;base64,aGVsbG8=",
-		map[string]any{"image_url": "data:image/jpeg;base64,aGVsbG8="},
-	} {
-		ctx := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
-			"operation": "edit", "prompt": "change", "images": []any{input},
-		})
-		result := descriptor(t, plugin, ctx)
-		parts := asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
-		inline := asMap(t, asMap(t, parts[1])["inlineData"])
-		if value, ok := inline["data"].(string); ok && value == "request_file:input_reference" {
-			assert.Fail(t, "file placeholder must be encoded as dataUrl, never sent as raw data")
-		} else if ref, ok := inline["data"].(map[string]any); ok {
-			assert.Equal(t, "request_file:input_reference", ref["__fileRef"])
-			assert.Equal(t, "dataUrl", ref["encoding"])
-		} else {
-			assert.Equal(t, "aGVsbG8=", inline["data"])
-		}
-		usage := asMap(t, call(t, plugin, "extractUsage", ctx))
-		assert.Equal(t, "edit", usage["operation"])
-	}
+	entry := map[string]any{"image_url": "https://oss.example/a.png", "dataUrl": "data:image/png;base64,aGVsbG8=", "__fileRef": "ref_0"}
+	ctx := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
+		"operation": "edit", "prompt": "change", "images": []any{entry},
+	})
+	ctx["files"] = []any{map[string]any{"ref": "request_file:images", "field": "images", "filename": "ref_0.png", "mimeType": "image/png", "size": 5}}
+	result := descriptor(t, plugin, ctx)
+	parts := asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
+	require.Len(t, parts, 3)
+	first := asMap(t, asMap(t, parts[1])["inlineData"])
+	assert.Equal(t, "image/png", first["mimeType"])
+	assert.Equal(t, map[string]any{"__fileRef": "ref_0", "encoding": "base64", "maxBytes": int64(20 << 20)}, first["data"])
+	second := asMap(t, asMap(t, parts[2])["inlineData"])
+	assert.Equal(t, "image/png", second["mimeType"])
+	assert.Equal(t, map[string]any{"__fileRef": "request_file:images", "encoding": "base64", "maxBytes": int64(20 << 20)}, second["data"])
+	inlineOnly := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
+		"operation": "edit", "prompt": "change", "images": []any{map[string]any{"image_url": "https://oss.example/a.png", "dataUrl": "data:image/png;base64,aGVsbG8="}},
+	})
+	result = descriptor(t, plugin, inlineOnly)
+	parts = asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
+	assert.Equal(t, "aGVsbG8=", asMap(t, asMap(t, parts[1])["inlineData"])["data"])
 }
 
 func TestRejectsInvalidRequests(t *testing.T) {
@@ -211,5 +216,5 @@ func TestBuildQueryAndArtifactLocators(t *testing.T) {
 	assert.Equal(t, true, content["credentialless"])
 	encoded, err := json.Marshal(plugin.Meta.Relay)
 	require.NoError(t, err)
-	assert.Contains(t, string(encoded), "/v1beta/models/:modelAction")
+	assert.Contains(t, string(encoded), "/v1beta/models/{model}:generateContent")
 }

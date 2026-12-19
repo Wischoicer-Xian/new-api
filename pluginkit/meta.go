@@ -100,6 +100,7 @@ type Meta struct {
 	Routes               []Route                     `json:"routes"`
 	Protocols            []ProtocolClaim             `json:"protocols"`
 	UsageSchema          map[string]UsageFieldSchema `json:"usageSchema,omitempty"`
+	ImageCapabilities    *ImageCapabilities          `json:"imageCapabilities,omitempty"`
 	UsageExamples        []UsageExample              `json:"usageExamples,omitempty"`
 	UsageProfiles        []UsageProfile              `json:"usageProfiles,omitempty"`
 	Auth                 AuthMeta                    `json:"auth"`
@@ -394,13 +395,6 @@ func (m Meta) PreservesJSONOrder() bool {
 	return slices.Contains(m.RequiredCapabilities, CapabilityJSONOrder)
 }
 
-// HasImmediateImageCapability reports whether a task plugin may return a
-// finished image as an immediate data URL. The host then relaxes the submit
-// reply limit, requires artifact storage and atomically persists the blob.
-func (m Meta) HasImmediateImageCapability() bool {
-	return slices.Contains(m.RequiredCapabilities, CapabilityImmediateImage)
-}
-
 // JSONTextMember names the member of a hook result (a decoded requestBody, a
 // request descriptor's body) that the host also takes as JSON text, for a
 // plugin that preserves JSON order; it is empty for other plugins.
@@ -480,6 +474,16 @@ type UsageFieldSchema struct {
 	Enum        []string                 `json:"enum,omitempty"`
 	Description LocalizedText            `json:"description,omitempty"`
 	EnumLabels  map[string]LocalizedText `json:"enumLabels,omitempty"`
+}
+
+// ImageCapabilities declares the image operations, aspect ratios and default
+// size a task plugin serves. An uploaded plugin's capabilities reach the host
+// through its meta, so readiness endpoints never guess from a model name.
+type ImageCapabilities struct {
+	Operations         []string `json:"supported_operations,omitempty"`
+	AspectRatios       []string `json:"supported_aspect_ratios,omitempty"`
+	DefaultSize        string   `json:"default_size,omitempty"`
+	DefaultAspectRatio string   `json:"default_aspect_ratio,omitempty"`
 }
 
 type LoadedPlugin struct {
@@ -781,7 +785,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 }
 
 // A provider without a task part may declare routes only for reads.
-var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "auth", "channelTypes", "upstreams"}
+var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "channelTypes", "upstreams"}
 
 // ProviderHooks are the optional credential, relay and channel exports of a
 // plugin.
@@ -877,6 +881,12 @@ func cloneMeta(meta Meta) Meta {
 		profile.Schema = CloneUsageSchema(profile.Schema)
 		profile.Examples = CloneUsageExamples(profile.Examples)
 	}
+	if meta.ImageCapabilities != nil {
+		capabilities := *meta.ImageCapabilities
+		capabilities.Operations = slices.Clone(capabilities.Operations)
+		capabilities.AspectRatios = slices.Clone(capabilities.AspectRatios)
+		meta.ImageCapabilities = &capabilities
+	}
 	meta.Relay = cloneRelayRoutes(meta.Relay)
 	meta.RelayDefaultOff = slices.Clone(meta.RelayDefaultOff)
 	meta.transformHooks = slices.Clone(meta.transformHooks)
@@ -945,7 +955,7 @@ func (e *UnknownMetaFieldError) Error() string {
 var metaFields = []string{
 	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
 	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
-	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "auth", "relay", "configSchema", "optional",
+	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "relay", "configSchema", "optional",
 	"scope", "samples", "channelConfig", "keyHint",
 }
 
@@ -1083,6 +1093,12 @@ func decodeMeta(value any) (Meta, error) {
 			return Meta{}, err
 		}
 	}
+	if capabilities, exists := object["imageCapabilities"]; exists {
+		meta.ImageCapabilities, err = decodeImageCapabilities(capabilities)
+		if err != nil {
+			return Meta{}, err
+		}
+	}
 	if usageExamples, exists := object["usageExamples"]; exists {
 		meta.UsageExamples, err = decodeUsageExamples(usageExamples)
 		if err != nil {
@@ -1167,9 +1183,6 @@ func normalizeV1Meta(meta *Meta) error {
 		}
 		if name == CapabilitySubmitSSEDelta && !slices.Contains(meta.SubmitResponseTypes, "sse") {
 			return fmt.Errorf("%s requires submitResponseTypes to include sse", name)
-		}
-		if name == CapabilityImmediateImage && meta.noTaskPart {
-			return fmt.Errorf("%s requires a task part", name)
 		}
 		seenCapabilities[name] = true
 	}
@@ -2282,4 +2295,45 @@ func strictStringSlice(object map[string]any, name string) ([]string, error) {
 		result = append(result, text)
 	}
 	return result, nil
+}
+
+// decodeImageCapabilities reads the display-only capability declaration a
+// task plugin publishes for its image models.
+func decodeImageCapabilities(value any) (*ImageCapabilities, error) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("plugin meta imageCapabilities must be an object")
+	}
+	for field := range object {
+		if !slices.Contains([]string{"supported_operations", "supported_aspect_ratios", "default_size", "default_aspect_ratio"}, field) {
+			return nil, fmt.Errorf("plugin meta imageCapabilities has unknown field %q", field)
+		}
+	}
+	capabilities := &ImageCapabilities{}
+	var err error
+	if _, exists := object["supported_operations"]; exists {
+		if capabilities.Operations, err = strictStringSlice(object, "supported_operations"); err != nil {
+			return nil, err
+		}
+	}
+	if _, exists := object["supported_aspect_ratios"]; exists {
+		if capabilities.AspectRatios, err = strictStringSlice(object, "supported_aspect_ratios"); err != nil {
+			return nil, err
+		}
+	}
+	if capabilities.DefaultSize, err = stringMetaField(object, "default_size"); err != nil {
+		return nil, err
+	}
+	if capabilities.DefaultAspectRatio, err = stringMetaField(object, "default_aspect_ratio"); err != nil {
+		return nil, err
+	}
+	if len(capabilities.Operations) == 0 {
+		return nil, fmt.Errorf("plugin meta imageCapabilities supported_operations must not be empty")
+	}
+	for _, operation := range capabilities.Operations {
+		if operation != "generate" && operation != "edit" {
+			return nil, fmt.Errorf("plugin meta imageCapabilities has unsupported operation %q", operation)
+		}
+	}
+	return capabilities, nil
 }

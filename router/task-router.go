@@ -17,7 +17,7 @@ func SetTaskRouter(router *gin.Engine) {
 	{
 		taskSubmitRouter.POST("/:key", middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), controller.RelayTask)
 		// WIS-ONLY: resolve the plugin from the model, then run the same chain.
-		taskSubmitRouter.POST("/_auto", controller.ResolveAutoTaskPluginKey(), middleware.PrepareTaskPluginSubmit(), controller.RelayTask)
+		taskSubmitRouter.POST("/_auto", controller.ResolveAutoTaskPluginKey(), middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), controller.RelayTask)
 	}
 
 	taskReadRouter := router.Group("/v1/tasks")

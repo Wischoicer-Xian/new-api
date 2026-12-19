@@ -531,14 +531,14 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("unexpected SSE response for a JSON submission"), "plugin_submit_response_invalid", http.StatusBadGateway)
 	}
 	replyLimit := submitReplyLimit(c)
-	if a.plugin.Meta.HasImmediateImageCapability() {
-		// A plugin declaring immediate-image@1 may answer with a multi-megabyte
-		// inline data URL. Bound the reply to the artifact cap so its bytes
-		// survive the atomic task/blob write.
+	// A synchronous image submission can answer with a multi-megabyte inline
+	// data URL. Relax the reply cap only when the plugin declared that the
+	// submission itself is a synchronous image request.
+	if a.submit != nil && pluginruntime.SubmitDescriptorClaims(*a.submit, "wisSubmitImage") {
 		replyLimit = min(maxInlineFileBytes(), 36<<20)
-	}
-	if a.plugin.Meta.HasImmediateImageCapability() && !service.GetTaskArtifactStore().Enabled() {
-		return nil, service.TaskErrorWrapperLocal(errors.New("synchronous image models require task artifact storage"), "plugin_request_invalid", http.StatusBadGateway)
+		if !service.GetTaskArtifactStore().Enabled() {
+			return nil, service.TaskErrorWrapperLocal(errors.New("synchronous image models require task artifact storage"), "plugin_request_invalid", http.StatusBadGateway)
+		}
 	}
 	if eventStream {
 		// Every failure after accepting this stream is non-retryable: the
@@ -1527,7 +1527,7 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		logger.LogDebug(c, "task_plugin subsystem=adaptor event=build_submit_failed plugin=%q stage=validate_url reason=url_not_allowed", a.plugin.Meta.Key)
 		return nil, err
 	}
-	if a.plugin.Meta.HasImmediateImageCapability() && !service.GetTaskArtifactStore().Enabled() {
+	if pluginruntime.SubmitDescriptorClaims(descriptor, "wisSubmitImage") && !service.GetTaskArtifactStore().Enabled() {
 		return nil, errors.New("synchronous image models require task artifact storage")
 	}
 	if descriptor.Action != "" {
