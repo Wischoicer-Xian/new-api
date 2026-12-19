@@ -2110,6 +2110,9 @@ func TestServeTaskPluginImageProtocolDisconnectDuringSubmissionKeepsDurableSettl
 	image := "data:image/png;base64," + strings.Repeat("QUFB", (1<<18)+1)
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, true, &events)
+	require.NoError(t, database.AutoMigrate(&model.TaskArtifactBlob{}))
+	restoreStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	t.Cleanup(restoreStore)
 	previousLogConsumeEnabled := common.LogConsumeEnabled
 	common.LogConsumeEnabled = false
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })

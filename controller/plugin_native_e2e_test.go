@@ -673,6 +673,7 @@ export function ingress(ctx, req) {
 func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()
+	plugin := registerWisImagePlugin(t)
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
@@ -682,7 +683,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
 	// One image costs 0.02 USD, i.e. 10,000 quota units at QuotaPerUnit=500000.
 	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
-		"plugin_billing_expr": `{"apinebula-connect::apinebula-gpt-image-2":"0.02"}`,
+		"plugin_billing_expr": fmt.Sprintf(`{%q:"0.02"}`, billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gpt-image-2.6")),
 	})
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
@@ -711,7 +712,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 				Prompt string `json:"prompt"`
 			}
 			require.NoError(t, common.DecodeJson(r.Body, &body))
-			assert.Equal(t, "gpt-image-2", body.Model)
+			assert.Equal(t, "gpt-image-2.6", body.Model)
 			_, _ = io.WriteString(w, `{"task_id":"apinebula-private-1","status":"queued"}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/image-tasks/apinebula-private-1":
 			queryCalls.Add(1)
@@ -725,11 +726,11 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	defer upstream.Close()
 
 	channel := model.Channel{
-		Type: constant.ChannelTypeTaskPlugin, Name: "apinebula-connect", Key: "sk-test\nsk-spare",
+		Type: constant.ChannelTypeTaskPlugin, Name: plugin.Meta.Key, Key: "sk-test\nsk-spare",
 		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling},
-		BaseURL:     &upstream.URL, Status: common.ChannelStatusEnabled, Models: "apinebula-gpt-image-2", Group: "default",
+		BaseURL:     &upstream.URL, Status: common.ChannelStatusEnabled, Models: "gpt-image-2.6", Group: "default",
 	}
-	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "apinebula-connect"})
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: plugin.Meta.Key})
 	require.NoError(t, database.Create(&channel).Error)
 	restoreArtifactStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
 	t.Cleanup(restoreArtifactStore)
@@ -749,9 +750,9 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 
 	submitRecorder := httptest.NewRecorder()
 	submitContext, _ := gin.CreateTestContext(submitRecorder)
-	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/apinebula-connect", strings.NewReader(`{"model":"apinebula-gpt-image-2","operation":"generate","prompt":"a quiet mountain lake"}`))
+	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/"+plugin.Meta.Key+"", strings.NewReader(`{"model":"gpt-image-2.6","operation":"generate","prompt":"a quiet mountain lake"}`))
 	submitContext.Request.Header.Set("Content-Type", "application/json")
-	submitContext.Params = gin.Params{{Key: "key", Value: "apinebula-connect"}}
+	submitContext.Params = gin.Params{{Key: "key", Value: plugin.Meta.Key}}
 	common.SetContextKey(submitContext, constant.ContextKeyUserId, 7)
 	common.SetContextKey(submitContext, constant.ContextKeyUserGroup, "default")
 	common.SetContextKey(submitContext, constant.ContextKeyUsingGroup, "default")
@@ -759,13 +760,13 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	common.SetContextKey(submitContext, constant.ContextKeyUserQuota, 1_000_000)
 	middleware.PrepareTaskPluginSubmit()(submitContext)
 	require.False(t, submitContext.IsAborted(), submitRecorder.Body.String())
-	require.Equal(t, "apinebula-connect", submitContext.GetString("expected_task_plugin_key"))
-	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "apinebula-gpt-image-2"))
+	require.Equal(t, plugin.Meta.Key, submitContext.GetString("expected_task_plugin_key"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "gpt-image-2.6"))
 
 	billing := &reservingBilling{nativeRouteBilling{userID: 7}}
 	relayInfo := &relaycommon.RelayInfo{
 		UserId: 7, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
-		OriginModelName: "apinebula-gpt-image-2", Billing: billing,
+		OriginModelName: "gpt-image-2.6", Billing: billing,
 		TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: submitContext.GetString("task_action"), PublicTaskID: "task_apinebula_public", LockedChannel: &channel},
 	}
 	outcome, taskErr := executeTaskSubmissionWith(submitContext, relayInfo, relay.RelayTaskSubmit)
@@ -781,7 +782,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 
 	var persisted model.Task
 	require.NoError(t, database.Where("task_id = ?", "task_apinebula_public").First(&persisted).Error)
-	assert.Equal(t, constant.TaskPlatform("apinebula-connect"), persisted.Platform)
+	assert.Equal(t, constant.TaskPlatform(plugin.Meta.Key), persisted.Platform)
 	assert.Equal(t, "apinebula-private-1", persisted.PrivateData.UpstreamTaskID)
 	require.NotEmpty(t, persisted.PrivateData.SubmitKeyDigest)
 	require.NoError(t, database.Model(&channel).UpdateColumn("key", "sk-spare\nsk-test").Error)
@@ -825,6 +826,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 
 func TestApiNebulaChatImageRequiresArtifactStorage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	plugin := registerWisImagePlugin(t)
 	restoreArtifactStore := service.SetTaskArtifactStoreForTest(service.DisabledArtifactStoreForTest())
 	t.Cleanup(restoreArtifactStore)
 	previousDB, previousLogDB := model.DB, model.LOG_DB
@@ -839,18 +841,18 @@ func TestApiNebulaChatImageRequiresArtifactStorage(t *testing.T) {
 	defer upstream.Close()
 	channel := model.Channel{
 		Type: constant.ChannelTypeTaskPlugin, Name: "banana-storage", Key: "sk-test",
-		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "wis-image-banana", Group: "default",
+		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "gemini-3.1-flash-image", Group: "default",
 	}
-	mapping := `{"wis-image-banana":"gemini-nano-banana-3"}`
+	mapping := `{"gemini-3.1-flash-image":"gemini-3.1-flash-image"}`
 	channel.ModelMapping = &mapping
-	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "apinebula-connect"})
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: plugin.Meta.Key})
 	channel.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: json.RawMessage(`{"chat_base_url":"` + upstream.URL + `"}`)})
 	require.NoError(t, database.Create(&channel).Error)
 	recorder := httptest.NewRecorder()
 	submitContext, _ := gin.CreateTestContext(recorder)
-	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/apinebula-connect", strings.NewReader(`{"model":"wis-image-banana","operation":"generate","prompt":"lake"}`))
+	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/"+plugin.Meta.Key+"", strings.NewReader(`{"model":"gemini-3.1-flash-image","operation":"generate","prompt":"lake"}`))
 	submitContext.Request.Header.Set("Content-Type", "application/json")
-	submitContext.Params = gin.Params{{Key: "key", Value: "apinebula-connect"}}
+	submitContext.Params = gin.Params{{Key: "key", Value: plugin.Meta.Key}}
 	common.SetContextKey(submitContext, constant.ContextKeyUserId, 7)
 	middleware.PrepareTaskPluginSubmit()(submitContext)
 	require.False(t, submitContext.IsAborted())
@@ -860,16 +862,16 @@ func TestApiNebulaChatImageRequiresArtifactStorage(t *testing.T) {
 	previousExpr, err := common.Marshal(billing_setting.GetPluginBillingExprCopy())
 	require.NoError(t, err)
 	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
-		"plugin_billing_expr": `{"apinebula-connect::gemini-nano-banana-3":"0.02"}`,
+		"plugin_billing_expr": fmt.Sprintf(`{%q:"0.02"}`, billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gemini-3.1-flash-image")),
 	})
 	t.Cleanup(func() {
 		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
 		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"plugin_billing_expr": string(previousExpr)})
 	})
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
-	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "wis-image-banana"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "gemini-3.1-flash-image"))
 	info := &relaycommon.RelayInfo{
-		UserId: 7, OriginModelName: "wis-image-banana",
+		UserId: 7, OriginModelName: "gemini-3.1-flash-image",
 		Billing:   &reservingBilling{nativeRouteBilling{userID: 7}},
 		UserGroup: "default", UsingGroup: "default", TokenGroup: "default", UserQuota: 1_000_000,
 		TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: "generate", LockedChannel: &channel},
@@ -892,6 +894,7 @@ func TestApiNebulaChatImageRequiresArtifactStorage(t *testing.T) {
 func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()
+	plugin := registerWisImagePlugin(t)
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
@@ -900,7 +903,7 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 	model.DB, model.LOG_DB = database, database
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
 	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
-		"plugin_billing_expr": `{"apinebula-connect::gemini-nano-banana-3":"0.02"}`,
+		"plugin_billing_expr": fmt.Sprintf(`{%q:"0.02"}`, billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gemini-3.1-flash-image")),
 	})
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
@@ -912,22 +915,24 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 	require.NoError(t, database.Create(&model.User{Id: 7, Username: "banana-user", Group: "default", Quota: 1_000_000}).Error)
 
 	pngBytes := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{42}, 1<<20)...)
-	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 	var submitCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/models/gemini-3.1-flash-image:generateContent":
 			submitCalls.Add(1)
 			var body struct {
-				Model      string   `json:"model"`
-				Modalities []string `json:"modalities"`
+				Contents         []any `json:"contents"`
+				GenerationConfig struct {
+					ResponseModalities []string `json:"responseModalities"`
+				} `json:"generationConfig"`
 			}
 			require.NoError(t, common.DecodeJson(r.Body, &body))
-			assert.Equal(t, "gemini-nano-banana-3", body.Model)
-			assert.Equal(t, []string{"image", "text"}, body.Modalities)
-			reply := map[string]any{"id": "chatcmpl-banana-1", "model": body.Model, "choices": []any{map[string]any{
-				"message": map[string]any{"role": "assistant", "content": "![image](" + imageURL + ")"},
+			assert.Equal(t, []string{"IMAGE"}, body.GenerationConfig.ResponseModalities)
+			reply := map[string]any{"responseId": "gemini-banana-1", "candidates": []any{map[string]any{
+				"content": map[string]any{"parts": []any{
+					map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBytes)}},
+				}},
 			}}}
 			encoded, err := common.Marshal(reply)
 			require.NoError(t, err)
@@ -939,12 +944,12 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 	defer upstream.Close()
 
 	channel := model.Channel{
-		Type: constant.ChannelTypeTaskPlugin, Name: "apinebula-connect-banana", Key: "sk-test",
-		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "wis-image-banana", Group: "default",
+		Type: constant.ChannelTypeTaskPlugin, Name: "external-banana", Key: "sk-test",
+		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "gemini-3.1-flash-image", Group: "default",
 	}
-	modelMapping := `{"wis-image-banana":"gemini-nano-banana-3"}`
+	modelMapping := `{"gemini-3.1-flash-image":"gemini-3.1-flash-image"}`
 	channel.ModelMapping = &modelMapping
-	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "apinebula-connect"})
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: plugin.Meta.Key})
 	channel.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: json.RawMessage(`{"chat_base_url":"` + upstream.URL + `"}`)})
 	require.NoError(t, database.Create(&channel).Error)
 	restoreArtifactStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
@@ -958,9 +963,9 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 
 	submitRecorder := httptest.NewRecorder()
 	submitContext, _ := gin.CreateTestContext(submitRecorder)
-	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/apinebula-connect", strings.NewReader(`{"model":"wis-image-banana","operation":"generate","prompt":"a quiet mountain lake"}`))
+	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/"+plugin.Meta.Key+"", strings.NewReader(`{"model":"gemini-3.1-flash-image","operation":"generate","prompt":"a quiet mountain lake"}`))
 	submitContext.Request.Header.Set("Content-Type", "application/json")
-	submitContext.Params = gin.Params{{Key: "key", Value: "apinebula-connect"}}
+	submitContext.Params = gin.Params{{Key: "key", Value: plugin.Meta.Key}}
 	common.SetContextKey(submitContext, constant.ContextKeyUserId, 7)
 	common.SetContextKey(submitContext, constant.ContextKeyUserGroup, "default")
 	common.SetContextKey(submitContext, constant.ContextKeyUsingGroup, "default")
@@ -972,14 +977,14 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 	common.SetContextKey(submitContext, constant.ContextKeyUserQuota, 1_000_000)
 	middleware.PrepareTaskPluginSubmit()(submitContext)
 	require.False(t, submitContext.IsAborted(), submitRecorder.Body.String())
-	require.Equal(t, "apinebula-connect", submitContext.GetString("expected_task_plugin_key"))
-	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "wis-image-banana"))
+	require.Equal(t, plugin.Meta.Key, submitContext.GetString("expected_task_plugin_key"))
+	require.Nil(t, middleware.SetupContextForSelectedChannel(submitContext, &channel, "gemini-3.1-flash-image"))
 
 	billing := &reservingBilling{nativeRouteBilling{userID: 7}}
 	relayInfo := &relaycommon.RelayInfo{
 		UserId: 7, UserGroup: "default", UsingGroup: "default", UserQuota: 1_000_000, TokenGroup: "default",
-		OriginModelName: "wis-image-banana", Billing: billing,
-		ChannelMeta:   &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin, ChannelId: channel.Id, ChannelBaseUrl: upstream.URL, ApiKey: channel.Key, UpstreamModelName: "gemini-nano-banana-3"},
+		OriginModelName: "gemini-3.1-flash-image", Billing: billing,
+		ChannelMeta:   &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeTaskPlugin, ChannelId: channel.Id, ChannelBaseUrl: upstream.URL, ApiKey: channel.Key, UpstreamModelName: "gemini-3.1-flash-image"},
 		TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: submitContext.GetString("task_action"), PublicTaskID: "task_banana_public", LockedChannel: &channel},
 	}
 	outcome, taskErr := executeTaskSubmissionWith(submitContext, relayInfo, relay.RelayTaskSubmit)
@@ -995,13 +1000,13 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 
 	var persisted model.Task
 	require.NoError(t, database.Where("task_id = ?", "task_banana_public").First(&persisted).Error)
-	assert.Equal(t, constant.TaskPlatform("apinebula-connect"), persisted.Platform)
+	assert.Equal(t, constant.TaskPlatform(plugin.Meta.Key), persisted.Platform)
 	assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), persisted.Status)
 	blob, err := model.GetTaskArtifactBlob("task_banana_public", "image")
 	require.NoError(t, err)
 	assert.Less(t, len(persisted.Data), 1024)
-	assert.Contains(t, string(persisted.Data), "chatcmpl-banana-1")
 	assert.False(t, strings.HasPrefix(persisted.PrivateData.ResultURL, "data:"))
+	assert.Contains(t, string(persisted.Data), "gemini-banana-1")
 	assert.Equal(t, pngBytes, blob.Content)
 	assert.Equal(t, "image/png", blob.MimeType)
 

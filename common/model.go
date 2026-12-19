@@ -27,12 +27,10 @@ var (
 		"wanx2.1-t2i-plus",
 		"wanx2.0-t2i-turbo",
 		"prefix:imagen-",
+		"-image",
+		"nano-banana",
 		"flux-",
 		"flux.1-",
-		// Stable business alias for the ApiNebula chat image model: the alias
-		// carries no image keyword, so without this entry the model list would
-		// not advertise image-generation and workstation would filter it out.
-		"wis-image-banana",
 	}
 )
 

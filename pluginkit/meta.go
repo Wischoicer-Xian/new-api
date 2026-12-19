@@ -394,6 +394,13 @@ func (m Meta) PreservesJSONOrder() bool {
 	return slices.Contains(m.RequiredCapabilities, CapabilityJSONOrder)
 }
 
+// HasImmediateImageCapability reports whether a task plugin may return a
+// finished image as an immediate data URL. The host then relaxes the submit
+// reply limit, requires artifact storage and atomically persists the blob.
+func (m Meta) HasImmediateImageCapability() bool {
+	return slices.Contains(m.RequiredCapabilities, CapabilityImmediateImage)
+}
+
 // JSONTextMember names the member of a hook result (a decoded requestBody, a
 // request descriptor's body) that the host also takes as JSON text, for a
 // plugin that preserves JSON order; it is empty for other plugins.
@@ -1160,6 +1167,9 @@ func normalizeV1Meta(meta *Meta) error {
 		}
 		if name == CapabilitySubmitSSEDelta && !slices.Contains(meta.SubmitResponseTypes, "sse") {
 			return fmt.Errorf("%s requires submitResponseTypes to include sse", name)
+		}
+		if name == CapabilityImmediateImage && meta.noTaskPart {
+			return fmt.Errorf("%s requires a task part", name)
 		}
 		seenCapabilities[name] = true
 	}

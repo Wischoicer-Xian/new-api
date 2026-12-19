@@ -70,12 +70,12 @@ func TestPollerIsolation_PluginOnlyLoadWakesScheduler(t *testing.T) {
 	setupWischoicerIntegrationDB(t)
 
 	now := time.Now().Unix()
-	source, err := builtinplugins.Source("apinebula-connect")
+	source, err := builtinplugins.Source("kling")
 	require.NoError(t, err)
-	if _, err = jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: "apinebula-connect"}); err != nil {
+	if _, err = jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: "kling"}); err != nil {
 		require.Contains(t, err.Error(), "already registered")
 	}
-	plugin, found := jsplugin.DefaultRegistry.Generation().Get("apinebula-connect")
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("kling")
 	require.True(t, found)
 	require.NoError(t, DB.Create(&Task{
 		TaskID: "plugin-only", Platform: constant.TaskPlatform(plugin.Meta.Key), UserId: 1,

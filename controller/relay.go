@@ -958,7 +958,10 @@ func executeTaskSubmissionWith(
 		}
 	}
 	var inlineBlob *model.TaskArtifactBlob
-	if task.Platform == "apinebula-connect" && result.Immediate != nil && task.Status == model.TaskStatusSuccess {
+	if result.Immediate != nil && task.Status == model.TaskStatusSuccess && service.IsInlineImageURL(task.PrivateData.ResultURL) && !task.PrivateData.ResultDiscarded {
+		// Any task plugin may finish synchronously with a large inline image.
+		// Persist it in the same transaction as the task row so the artifact
+		// endpoints can serve it before anything polls the task afterwards.
 		blob, err := service.PrepareInlineImage(task.TaskID, task.PrivateData.ResultURL)
 		if err != nil {
 			return nil, service.TaskErrorWrapperLocal(err, "invalid_inline_image", http.StatusBadGateway)

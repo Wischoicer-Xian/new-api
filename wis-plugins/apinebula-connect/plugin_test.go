@@ -1,0 +1,215 @@
+package apinebulaconnect
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/QuantumNous/new-api/pluginkit"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const testKey = "wis-apinebula-connect"
+
+func loadPlugin(t *testing.T) *pluginkit.LoadedPlugin {
+	t.Helper()
+	source, err := os.ReadFile("plugin.js")
+	require.NoError(t, err)
+	plugin, err := pluginkit.CompilePlugin(string(source), pluginkit.Options{Key: testKey})
+	require.NoError(t, err)
+	return plugin
+}
+
+func call(t *testing.T, plugin *pluginkit.LoadedPlugin, hook string, args ...any) any {
+	t.Helper()
+	value, err := plugin.Engine.Call(t.Context(), hook, args...)
+	require.NoError(t, err)
+	return value
+}
+
+func context(model, upstream string, body map[string]any) map[string]any {
+	body["model"] = model
+	return map[string]any{
+		"baseUrl":       "https://apinebula.example",
+		"apiKey":        "test-key",
+		"model":         model,
+		"upstreamModel": upstream,
+		"publicTaskId":  "task_public",
+		"requestBody":   body,
+	}
+}
+
+func descriptor(t *testing.T, plugin *pluginkit.LoadedPlugin, ctx map[string]any) map[string]any {
+	t.Helper()
+	value := call(t, plugin, "buildSubmitRequest", ctx)
+	result, ok := value.(map[string]any)
+	require.True(t, ok, "%T", value)
+	return result
+}
+
+func asMap(t *testing.T, value any) map[string]any {
+	t.Helper()
+	result, ok := value.(map[string]any)
+	require.True(t, ok, "%T", value)
+	return result
+}
+
+func TestPluginManifestAndRelayRoutes(t *testing.T) {
+	plugin := loadPlugin(t)
+	assert.Equal(t, "2.0.0", plugin.Meta.Version)
+	assert.Equal(t, "https://apinebula.cc", plugin.Meta.BaseURL)
+	assert.Contains(t, plugin.Meta.AllowedHosts, "apinebula.cc")
+	assert.Contains(t, plugin.Meta.AllowedHosts, "img-api.apinebula.cc")
+	assert.NotContains(t, plugin.Meta.Models, "apinebula-gpt-image-2")
+	assert.NotContains(t, plugin.Meta.Models, "apinebula-gpt-image-2.6")
+	assert.Contains(t, plugin.Meta.Models, "gpt-image-2.6")
+	assert.True(t, plugin.Meta.HasImmediateImageCapability())
+	paths := make([]string, 0, len(plugin.Meta.Relay))
+	for _, route := range plugin.Meta.Relay {
+		paths = append(paths, route.IncomingPath)
+	}
+	assert.Equal(t, []string{"/v1/models", "/v1/images/generations", "/v1/images/edits", "/v1beta/models/:modelAction"}, paths)
+	require.NoError(t, pluginkit.ValidateV1Meta(plugin.Meta))
+}
+
+func TestOneKilobyteModelUsesAsyncTaskWithAspectSize(t *testing.T) {
+	plugin := loadPlugin(t)
+	ctx := context("gpt-image-2.6", "gpt-image-2.6", map[string]any{
+		"operation": "generate", "prompt": "a lake", "aspect_ratio": "16:9", "quality": "high",
+	})
+	result := descriptor(t, plugin, ctx)
+	assert.Equal(t, "https://apinebula.example/v1/image-tasks/generations", result["url"])
+	assert.Equal(t, map[string]any{
+		"model": "gpt-image-2.6", "prompt": "a lake", "size": "1536x864", "quality": "high",
+	}, asMap(t, result["body"]))
+	assert.Equal(t, "Bearer test-key", asMap(t, result["headers"])["Authorization"])
+	assert.Equal(t, "generate", result["action"])
+	usage := asMap(t, call(t, plugin, "extractUsage", ctx))
+	assert.Equal(t, int64(1), usage["image_count"])
+	parsed := asMap(t, call(t, plugin, "parseSubmitResponse", ctx, map[string]any{
+		"body": map[string]any{"task_id": "vendor-1", "status": "queued"},
+	}))
+	assert.Equal(t, "vendor-1", parsed["taskId"])
+	assert.Equal(t, "IN_PROGRESS", asMap(t, call(t, plugin, "parseTaskResult", ctx, map[string]any{"status": "running"}))["status"])
+	assert.Equal(t, "SUCCESS", asMap(t, call(t, plugin, "parseTaskResult", ctx, map[string]any{
+		"status": "completed", "detail": map[string]any{"data": []any{map[string]any{"download_url": "https://cdn.example/1.png"}}},
+	}))["status"])
+}
+
+func TestFourKilobyteModelFixesSizeAndQuality(t *testing.T) {
+	plugin := loadPlugin(t)
+	ctx := context("gpt-image-2.6-flare", "gpt-image-2.6-flare", map[string]any{
+		"operation": "generate", "prompt": "a lake", "aspect_ratio": "1:1", "size": "1024x1024",
+	})
+	result := descriptor(t, plugin, ctx)
+	assert.Equal(t, "https://apinebula.example/v1/image-tasks/generations", result["url"])
+	assert.Equal(t, map[string]any{
+		"model": "gpt-image-2.6-flare", "prompt": "a lake", "size": "3840x2160", "quality": "high",
+	}, asMap(t, result["body"]))
+}
+
+func TestExplicitSizeIsAllowedAndUnknownAspectPassesThrough(t *testing.T) {
+	plugin := loadPlugin(t)
+	ctx := context("gpt-image-2.6", "gpt-image-2.6", map[string]any{
+		"operation": "generate", "prompt": "a lake", "size": "1536x1024", "aspect_ratio": "21:9",
+	})
+	assert.Equal(t, "1536x1024", asMap(t, descriptor(t, plugin, ctx)["body"])["size"])
+}
+
+func TestGeminiNativeSubmitAndImmediateArtifact(t *testing.T) {
+	plugin := loadPlugin(t)
+	ctx := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
+		"operation": "generate", "prompt": "a lake", "aspect_ratio": "16:9", "quality": "high",
+	})
+	result := descriptor(t, plugin, ctx)
+	assert.Equal(t, "https://apinebula.example/v1beta/models/gemini-3.1-flash-image:generateContent", result["url"])
+	body := asMap(t, result["body"])
+	config := asMap(t, body["generationConfig"])
+	imageConfig := asMap(t, config["imageConfig"])
+	assert.Equal(t, "2K", imageConfig["imageSize"])
+	assert.Equal(t, "16:9", imageConfig["aspectRatio"])
+	assert.Equal(t, []any{"IMAGE"}, config["responseModalities"])
+	parts := asMap(t, (asMap(t, (body["contents"].([]any))[0])))["parts"].([]any)
+	assert.Equal(t, "a lake", asMap(t, parts[0])["text"])
+
+	reply := map[string]any{
+		"responseId": "vendor-gemini-1",
+		"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{
+			map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": "aGVsbG8="}},
+		}}}},
+	}
+	parsed := asMap(t, call(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": reply}))
+	assert.Equal(t, "task_public", parsed["taskId"])
+	immediate := asMap(t, parsed["immediate"])
+	assert.Equal(t, "SUCCESS", immediate["status"])
+	assert.Equal(t, "data:image/png;base64,aGVsbG8=", immediate["url"])
+	assert.Equal(t, []any{map[string]any{"key": "image", "type": "image"}}, call(t, plugin, "listArtifacts", map[string]any{
+		"status": "SUCCESS", "data": asMap(t, parsed["taskData"]),
+	}))
+}
+
+func TestGeminiEditAcceptsFileRefAndDataURLAsInlineData(t *testing.T) {
+	plugin := loadPlugin(t)
+	for _, input := range []any{
+		map[string]any{"__fileRef": "request_file:input_reference"},
+		"data:image/png;base64,aGVsbG8=",
+		map[string]any{"image_url": "data:image/jpeg;base64,aGVsbG8="},
+	} {
+		ctx := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
+			"operation": "edit", "prompt": "change", "images": []any{input},
+		})
+		result := descriptor(t, plugin, ctx)
+		parts := asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
+		inline := asMap(t, asMap(t, parts[1])["inlineData"])
+		if value, ok := inline["data"].(string); ok && value == "request_file:input_reference" {
+			assert.Fail(t, "file placeholder must be encoded as dataUrl, never sent as raw data")
+		} else if ref, ok := inline["data"].(map[string]any); ok {
+			assert.Equal(t, "request_file:input_reference", ref["__fileRef"])
+			assert.Equal(t, "dataUrl", ref["encoding"])
+		} else {
+			assert.Equal(t, "aGVsbG8=", inline["data"])
+		}
+		usage := asMap(t, call(t, plugin, "extractUsage", ctx))
+		assert.Equal(t, "edit", usage["operation"])
+	}
+}
+
+func TestRejectsInvalidRequests(t *testing.T) {
+	plugin := loadPlugin(t)
+	cases := []map[string]any{
+		{"operation": "generate", "prompt": "a lake", "n": 2},
+		{"operation": "generate", "prompt": "a lake", "aspect_ratio": "7:2"},
+		{"operation": "edit", "prompt": "a lake"},
+		{"operation": "generate", "prompt": "a lake", "images": []any{}},
+	}
+	for _, body := range cases {
+		_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", context("gpt-image-2.6", "gpt-image-2.6", body))
+		require.Error(t, err, "%v", body)
+	}
+	_, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse",
+		context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{"operation": "generate", "prompt": "a lake"}),
+		map[string]any{"body": map[string]any{"candidates": []any{}}})
+	require.ErrorContains(t, err, "no image")
+}
+
+func TestBuildQueryAndArtifactLocators(t *testing.T) {
+	plugin := loadPlugin(t)
+	query := asMap(t, call(t, plugin, "buildQueryRequest", map[string]any{
+		"baseUrl": "https://apinebula.example", "apiKey": "key", "taskId": "vendor/1",
+	}))
+	assert.Equal(t, "https://apinebula.example/v1/image-tasks/vendor%2F1?detail=true", query["url"])
+	assert.Equal(t, "Bearer key", asMap(t, query["headers"])["Authorization"])
+	content := asMap(t, call(t, plugin, "buildContentRequest", map[string]any{
+		"artifactKey": "image-2", "clientRequest": map[string]any{"method": "GET"},
+		"data": map[string]any{"detail": map[string]any{"data": []any{
+			map[string]any{"download_url": "https://cdn.example/1.png"},
+			map[string]any{"download_url": "https://cdn.example/2.png"},
+		}}},
+	}))
+	assert.Equal(t, "https://cdn.example/2.png", content["url"])
+	assert.Equal(t, true, content["credentialless"])
+	encoded, err := json.Marshal(plugin.Meta.Relay)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), "/v1beta/models/:modelAction")
+}
