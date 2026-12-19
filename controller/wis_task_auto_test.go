@@ -245,6 +245,8 @@ func TestWisImageModelsFiltersUnpricedModels(t *testing.T) {
 	for _, name := range channel.GetModels() {
 		require.NoError(t, database.Create(&model.Ability{Group: "default", Model: name, ChannelId: channel.Id, Enabled: true}).Error)
 	}
+	restoreStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	t.Cleanup(restoreStore)
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -268,6 +270,55 @@ func TestWisImageModelsFiltersUnpricedModels(t *testing.T) {
 	assert.Equal(t, "1024x1024", gjson.Get(body, "data.1.default_size").Str)
 	assert.Equal(t, 7, len(gjson.Get(body, "data.0.supported_aspect_ratios").Array()))
 	assert.Equal(t, plugin.Meta.Key, gjson.Get(body, "data.1.plugin_key").Str)
+}
+
+// TestWisImageModelsReadinessConditions pins the channel, storage and alias
+// conditions of the readiness endpoint to observable responses.
+func TestWisImageModelsReadinessConditions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	plugin := registerWisImagePlugin(t)
+	database := swapNativeTestDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	setPluginBillingExpr(t, fmt.Sprintf(`{%q:"0.02", %q:"0.02", %q:"0.02", %q:"0.02"}`,
+		billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gpt-image-2.6"),
+		billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gpt-image-2.6-flare"),
+		billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gemini-3.1-flash-image"),
+		billing_setting.PluginBillingExprKey(plugin.Meta.Key, "brand-poster")))
+	mapping := `{"brand-poster":"gpt-image-2.6"}`
+	channel := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "ready", Key: "sk-test",
+		Status: common.ChannelStatusEnabled, ModelMapping: &mapping, Group: "default",
+		Models: "gpt-image-2.6,gpt-image-2.6-flare,gemini-3.1-flash-image,brand-poster"}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: plugin.Meta.Key})
+	require.NoError(t, database.Create(&channel).Error)
+	for _, name := range channel.GetModels() {
+		require.NoError(t, database.Create(&model.Ability{Group: "default", Model: name, ChannelId: channel.Id, Enabled: true}).Error)
+	}
+	model.InitChannelCache()
+
+	list := func() string {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/tasks/image-models", nil)
+		common.SetContextKey(c, constant.ContextKeyUserId, 7)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+		ListWisImageModels(c)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		return recorder.Body.String()
+	}
+	restoreStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	body := list()
+	assert.ElementsMatch(t, []string{"brand-poster", "gemini-3.1-flash-image", "gpt-image-2.6", "gpt-image-2.6-flare"},
+		[]string{gjson.Get(body, "data.0.id").Str, gjson.Get(body, "data.1.id").Str, gjson.Get(body, "data.2.id").Str, gjson.Get(body, "data.3.id").Str})
+	assert.Equal(t, "3840x2160", gjson.Get(body, `data.#(id=="gpt-image-2.6-flare").default_size`).Str)
+	assert.Equal(t, "1024x1024", gjson.Get(body, `data.#(id=="brand-poster").default_size`).Str)
+	restoreStore()
+	assert.NotContains(t, list(), "gemini-3.1-flash-image", "synchronous models need artifact storage")
+	restoreStore = service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	t.Cleanup(restoreStore)
+	require.NoError(t, database.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	assert.Empty(t, gjson.Get(list(), "data").Array(), "a disabled channel is not ready")
 }
 
 // TestWisImmediateImageArtifactIsAtomicallyStored checks that a submit

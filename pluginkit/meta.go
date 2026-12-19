@@ -480,10 +480,26 @@ type UsageFieldSchema struct {
 // size a task plugin serves. An uploaded plugin's capabilities reach the host
 // through its meta, so readiness endpoints never guess from a model name.
 type ImageCapabilities struct {
-	Operations         []string `json:"supported_operations,omitempty"`
-	AspectRatios       []string `json:"supported_aspect_ratios,omitempty"`
-	DefaultSize        string   `json:"default_size,omitempty"`
-	DefaultAspectRatio string   `json:"default_aspect_ratio,omitempty"`
+	Operations         []string          `json:"supported_operations,omitempty"`
+	AspectRatios       []string          `json:"supported_aspect_ratios,omitempty"`
+	DefaultSize        string            `json:"default_size,omitempty"`
+	DefaultSizeByModel map[string]string `json:"default_size_by_model,omitempty"`
+	SynchronousModels  []string          `json:"synchronous_models,omitempty"`
+	DefaultAspectRatio string            `json:"default_aspect_ratio,omitempty"`
+}
+
+// DefaultSizeFor reports the plugin-declared default size of one model.
+func (c ImageCapabilities) DefaultSizeFor(model string) string {
+	if size, ok := c.DefaultSizeByModel[model]; ok {
+		return size
+	}
+	return c.DefaultSize
+}
+
+// NeedsArtifactStorage reports whether this model's submit result is an
+// inline image that the host must persist with the task row.
+func (c ImageCapabilities) NeedsArtifactStorage(model string) bool {
+	return slices.Contains(c.SynchronousModels, model)
 }
 
 type LoadedPlugin struct {
@@ -885,6 +901,8 @@ func cloneMeta(meta Meta) Meta {
 		capabilities := *meta.ImageCapabilities
 		capabilities.Operations = slices.Clone(capabilities.Operations)
 		capabilities.AspectRatios = slices.Clone(capabilities.AspectRatios)
+		capabilities.DefaultSizeByModel = maps.Clone(capabilities.DefaultSizeByModel)
+		capabilities.SynchronousModels = slices.Clone(capabilities.SynchronousModels)
 		meta.ImageCapabilities = &capabilities
 	}
 	meta.Relay = cloneRelayRoutes(meta.Relay)
@@ -2305,7 +2323,7 @@ func decodeImageCapabilities(value any) (*ImageCapabilities, error) {
 		return nil, fmt.Errorf("plugin meta imageCapabilities must be an object")
 	}
 	for field := range object {
-		if !slices.Contains([]string{"supported_operations", "supported_aspect_ratios", "default_size", "default_aspect_ratio"}, field) {
+		if !slices.Contains([]string{"supported_operations", "supported_aspect_ratios", "default_size", "default_size_by_model", "synchronous_models", "default_aspect_ratio"}, field) {
 			return nil, fmt.Errorf("plugin meta imageCapabilities has unknown field %q", field)
 		}
 	}
@@ -2323,6 +2341,25 @@ func decodeImageCapabilities(value any) (*ImageCapabilities, error) {
 	}
 	if capabilities.DefaultSize, err = stringMetaField(object, "default_size"); err != nil {
 		return nil, err
+	}
+	if rawSizes, exists := object["default_size_by_model"]; exists {
+		sizes, ok := rawSizes.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("plugin meta imageCapabilities default_size_by_model must be an object")
+		}
+		capabilities.DefaultSizeByModel = make(map[string]string, len(sizes))
+		for model, rawSize := range sizes {
+			size, ok := rawSize.(string)
+			if !ok || strings.TrimSpace(size) == "" {
+				return nil, fmt.Errorf("plugin meta imageCapabilities default_size_by_model has invalid size for %q", model)
+			}
+			capabilities.DefaultSizeByModel[model] = size
+		}
+	}
+	if _, exists := object["synchronous_models"]; exists {
+		if capabilities.SynchronousModels, err = strictStringSlice(object, "synchronous_models"); err != nil {
+			return nil, err
+		}
 	}
 	if capabilities.DefaultAspectRatio, err = stringMetaField(object, "default_aspect_ratio"); err != nil {
 		return nil, err

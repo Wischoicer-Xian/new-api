@@ -58,7 +58,7 @@ func asMap(t *testing.T, value any) map[string]any {
 
 func TestPluginManifestAndRelayRoutes(t *testing.T) {
 	plugin := loadPlugin(t)
-	assert.Equal(t, "2.0.0", plugin.Meta.Version)
+	assert.Equal(t, "2.1.0", plugin.Meta.Version)
 	assert.Equal(t, "https://apinebula.cc", plugin.Meta.BaseURL)
 	assert.Contains(t, plugin.Meta.AllowedHosts, "apinebula.cc")
 	assert.Contains(t, plugin.Meta.AllowedHosts, "img-api.apinebula.cc")
@@ -158,26 +158,52 @@ func TestGeminiNativeSubmitAndImmediateArtifact(t *testing.T) {
 
 func TestGeminiEditAcceptsFileReferencesAndInlineData(t *testing.T) {
 	plugin := loadPlugin(t)
-	entry := map[string]any{"image_url": "https://oss.example/a.png", "dataUrl": "data:image/png;base64,aGVsbG8=", "__fileRef": "ref_0"}
+	// A reference is used once even when both the images entry and ctx.files
+	// name the same uploaded file.
+	entry := map[string]any{"image_url": "https://oss.example/a.png", "dataUrl": "data:image/png;base64,aGVsbG8=", "__fileRef": "request_file:images"}
 	ctx := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
 		"operation": "edit", "prompt": "change", "images": []any{entry},
 	})
 	ctx["files"] = []any{map[string]any{"ref": "request_file:images", "field": "images", "filename": "ref_0.png", "mimeType": "image/png", "size": 5}}
 	result := descriptor(t, plugin, ctx)
 	parts := asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
-	require.Len(t, parts, 3)
-	first := asMap(t, asMap(t, parts[1])["inlineData"])
-	assert.Equal(t, "image/png", first["mimeType"])
-	assert.Equal(t, map[string]any{"__fileRef": "ref_0", "encoding": "base64", "maxBytes": int64(20 << 20)}, first["data"])
-	second := asMap(t, asMap(t, parts[2])["inlineData"])
-	assert.Equal(t, "image/png", second["mimeType"])
-	assert.Equal(t, map[string]any{"__fileRef": "request_file:images", "encoding": "base64", "maxBytes": int64(20 << 20)}, second["data"])
+	require.Len(t, parts, 2)
+	inline := asMap(t, asMap(t, parts[1])["inlineData"])
+	assert.Equal(t, "image/png", inline["mimeType"])
+	assert.Equal(t, map[string]any{"__fileRef": "request_file:images", "encoding": "base64", "maxBytes": int64(20 << 20)}, inline["data"])
+
+	// A multipart text field arrives as a JSON string, not an array.
+	jsonField := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
+		"operation": "edit", "prompt": "change", "images": `[{"image_url":"https://oss.example/a.png","__fileRef":"request_file:images"}]`,
+	})
+	jsonField["files"] = ctx["files"]
+	result = descriptor(t, plugin, jsonField)
+	parts = asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
+	require.Len(t, parts, 2)
+	assert.Equal(t, inline, asMap(t, asMap(t, parts[1])["inlineData"]))
+
 	inlineOnly := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
 		"operation": "edit", "prompt": "change", "images": []any{map[string]any{"image_url": "https://oss.example/a.png", "dataUrl": "data:image/png;base64,aGVsbG8="}},
 	})
 	result = descriptor(t, plugin, inlineOnly)
 	parts = asMap(t, (asMap(t, (asMap(t, result["body"])["contents"].([]any))[0])))["parts"].([]any)
 	assert.Equal(t, "aGVsbG8=", asMap(t, asMap(t, parts[1])["inlineData"])["data"])
+}
+
+func TestRejectsInvalidFileReferences(t *testing.T) {
+	plugin := loadPlugin(t)
+	for _, input := range []any{
+		map[string]any{"image_url": "https://oss.example/a.png", "__fileRef": "ref_0"},
+		map[string]any{"image_url": "https://oss.example/a.png", "__fileRef": "request_file:images#2"},
+		map[string]any{"image_url": "https://oss.example/a.png", "__fileRef": "request_file:mask"},
+	} {
+		ctx := context("gemini-3.1-flash-image", "gemini-3.1-flash-image", map[string]any{
+			"operation": "edit", "prompt": "change", "images": []any{input},
+		})
+		ctx["files"] = []any{map[string]any{"ref": "request_file:images", "field": "images", "filename": "ref_0.png", "mimeType": "image/png", "size": 5}}
+		_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+		require.ErrorContains(t, err, "invalid file reference")
+	}
 }
 
 func TestRejectsInvalidRequests(t *testing.T) {

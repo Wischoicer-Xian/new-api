@@ -1,8 +1,11 @@
 package router
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -194,5 +197,125 @@ func TestAutoSubmitRouteDoesNotRequireArtifactStorageForAsyncSubmissions(t *test
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Equal(t, int32(1), upstreamCalls.Load())
+}
+
+// TestAutoSubmitRouteMultipartEdit drives the CW client shape through the
+// registered _auto route: bare string fields, a JSON string images field,
+// the same file named both by __fileRef and by an images file part.
+func TestAutoSubmitRouteMultipartEdit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+	require.NoError(t, i18n.Init())
+	model.InitCol()
+
+	source, err := os.ReadFile("../wis-plugins/apinebula-connect/plugin.js")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.DefaultRegistry.Register(string(source), pluginruntime.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pluginruntime.DefaultRegistry.Unregister(plugin.Meta.Key)) })
+
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
+		&model.ChannelRevision{}, &model.Task{}, &model.TaskArtifactBlob{}, &model.TaskSubmitIntent{},
+		&model.Log{}, &model.WischoicerRechargeCredit{}, &model.UserSubscription{}, &model.TokenQuotaHold{}))
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	model.DB, model.LOG_DB = database, database
+	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
+	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
+	})
+	previousExpr := billing_setting.GetPluginBillingExprCopy()
+	config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+		"plugin_billing_expr": fmt.Sprintf(`{%q:"0.02"}`, billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gpt-image-2.6")),
+	})
+	t.Cleanup(func() {
+		encoded, err := common.Marshal(previousExpr)
+		require.NoError(t, err)
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{"plugin_billing_expr": string(encoded)})
+	})
+	require.NoError(t, database.Create(&model.User{Id: 7, Username: "multipart", Group: "default", Quota: 1_000_000, Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, database.Create(&model.Token{Id: 1, UserId: 7, Key: "open", Name: "open", Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, UnlimitedQuota: true}).Error)
+
+	var upstreamCalls atomic.Int32
+	var upstreamBody []byte
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		upstreamBody, _ = io.ReadAll(r.Body)
+		_, _ = io.WriteString(w, `{"task_id":"vendor-multipart","status":"queued"}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	channel := model.Channel{
+		Type: constant.ChannelTypeTaskPlugin, Name: "multipart", Key: "sk-test",
+		BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Models: "gpt-image-2.6", Group: "default",
+	}
+	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: plugin.Meta.Key})
+	require.NoError(t, database.Create(&channel).Error)
+	require.NoError(t, database.Create(&model.Ability{Group: "default", Model: "gpt-image-2.6", ChannelId: channel.Id, Enabled: true}).Error)
+	revision, err := model.CreateChannelRevision(model.ChannelRevisionCreate{
+		ChannelID: channel.Id, Endpoint: upstream.URL, CredentialRef: fmt.Sprintf("channel:%d", channel.Id), AdapterVersion: "task-plugin/v1",
+	})
+	require.NoError(t, err)
+	require.NoError(t, database.Model(&model.Channel{}).Where("id = ?", channel.Id).UpdateColumn("task_channel_revision_id", revision.ID).Error)
+	restoreStore := service.SetTaskArtifactStoreForTest(service.NewDatabaseArtifactStore())
+	t.Cleanup(restoreStore)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.SetBoundary("wischoicer0123456789abcdef0123456789abcdef"))
+	require.NoError(t, writer.WriteField("model", "gpt-image-2.6"))
+	require.NoError(t, writer.WriteField("operation", "edit"))
+	require.NoError(t, writer.WriteField("prompt", "a lake"))
+	require.NoError(t, writer.WriteField("images", `[{"image_url":"{{SECRET_kkgoujxr}}","__fileRef":"request_file:images"}]`))
+	part, err := writer.CreateFormFile("images", "ref_0.png")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("png-bytes"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	engine := gin.New()
+	SetTaskRouter(engine)
+	send := func(idempotencyKey string) (int, string) {
+		upstreamBody = nil
+		request := httptest.NewRequest(http.MethodPost, "/v1/tasks/_auto", strings.NewReader(body.String()))
+		request.Header.Set("Content-Type", writer.FormDataContentType())
+		request.Header.Set("Authorization", "Bearer open")
+		request.Header.Set("Idempotency-Key", idempotencyKey)
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		return recorder.Code, recorder.Body.String()
+	}
+	code, response := send("r13-multipart-1")
+	require.Equal(t, http.StatusOK, code, response)
+	assert.Equal(t, int32(1), upstreamCalls.Load())
+	var sent struct {
+		Images []map[string]string `json:"images"`
+		Model  string              `json:"model"`
+	}
+	require.NoError(t, json.Unmarshal(upstreamBody, &sent))
+	assert.Equal(t, "gpt-image-2.6", sent.Model)
+	require.Len(t, sent.Images, 1, "the same file must not be sent twice: %s", string(upstreamBody))
+	assert.Equal(t, "data:image/png;base64,cG5nLWJ5dGVz", sent.Images[0]["image_url"])
+
+	code, response = send("r13-multipart-1")
+	require.Equal(t, http.StatusOK, code, response)
+	assert.Equal(t, int32(1), upstreamCalls.Load(), "an idempotent replay must not call the upstream twice")
+
+	badRequest := httptest.NewRequest(http.MethodPost, "/v1/tasks/_auto",
+		strings.NewReader(`{"model":"gpt-image-2.6","operation":"edit","prompt":"x","images":[{"image_url":"{{SECRET_kkgoujxr}}","__fileRef":"ref_0"}]}`))
+	badRequest.Header.Set("Content-Type", "application/json")
+	badRequest.Header.Set("Authorization", "Bearer open")
+	badRecorder := httptest.NewRecorder()
+	engine.ServeHTTP(badRecorder, badRequest)
+	require.Equal(t, http.StatusBadRequest, badRecorder.Code, badRecorder.Body.String())
+	assert.Contains(t, badRecorder.Body.String(), "invalid file reference")
 	assert.Equal(t, int32(1), upstreamCalls.Load())
 }

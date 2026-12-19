@@ -6,7 +6,7 @@ export const meta = {
     en: "ApiNebula image generation and editing",
     zh: "ApiNebula 图片生成与编辑",
   },
-  version: "2.0.0",
+  version: "2.1.0",
   author: { name: "Wischoicer" },
   baseUrl: "https://apinebula.cc",
   // Provider channels may fetch models and relay synchronous images from the
@@ -46,6 +46,13 @@ export const meta = {
     supported_operations: ["generate", "edit"],
     supported_aspect_ratios: ["1:1", "3:2", "2:3", "16:9", "9:16", "4:3", "3:4"],
     default_size: "1024x1024",
+    default_size_by_model: {
+      "gpt-image-2.5-flare": "3840x2160", "gpt-image-2.5-sunburst": "3840x2160",
+      "gpt-image-2.6-flare": "3840x2160", "gpt-image-2.6-sunburst": "3840x2160",
+    },    synchronous_models: [
+      "gemini-2.5-flash-image", "gemini-3-pro-image-preview", "gemini-3.1-flash-image",
+      "gemini-3.1-flash-lite-image", "gemini-nano-banana-2.1", "gemini-nano-banana-3",
+    ],
   },
   usageExamples: [
     { label: "generate one image", facts: { image_count: 1, operation: "generate" } },
@@ -113,29 +120,51 @@ function validateRequest(body) {
 }
 
 // Edit inputs arrive as requestBody.images entries and multipart files in
-// ctx.files. A FileReference.ref is request_file:<field>[#<index>]; the host
-// replaces that placeholder with the file bytes. A dataUrl entry carries the
-// same bytes inline for callers that do not upload a file part.
+// ctx.files. A multipart text field arrives as a JSON string, so decode it
+// before reading the entries. A FileReference.ref is
+// request_file:<field>[#<index>]; the host replaces that placeholder with the
+// file bytes. A dataUrl entry carries the same bytes inline for callers that do
+// not upload a file part. A reference is used once, whether it came from an
+// images entry or from ctx.files.
 function editImages(body, ctx, gemini) {
-  if (body.images === undefined && (!Array.isArray(ctx.files) || ctx.files.length === 0)) return [];
-  if (body.operation !== "edit") throw new Error("images are only supported for edit");
-  const entries = [];
-  if (body.images !== undefined) {
-    if (!Array.isArray(body.images) || body.images.length < 1 || body.images.length > 8) {
-      throw new Error("images must contain between 1 and 8 entries");
-    }
-    for (const entry of body.images) {
-      const item = objectValue(entry);
-      const value = trimmed(item.dataUrl) || trimmed(item.image_url) || trimmed(item.url) || (typeof entry === "string" ? trimmed(entry) : "");
-      entries.push({ ref: trimmed(item.__fileRef), mimeType: trimmed(item.mimeType), value: value, imageUrl: trimmed(item.image_url) || trimmed(item.url) });
-    }
-  }
   const files = Array.isArray(ctx.files) ? ctx.files : [];
+  const fileRefs = new Set();
   for (const file of files) {
     const ref = trimmed(objectValue(file).ref);
-    const match = /^request_file:images(?:#\d+)?$/.exec(ref);
-    if (!match) continue;
-    entries.push({ ref: ref, mimeType: trimmed(objectValue(file).mimeType), value: "", imageUrl: "" });
+    if (/^request_file:images(?:#\d+)?$/.test(ref)) fileRefs.add(ref);
+  }
+  if (body.images === undefined && fileRefs.size === 0) return [];
+  if (body.operation !== "edit") throw new Error("images are only supported for edit");
+  let declared = body.images;
+  if (typeof declared === "string") {
+    try {
+      declared = JSON.parse(declared);
+    } catch (e) {
+      throw new Error("images must be a JSON array");
+    }
+  }
+  if (!Array.isArray(declared)) throw new Error("images must contain between 1 and 8 entries");
+  const entries = [];
+  const seen = new Set();
+  const addRef = function (ref, mimeType) {
+    if (!/^request_file:images(?:#\d+)?$/.test(ref) || !fileRefs.has(ref)) throw new Error("images entry has an invalid file reference");
+    if (seen.has(ref)) return;
+    seen.add(ref);
+    entries.push({ ref: ref, mimeType: mimeType || "image/png", value: "", imageUrl: "" });
+  };
+  for (const entry of declared) {
+    const item = objectValue(entry);
+    const ref = trimmed(item.__fileRef);
+    if (ref) {
+      addRef(ref, trimmed(item.mimeType));
+      continue;
+    }
+    const value = trimmed(item.dataUrl) || trimmed(item.image_url) || trimmed(item.url) || (typeof entry === "string" ? trimmed(entry) : "");
+    entries.push({ ref: "", mimeType: trimmed(item.mimeType), value: value, imageUrl: trimmed(item.image_url) || trimmed(item.url) });
+  }
+  for (const file of files) {
+    const ref = trimmed(objectValue(file).ref);
+    if (fileRefs.has(ref)) addRef(ref, trimmed(objectValue(file).mimeType));
   }
   if (entries.length < 1 || entries.length > 8) throw new Error("images must contain between 1 and 8 entries");
   return entries.map(function (entry) {
