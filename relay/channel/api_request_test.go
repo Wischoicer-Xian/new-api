@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"testing"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -27,27 +30,38 @@ func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	require.ErrorIs(t, upstream.Context().Err(), context.Canceled)
 }
 
-func TestIsTLSHandshakeFailure(t *testing.T) {
+func TestIsRequestNotSentFailure(t *testing.T) {
 	t.Parallel()
 
 	handshake := errors.New(`Post "https://provider.example/tasks": net/http: TLS handshake timeout`)
-	if !isTLSHandshakeFailure(handshake) {
+	if !isRequestNotSentFailure(handshake) {
 		t.Errorf("a TLS handshake timeout must be reported as a handshake failure")
 	}
-	if !isTLSHandshakeFailure(fmt.Errorf("do request failed: %w", handshake)) {
+	if !isRequestNotSentFailure(fmt.Errorf("do request failed: %w", handshake)) {
 		t.Errorf("a wrapped handshake timeout must still be detected")
+	}
+	dialTimeout := &url.Error{Op: "Post", URL: "https://provider.example/tasks", Err: &net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded}}
+	if !isRequestNotSentFailure(fmt.Errorf("do request failed: %w", dialTimeout)) {
+		t.Errorf("a TCP dial timeout must be reported as a request-not-sent failure")
+	}
+	dialRefused := &url.Error{Op: "Post", URL: "https://provider.example/tasks", Err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}}
+	if !isRequestNotSentFailure(fmt.Errorf("do request failed: %w", dialRefused)) {
+		t.Errorf("a refused TCP dial must be reported as a request-not-sent failure")
 	}
 
 	// Failures after the request reached the wire keep the submit marker, so
 	// they must not be mistaken for a handshake failure.
 	for _, err := range []error{
 		nil,
+		&url.Error{Op: "Post", URL: "https://provider.example/tasks", Err: &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}},
+		&url.Error{Op: "Post", URL: "https://provider.example/tasks", Err: context.Canceled},
+		&net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded},
 		errors.New(`Post "https://provider.example/tasks": context deadline exceeded`),
 		errors.New(`Post "https://provider.example/tasks": EOF`),
 		errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority"),
 	} {
-		if isTLSHandshakeFailure(err) {
-			t.Errorf("%v must not be reported as a handshake failure", err)
+		if isRequestNotSentFailure(err) {
+			t.Errorf("%v must not be reported as a request-not-sent failure", err)
 		}
 	}
 }

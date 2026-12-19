@@ -385,14 +385,14 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// 9. 发送请求
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
-		// A TLS handshake that never completed proves the request was never
-		// written to the wire, so the provider cannot have accepted billable
-		// work. Surface it as a local error so the intent stays retryable and
-		// the reservation is refunded (WIS-964). The status still reflects the
-		// upstream timeout for the client.
-		var handshakeErr *channel.TLSHandshakeError
-		if errors.As(err, &handshakeErr) {
-			return nil, service.TaskErrorWrapperLocal(handshakeErr, "upstream_tls_handshake_timeout", http.StatusGatewayTimeout)
+		// A transport failure before the request was written proves the
+		// provider cannot have accepted billable work. Surface it as a local
+		// error so the intent stays retryable and the reservation is refunded
+		// (WIS-964). The status still reflects the upstream timeout for the
+		// client.
+		var notSentErr *channel.RequestNotSentError
+		if errors.As(err, &notSentErr) {
+			return nil, service.TaskErrorWrapperLocal(notSentErr, "upstream_request_not_sent", http.StatusGatewayTimeout)
 		}
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}

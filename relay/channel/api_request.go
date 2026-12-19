@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -581,12 +582,12 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			reason = fmt.Sprintf("%s %s: %v", urlErr.Op, req.URL.Host, urlErr.Err)
 		}
 		logger.LogError(c, common2.LogText("do request failed: %s", reason))
-		// A TLS handshake that never completed proves the HTTP request was
-		// never written to the wire. Preserve the original error chain so the
-		// task submit path can classify it; the generic branch below replaces
-		// the cause with a sanitized message and would hide the handshake.
-		if isTLSHandshakeFailure(err) {
-			return nil, &TLSHandshakeError{err: urlErr}
+		// A transport failure before the request was written proves the HTTP
+		// request never reached the wire. Preserve the original error chain so
+		// the task submit path can classify it; the generic branch below
+		// replaces the cause with a sanitized message and would hide it.
+		if isRequestNotSentFailure(err) {
+			return nil, &RequestNotSentError{err: urlErr}
 		}
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
@@ -651,15 +652,14 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
-		// A TLS handshake that never completed means the HTTP request was
-		// never written to the wire, so the provider cannot have accepted
-		// billable work. Roll the submit-attempt marker back so the intent is
-		// recorded as a retryable local rejection instead of an unknown
-		// acceptance that blocks every same-key replay (WIS-964). Any other
-		// transport failure keeps the marker: the request may have reached
-		// the provider even though its reply did not come back.
-		var handshakeErr *TLSHandshakeError
-		if errors.As(err, &handshakeErr) {
+		// A failure before the HTTP request was written proves the provider
+		// cannot have accepted billable work. Roll the submit-attempt marker
+		// back so the intent is recorded as a retryable local rejection
+		// instead of an unknown acceptance that blocks every same-key replay
+		// (WIS-964). Any other transport failure keeps the marker: the request
+		// may have reached the provider even though its reply did not come back.
+		var notSentErr *RequestNotSentError
+		if errors.As(err, &notSentErr) {
 			c.Set(jsplugin.ContextKeySubmitAttempted, false)
 		}
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -667,31 +667,44 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	return resp, nil
 }
 
-// TLSHandshakeError marks a transport failure that happened before the HTTP
-// request was written. The relay uses it to keep the intent retryable and
-// refund the reservation, while the status code still reflects the upstream
-// timeout.
-type TLSHandshakeError struct {
+// RequestNotSentError marks a transport failure that provably happened before
+// the HTTP request was written. The relay uses it to keep the intent retryable
+// and refund the reservation, while the status code still reflects the
+// upstream timeout.
+type RequestNotSentError struct {
 	err error
 }
 
-func (e *TLSHandshakeError) Error() string { return e.err.Error() }
-func (e *TLSHandshakeError) Unwrap() error { return e.err }
+func (e *RequestNotSentError) Error() string { return e.err.Error() }
+func (e *RequestNotSentError) Unwrap() error { return e.err }
 
-// isTLSHandshakeFailure reports whether err is net/http's unexported
-// tlsHandshakeTimeoutError. Its message is a stable part of the standard
-// library's transport contract and is the only signal available to callers.
-func isTLSHandshakeFailure(err error) bool {
+// isRequestNotSentFailure reports whether err provably happened before the
+// HTTP request was written to the wire. A TLS handshake timeout and any
+// failure whose outermost network operation is "dial" leave the request
+// unwritten, while a timeout during the response read, a cancellation after
+// dial or a broken connection does not.
+func isRequestNotSentFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	// types.NewError may hide the upstream message, so unwrap to the url.Error
-	// net/http returns and inspect its cause rather than the rendered text.
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return strings.Contains(urlErr.Err.Error(), "net/http: TLS handshake timeout")
+	if !errors.As(err, &urlErr) || urlErr.Err == nil {
+		// types.NewError may hide the url.Error and keep only the rendered
+		// text, so fall back to the standard library's stable message.
+		return strings.Contains(err.Error(), "net/http: TLS handshake timeout")
 	}
-	return strings.Contains(err.Error(), "net/http: TLS handshake timeout")
+	if strings.Contains(urlErr.Err.Error(), "net/http: TLS handshake timeout") {
+		return true
+	}
+	// A dial failure is wrapped in *net.OpError with Op "dial": the TCP
+	// connection never opened, so no request byte could have been written.
+	// Checking the operation avoids treating a read timeout or a cancellation
+	// that happens after the request was written as safely retryable.
+	var opErr *net.OpError
+	if errors.As(urlErr.Err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return false
 }
 
 func newTaskAPIRequest(c *gin.Context, fullRequestURL string, requestBody io.Reader) (*http.Request, error) {
