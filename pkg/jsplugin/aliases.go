@@ -92,6 +92,8 @@ type (
 	WebSocketRequest       = pluginkit.WebSocketRequest
 )
 
+var SubmitDescriptorClaims = pluginkit.SubmitDescriptorClaims
+
 const (
 	APIVersion1              = pluginkit.APIVersion1
 	BodyForm                 = pluginkit.BodyForm

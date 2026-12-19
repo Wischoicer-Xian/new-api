@@ -335,7 +335,10 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeTaskPlugin {
 			if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
 				privateData.CredentialAccount = credential.AccountID
-			} else if platform == "apinebula-connect" && relayInfo.ApiKey != "" {
+			} else if relayInfo.ChannelMeta.ChannelIsMultiKey && relayInfo.ApiKey != "" {
+				// A multi-key plugin channel may rotate its keys. Bind the task
+				// to the digest of the line that submitted it so every poll and
+				// artifact read uses the same upstream identity.
 				privateData.SubmitKeyDigest = fmt.Sprintf("%x", common.Sha256Raw([]byte(relayInfo.ApiKey)))
 			}
 			// Refer to the immutable revision instead of copying proxy

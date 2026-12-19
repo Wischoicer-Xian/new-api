@@ -133,6 +133,12 @@ func (databaseArtifactStore) Persist(ctx context.Context, task *model.Task, arti
 	}, nil
 }
 
+// IsInlineImageURL reports whether a task result carries a finished picture
+// inline, as opposed to a proxy or remote URL.
+func IsInlineImageURL(rawURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "data:image/")
+}
+
 func PrepareInlineImage(taskID, rawURL string) (*model.TaskArtifactBlob, error) {
 	reader, ok := taskArtifactInlineData(rawURL)
 	if !ok || !GetTaskArtifactStore().Enabled() {

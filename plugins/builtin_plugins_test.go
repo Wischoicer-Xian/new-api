@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var expectedKeys = []string{"alibaba", "apinebula-connect", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -178,14 +178,6 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			plugin, registerErr := registry.RegisterFactory(source, jsplugin.Options{Key: key})
 			require.NoError(t, registerErr)
 
-			if key == "apinebula-connect" {
-				assert.Empty(t, plugin.Meta.Protocols)
-				assert.Equal(t, []string{"generate", "edit"}, plugin.Meta.UsageSchema["operation"].Enum)
-				for _, hook := range []string{"buildSubmitRequest", "parseSubmitResponse", "buildQueryRequest", "parseTaskResult", "extractUsage", "extractUsageOnComplete", "listArtifacts", "buildContentRequest"} {
-					assert.True(t, plugin.Engine.HasExport(hook), hook)
-				}
-				return
-			}
 			var responsesClaim jsplugin.ProtocolClaim
 			foundResponses := false
 			for _, claim := range plugin.Meta.Protocols {
@@ -248,9 +240,6 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 	bodyOverrides := map[string]map[string]any{}
 	for _, key := range expectedKeys {
-		if key == "apinebula-connect" {
-			continue
-		}
 		t.Run(key, func(t *testing.T) {
 			source, sourceErr := Source(key)
 			require.NoError(t, sourceErr)

@@ -120,11 +120,11 @@ func registerCredentialTaskPlugin(t *testing.T, key string) *pluginruntime.Loade
 	return plugin
 }
 
-func TestApiNebulaStaticKeyIsolation(t *testing.T) {
+func TestTaskPluginStaticKeyIsolation(t *testing.T) {
 	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
-		ChannelType: constant.ChannelTypeTaskPlugin, ApiKey: "second",
+		ChannelType: constant.ChannelTypeTaskPlugin, ChannelIsMultiKey: true, ApiKey: "second",
 	}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
-	task := model.InitTask("apinebula-connect", info)
+	task := model.InitTask("external-image-plugin", info)
 	require.NotEmpty(t, task.PrivateData.SubmitKeyDigest)
 	require.Empty(t, task.PrivateData.Key)
 	adaptor := &TaskAdaptor{}
