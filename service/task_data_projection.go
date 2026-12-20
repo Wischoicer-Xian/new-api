@@ -7,18 +7,44 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 )
 
 const (
-	// maxProjectedImageTaskDataBytes bounds task.Data for one task-plugin
-	// image operation. Polling and artifact retrieval only need small URLs.
+	// maxProjectedImageTaskDataBytes bounds the encoded JSON task.Data for one
+	// task-plugin image operation. Polling and artifact retrieval only need
+	// small URLs.
 	maxProjectedImageTaskDataBytes = 64 << 10
 	maxProjectedImageTaskURLLen    = 4096
 	maxProjectedImageTaskScalarLen = 256
+
+	// Task-plugin image actions are the generate/edit contract shared with
+	// wis-plugins/apinebula-connect usageSchema.operation. They stay local on
+	// purpose: constant.TaskActionGenerate is a legacy video alias that
+	// NormalizeTaskAction maps to image_to_video.
+	imageTaskPluginGenerateAction = "generate"
+	imageTaskPluginEditAction     = "edit"
 )
+
+const (
+	imageURLDropInvalid  = "invalid_url"
+	imageURLDropOverlong = "overlong_url"
+)
+
+type imageTaskDataDropCounts struct {
+	DetailInvalidURL  int
+	DetailOverlongURL int
+	DetailOversize    int
+	ImagesInvalidURL  int
+	ImagesOverlongURL int
+	ImagesOversize    int
+}
+
+func (c imageTaskDataDropCounts) anyDropped() bool {
+	return c.DetailInvalidURL > 0 || c.DetailOverlongURL > 0 || c.DetailOversize > 0 ||
+		c.ImagesInvalidURL > 0 || c.ImagesOverlongURL > 0 || c.ImagesOversize > 0
+}
 
 type projectedImageTaskDetail struct {
 	Data []projectedImageTaskEntry `json:"data"`
@@ -43,6 +69,10 @@ type projectedImageTaskData struct {
 // and artifact retrieval read. The upstream response body itself (prompt
 // echoes, inline base64 and data: URLs, status envelopes) is never persisted.
 // Other tasks keep their bytes unchanged.
+//
+// URLs that fail validation or do not fit the size cap are dropped; a fixed
+// Warn line reports counts by reason without quoting any URL. The task keeps
+// its outcome, so a dropped detail entry simply has no artifact.
 func ProjectTaskPluginImageData(ctx context.Context, task *model.Task, action string, raw []byte) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if !isTaskPluginImageAction(task, action) || len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -61,23 +91,32 @@ func ProjectTaskPluginImageData(ctx context.Context, task *model.Task, action st
 		projected.StoredImage = true
 	}
 	budget := maxProjectedImageTaskDataBytes
-	exhausted, validEntries := false, 0
+	exhausted := false
+	drops := imageTaskDataDropCounts{}
+	validDetail, validImages := 0, 0
 	if detail, ok := source["detail"].(map[string]any); ok {
 		if entries, ok := detail["data"].([]any); ok {
 			for _, value := range entries {
 				entry, ok := value.(map[string]any)
 				if !ok {
+					drops.DetailInvalidURL++
 					continue
 				}
 				text, ok := entry["download_url"].(string)
 				if !ok {
+					drops.DetailInvalidURL++
 					continue
 				}
-				url := projectedImageTaskURL(text)
-				if url == "" {
+				url, reason := projectedImageTaskURL(text)
+				if reason == imageURLDropOverlong {
+					drops.DetailOverlongURL++
 					continue
 				}
-				validEntries++
+				if reason != "" {
+					drops.DetailInvalidURL++
+					continue
+				}
+				validDetail++
 				if exhausted || len(url)+1 > budget {
 					exhausted = true
 					continue
@@ -94,13 +133,19 @@ func ProjectTaskPluginImageData(ctx context.Context, task *model.Task, action st
 		for _, value := range values {
 			text, ok := value.(string)
 			if !ok {
+				drops.ImagesInvalidURL++
 				continue
 			}
-			url := projectedImageTaskURL(text)
-			if url == "" {
+			url, reason := projectedImageTaskURL(text)
+			if reason == imageURLDropOverlong {
+				drops.ImagesOverlongURL++
 				continue
 			}
-			validEntries++
+			if reason != "" {
+				drops.ImagesInvalidURL++
+				continue
+			}
+			validImages++
 			if exhausted || len(url)+1 > budget {
 				exhausted = true
 				continue
@@ -114,11 +159,24 @@ func ProjectTaskPluginImageData(ctx context.Context, task *model.Task, action st
 		logger.LogWarn(ctx, common.LogText("task %s image task data projection failed; dropped %d bytes", task.TaskID, len(raw)))
 		return []byte("{}")
 	}
-	if len(encoded) > maxProjectedImageTaskDataBytes {
-		return truncateProjectedImageTaskData(ctx, task.TaskID, projected, len(raw), validEntries)
+	keptDetail, keptImages := 0, len(projected.Images)
+	if projected.Detail != nil {
+		keptDetail = len(projected.Detail.Data)
 	}
-	logger.LogDebug(ctx, "task %s image task data projected original_bytes=%d projected_bytes=%d",
-		task.TaskID, len(raw), len(encoded))
+	if len(encoded) > maxProjectedImageTaskDataBytes {
+		encoded, keptDetail, keptImages = truncateProjectedImageTaskData(projected)
+	}
+	drops.DetailOversize = validDetail - keptDetail
+	drops.ImagesOversize = validImages - keptImages
+	if drops.anyDropped() {
+		logger.LogWarn(ctx, common.LogText(
+			"task %s image task data dropped entries: detail_invalid_url=%d detail_overlong_url=%d detail_oversize=%d images_invalid_url=%d images_overlong_url=%d images_oversize=%d original_bytes=%d kept_bytes=%d",
+			task.TaskID, drops.DetailInvalidURL, drops.DetailOverlongURL, drops.DetailOversize,
+			drops.ImagesInvalidURL, drops.ImagesOverlongURL, drops.ImagesOversize, len(raw), len(encoded)))
+	} else {
+		logger.LogDebug(ctx, "task %s image task data projected original_bytes=%d projected_bytes=%d",
+			task.TaskID, len(raw), len(encoded))
+	}
 	return encoded
 }
 
@@ -127,7 +185,7 @@ func isTaskPluginImageAction(task *model.Task, action string) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case constant.TaskActionGenerate, "edit":
+	case imageTaskPluginGenerateAction, imageTaskPluginEditAction:
 		return true
 	default:
 		return false
@@ -146,24 +204,28 @@ func projectedImageTaskString(value any) string {
 	return text
 }
 
-func projectedImageTaskURL(value string) string {
+// projectedImageTaskURL keeps the strict absolute http(s) URL rule used at
+// persistence time. It returns the URL or a fixed drop reason.
+func projectedImageTaskURL(value string) (string, string) {
 	url := strings.TrimSpace(value)
-	if url == "" || len(url) > maxProjectedImageTaskURLLen {
-		return ""
+	if len(url) > maxProjectedImageTaskURLLen {
+		return "", imageURLDropOverlong
 	}
 	for i := range len(url) {
 		if code := url[i]; code <= 0x20 || code == 0x7f {
-			return ""
+			return "", imageURLDropInvalid
 		}
 	}
 	parsed, err := neturl.Parse(url)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return ""
+		return "", imageURLDropInvalid
 	}
-	return url
+	return url, ""
 }
 
-func truncateProjectedImageTaskData(ctx context.Context, taskID string, projected projectedImageTaskData, originalBytes, validEntries int) []byte {
+// truncateProjectedImageTaskData keeps the longest prefix of detail entries
+// and then images that fits the size cap, and reports how many of each stay.
+func truncateProjectedImageTaskData(projected projectedImageTaskData) ([]byte, int, int) {
 	originalDetail, originalImages := 0, len(projected.Images)
 	if projected.Detail != nil {
 		originalDetail = len(projected.Detail.Data)
@@ -186,7 +248,7 @@ func truncateProjectedImageTaskData(ctx context.Context, taskID string, projecte
 	}
 	base, ok := encodeWith(0, 0)
 	if !ok {
-		return []byte("{}")
+		return []byte("{}"), 0, 0
 	}
 	largestFitting := func(limit int, try func(int) ([]byte, bool)) (int, []byte) {
 		low, high, best, bestEncoded := 0, limit, 0, base
@@ -209,10 +271,5 @@ func truncateProjectedImageTaskData(ctx context.Context, taskID string, projecte
 	imageCount, encoded := largestFitting(originalImages, func(count int) ([]byte, bool) {
 		return encodeWith(detailCount, count)
 	})
-	logger.LogWarn(ctx, common.LogText(
-		"task %s image task data exceeded %d bytes (original=%d); kept=%d bytes dropped_entries=%d",
-		taskID, maxProjectedImageTaskDataBytes, originalBytes, len(encoded),
-		validEntries-detailCount-imageCount,
-	))
-	return encoded
+	return encoded, detailCount, imageCount
 }

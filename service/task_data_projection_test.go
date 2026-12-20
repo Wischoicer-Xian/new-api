@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,7 +36,23 @@ func imageTaskWithPluginExecution(taskID, action string) *model.Task {
 	}
 }
 
+func captureWarnOutput(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var output bytes.Buffer
+	common.LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &output
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		common.LogWriterMu.Unlock()
+	})
+	return &output
+}
+
 func TestProjectTaskPluginImageDataKeepsOnlyPollingAndArtifactFields(t *testing.T) {
+	output := captureWarnOutput(t)
 	task := imageTaskWithPluginExecution("task_projection_fields", "generate")
 	raw := []byte(`{
 		"id":"upstream-1","object":"image.task","model":"image-model","status":"completed",
@@ -59,6 +78,26 @@ func TestProjectTaskPluginImageDataKeepsOnlyPollingAndArtifactFields(t *testing.
 	} {
 		assert.NotContains(t, string(projected), forbidden)
 	}
+	warn := output.String()
+	assert.Contains(t, warn, "task task_projection_fields image task data dropped entries:")
+	assert.Contains(t, warn, "detail_invalid_url=1")
+	assert.Contains(t, warn, "images_invalid_url=2")
+	assert.NotContains(t, warn, "data:image")
+	assert.NotContains(t, warn, "https://cdn.example/")
+}
+
+func TestProjectTaskPluginImageDataActionVocabulary(t *testing.T) {
+	raw := []byte(`{"prompt":"keep","detail":{"data":[{"download_url":"https://cdn.example/1.png"}]}}`)
+	want := `{"detail":{"data":[{"download_url":"https://cdn.example/1.png"}]}}`
+	task := imageTaskWithPluginExecution("task_action_vocabulary", "generate")
+	for _, action := range []string{"generate", "edit", "EDIT", " edit ", "Generate"} {
+		projected := ProjectTaskPluginImageData(context.Background(), task, action, raw)
+		assert.JSONEq(t, want, string(projected), "action=%q must project", action)
+	}
+	for _, action := range []string{"image_to_video", "text_to_image", "image_to_image", "remix", "edti", ""} {
+		projected := ProjectTaskPluginImageData(context.Background(), task, action, raw)
+		assert.Equal(t, raw, projected, "action=%q must stay untouched", action)
+	}
 }
 
 func TestProjectTaskPluginImageDataLeavesOtherTasksUntouched(t *testing.T) {
@@ -80,7 +119,39 @@ func TestProjectTaskPluginImageDataLeavesOtherTasksUntouched(t *testing.T) {
 	}
 }
 
+func TestProjectTaskPluginImageDataDropsInvalidURLsWithWarn(t *testing.T) {
+	output := captureWarnOutput(t)
+	task := imageTaskWithPluginExecution("task_projection_urls", "generate")
+	overlong := "https://cdn.example/" + strings.Repeat("b", 4096) + ".png"
+	raw := []byte(`{
+		"images":["https://cdn.example/inline.png","ftp://cdn.example/inline-ftp.png"],
+		"detail":{"data":[
+			{"download_url":"https://cdn.example/ok.png"},
+			{"download_url":"http://cdn.example/plain.png"},
+			{"download_url":"ftp://cdn.example/ftp.png"},
+			{"download_url":"file://cdn.example/file.png"},
+			{"download_url":"//cdn.example/proto-relative.png"},
+			{"download_url":"https://cdn.example/space here.png"},
+			{"download_url":` + strconv.Quote(overlong) + `},
+			{"download_url":"data:image/png;base64,aGVsbG8="},
+			{"download_url":123},
+			{"other":"missing-download-url"}
+		]}
+	}`)
+	projected := ProjectTaskPluginImageData(context.Background(), task, "generate", raw)
+	assert.JSONEq(t, `{
+		"images":["https://cdn.example/inline.png"],
+		"detail":{"data":[{"download_url":"https://cdn.example/ok.png"},{"download_url":"http://cdn.example/plain.png"}]}
+	}`, string(projected))
+	warn := output.String()
+	assert.Contains(t, warn, "task task_projection_urls image task data dropped entries: detail_invalid_url=7 detail_overlong_url=1 detail_oversize=0 images_invalid_url=1 images_overlong_url=0 images_oversize=0")
+	for _, dropped := range []string{"ftp://", "file://", "proto-relative", "space here", overlong, "data:image", "missing-download-url"} {
+		assert.NotContains(t, warn, dropped)
+	}
+}
+
 func TestProjectTaskPluginImageDataBoundsOversizedInput(t *testing.T) {
+	output := captureWarnOutput(t)
 	task := imageTaskWithPluginExecution("task_projection_oversize", "generate")
 	long := strings.Repeat("a", 1024)
 	entries := make([]string, 0, 80)
@@ -89,56 +160,107 @@ func TestProjectTaskPluginImageDataBoundsOversizedInput(t *testing.T) {
 	}
 	raw := []byte(`{"model":"image-model","detail":{"data":[` + strings.Join(entries, ",") + `]}}`)
 	projected := ProjectTaskPluginImageData(context.Background(), task, "generate", raw)
-	assert.LessOrEqual(t, len(projected), maxProjectedImageTaskDataBytes)
+	assert.LessOrEqual(t, len(projected), 64<<10)
 	var parsed map[string]any
 	require.NoError(t, common.Unmarshal(projected, &parsed))
 	require.Equal(t, "image-model", parsed["model"])
 	detail := parsed["detail"].(map[string]any)
 	data := detail["data"].([]any)
 	require.NotEmpty(t, data)
-	assert.True(t, strings.HasPrefix(data[0].(map[string]any)["download_url"].(string), "https://cdn.example/"))
+	assert.Equal(t, "https://cdn.example/"+long+"-0.png", data[0].(map[string]any)["download_url"])
+	lastURL := data[len(data)-1].(map[string]any)["download_url"].(string)
+	assert.Equal(t, "https://cdn.example/"+long+"-"+strconv.Itoa(len(data)-1)+".png", lastURL,
+		"truncation keeps a contiguous prefix of detail entries")
+	warn := output.String()
+	assert.Contains(t, warn, "detail_oversize="+strconv.Itoa(80-len(data)))
+	assert.Contains(t, warn, "detail_invalid_url=0 detail_overlong_url=0")
+	assert.NotContains(t, warn, long)
 
-	hugeURL := `{"images":["https://cdn.example/` + strings.Repeat("a", maxProjectedImageTaskURLLen) + `"],
+	output.Reset()
+	hugeURL := `{"images":["https://cdn.example/` + strings.Repeat("c", 4096) + `"],
 		"detail":{"data":[{"download_url":"https://cdn.example/only.png"}]}}`
 	assert.JSONEq(t,
 		`{"detail":{"data":[{"download_url":"https://cdn.example/only.png"}]}}`,
 		string(ProjectTaskPluginImageData(context.Background(), task, "generate", []byte(hugeURL))),
 	)
+	assert.Contains(t, output.String(), "images_overlong_url=1")
+	assert.NotContains(t, output.String(), strings.Repeat("c", 64))
+
+	output.Reset()
 	assert.Equal(t, []byte("{}"), ProjectTaskPluginImageData(context.Background(), task, "generate", []byte(`not-json`)))
 	assert.Equal(t, []byte("{}"), ProjectTaskPluginImageData(context.Background(), task, "generate", []byte(`["array"]`)))
+	assert.Contains(t, output.String(), "task task_projection_oversize image task data is not a JSON object; dropped 8 bytes")
+	assert.Contains(t, output.String(), "task task_projection_oversize image task data is not a JSON object; dropped 9 bytes")
+}
+
+func TestProjectTaskPluginImageDataLogsBudgetDropAndKeepsPrefix(t *testing.T) {
+	output := captureWarnOutput(t)
+	task := imageTaskWithPluginExecution("task_projection_budget", "generate")
+	const urlLen = 4096
+	prefix := "https://cdn.example/"
+	urls := make([]string, 0, 17)
+	entries := make([]string, 0, 17)
+	for i := range 17 {
+		suffix := fmt.Sprintf("-%02d.png", i)
+		url := prefix + strings.Repeat("b", urlLen-len(prefix)-len(suffix)) + suffix
+		require.Len(t, url, urlLen)
+		urls = append(urls, url)
+		entries = append(entries, fmt.Sprintf(`{"download_url":%q}`, url))
+	}
+	raw := []byte(`{"detail":{"data":[` + strings.Join(entries, ",") + `]}}`)
+	projected := ProjectTaskPluginImageData(context.Background(), task, "generate", raw)
+	assert.LessOrEqual(t, len(projected), 64<<10)
+	var parsed map[string]any
+	require.NoError(t, common.Unmarshal(projected, &parsed))
+	data := parsed["detail"].(map[string]any)["data"].([]any)
+	require.Len(t, data, 15, "15 full-length URLs fit the 64 KiB budget")
+	for i, entry := range data {
+		assert.Equal(t, urls[i], entry.(map[string]any)["download_url"], "kept detail entry %d", i)
+	}
+	warn := output.String()
+	assert.Contains(t, warn, "task task_projection_budget image task data dropped entries: detail_invalid_url=0 detail_overlong_url=0 detail_oversize=2 images_invalid_url=0 images_overlong_url=0 images_oversize=0")
+	assert.Contains(t, warn, "original_bytes="+strconv.Itoa(len(raw)))
+	assert.Contains(t, warn, "kept_bytes="+strconv.Itoa(len(projected)))
+	assert.NotContains(t, warn, strings.Repeat("b", 64))
 }
 
 func TestBatchTaskPollingProjectsImageTaskData(t *testing.T) {
-	truncate(t)
-	const channelID = 9001
-	seedTaskPollingChannel(t, channelID, true)
-	task := imageTaskWithPluginExecution("task_batch_image", "generate")
-	task.UserId = 1
-	task.ChannelId = channelID
-	task.Progress = "30%"
-	task.UpdatedAt = time.Now().Unix()
-	task.CreatedAt = time.Now().Unix()
-	task.PrivateData.UpstreamTaskID = "upstream-batch-image"
-	require.NoError(t, model.DB.Create(task).Error)
-	adaptor := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
-		"upstream-batch-image": {
-			TaskInfo: relaycommon.TaskInfo{TaskID: "upstream-batch-image", Status: model.TaskStatusSuccess, Progress: "100%"},
-			Data: map[string]any{
-				"id": "upstream-batch-image", "status": "completed", "prompt": "private prompt echo",
-				"detail": map[string]any{"data": []any{
-					map[string]any{"download_url": "https://cdn.example/batch.png", "b64_json": "aGVsbG8="},
-				}},
-			},
-		},
-	}}
-	require.NoError(t, UpdateBatchTasks(context.Background(), adaptor,
-		map[int][]string{channelID: {"upstream-batch-image"}},
-		map[string]*model.Task{"upstream-batch-image": task},
-	))
-	var persisted model.Task
-	require.NoError(t, model.DB.First(&persisted, task.ID).Error)
-	assert.EqualValues(t, model.TaskStatusSuccess, persisted.Status)
-	assert.JSONEq(t, `{"detail":{"data":[{"download_url":"https://cdn.example/batch.png"}]}}`, string(persisted.Data))
+	for _, action := range []string{"generate", "edit"} {
+		t.Run(action, func(t *testing.T) {
+			truncate(t)
+			const channelID = 9001
+			seedTaskPollingChannel(t, channelID, true)
+			upstreamID := "upstream-batch-" + action
+			task := imageTaskWithPluginExecution("task_batch_image_"+action, action)
+			task.UserId = 1
+			task.ChannelId = channelID
+			task.Progress = "30%"
+			task.UpdatedAt = time.Now().Unix()
+			task.CreatedAt = time.Now().Unix()
+			task.PrivateData.UpstreamTaskID = upstreamID
+			require.NoError(t, model.DB.Create(task).Error)
+			adaptor := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
+				upstreamID: {
+					TaskInfo: relaycommon.TaskInfo{TaskID: upstreamID, Status: model.TaskStatusSuccess, Progress: "100%"},
+					Data: map[string]any{
+						"id": upstreamID, "status": "completed", "prompt": "private prompt echo",
+						"detail": map[string]any{"data": []any{
+							map[string]any{"download_url": "https://cdn.example/" + action + ".png", "b64_json": "aGVsbG8="},
+						}},
+					},
+				},
+			}}
+			require.NoError(t, UpdateBatchTasks(context.Background(), adaptor,
+				map[int][]string{channelID: {upstreamID}},
+				map[string]*model.Task{upstreamID: task},
+			))
+			var persisted model.Task
+			require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+			assert.EqualValues(t, model.TaskStatusSuccess, persisted.Status)
+			assert.JSONEq(t, fmt.Sprintf(`{"detail":{"data":[{"download_url":"https://cdn.example/%s.png"}]}}`, action),
+				string(persisted.Data))
+		})
+	}
 }
 
 func TestBuildTaskPluginViewReadsLegacyTaskDataShape(t *testing.T) {

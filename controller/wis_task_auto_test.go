@@ -174,6 +174,10 @@ func TestWisAutoSubmitResolvesModelAndPreservesNativeInvariants(t *testing.T) {
 	assert.Equal(t, constant.TaskPlatform(plugin.Meta.Key), persisted.Platform)
 	assert.Equal(t, "vendor-auto-1", persisted.PrivateData.UpstreamTaskID)
 	assert.NotEmpty(t, persisted.PrivateData.SubmitKeyDigest, "multi-key channel binds the submitting key")
+	assert.JSONEq(t, fmt.Sprintf(`{"model":%q}`, info.OriginModelName), string(persisted.Data),
+		"_auto submit snapshot keeps only the model, not the upstream response")
+	assert.NotContains(t, string(persisted.Data), "vendor-auto-1")
+	assert.NotContains(t, string(persisted.Data), `"status"`)
 	var intent model.TaskSubmitIntent
 	require.NoError(t, database.First(&intent).Error)
 	assert.Equal(t, "task_auto_public", intent.PublicTaskID)

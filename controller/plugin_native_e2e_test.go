@@ -669,11 +669,30 @@ export function ingress(ctx, req) {
 	assert.Equal(t, "kling-v3", gjson.Get(sent, "model_name").Str)
 }
 
-// TestApiNebulaConnectSubmitPollAndArtifact drives the real builtin plugin
-// through the generic task entry: submit, durable insert, shared polling and
-// artifact projection. The upstream is a local httptest server, so no paid
-// ApiNebula call is made.
 func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
+	for _, tc := range []struct {
+		operation   string
+		submitPath  string
+		requestBody string
+	}{
+		{
+			operation:   "generate",
+			submitPath:  "/v1/image-tasks/generations",
+			requestBody: `{"model":"gpt-image-2.6","operation":"generate","prompt":"a quiet mountain lake"}`,
+		},
+		{
+			operation:   "edit",
+			submitPath:  "/v1/image-tasks/edits",
+			requestBody: `{"model":"gpt-image-2.6","operation":"edit","prompt":"a quiet mountain lake","images":[{"image_url":"https://cdn.example/reference.png"}]}`,
+		},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			testApiNebulaConnectSubmitPollAndArtifact(t, tc.operation, tc.submitPath, tc.requestBody)
+		})
+	}
+}
+
+func testApiNebulaConnectSubmitPollAndArtifact(t *testing.T, operation, submitPath, requestBody string) {
 	gin.SetMode(gin.TestMode)
 	service.InitHttpClient()
 	plugin := registerWisImagePlugin(t)
@@ -707,7 +726,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/image-tasks/generations":
+		case r.Method == http.MethodPost && r.URL.Path == submitPath:
 			submitCalls.Add(1)
 			assert.Equal(t, "Bearer sk-test", r.Header.Get("Authorization"))
 			var body struct {
@@ -753,7 +772,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 
 	submitRecorder := httptest.NewRecorder()
 	submitContext, _ := gin.CreateTestContext(submitRecorder)
-	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/"+plugin.Meta.Key+"", strings.NewReader(`{"model":"gpt-image-2.6","operation":"generate","prompt":"a quiet mountain lake"}`))
+	submitContext.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/"+plugin.Meta.Key+"", strings.NewReader(requestBody))
 	submitContext.Request.Header.Set("Content-Type", "application/json")
 	submitContext.Params = gin.Params{{Key: "key", Value: plugin.Meta.Key}}
 	common.SetContextKey(submitContext, constant.ContextKeyUserId, 7)
@@ -786,6 +805,7 @@ func TestApiNebulaConnectSubmitPollAndArtifact(t *testing.T) {
 	var persisted model.Task
 	require.NoError(t, database.Where("task_id = ?", "task_apinebula_public").First(&persisted).Error)
 	assert.Equal(t, constant.TaskPlatform(plugin.Meta.Key), persisted.Platform)
+	assert.Equal(t, operation, persisted.Action)
 	assert.Equal(t, "apinebula-private-1", persisted.PrivateData.UpstreamTaskID)
 	require.NotEmpty(t, persisted.PrivateData.SubmitKeyDigest)
 	assert.JSONEq(t, fmt.Sprintf(`{"model":%q}`, relayInfo.OriginModelName), string(persisted.Data),
@@ -966,6 +986,13 @@ func TestApiNebulaOversizedPollDataIsTruncatedWithoutFailingTask(t *testing.T) {
 	assert.LessOrEqual(t, len(persisted.Data), 64<<10)
 	assert.NotContains(t, string(persisted.Data), "private prompt echo")
 	assert.Contains(t, string(persisted.Data), "https://cdn.example/")
+	var projected map[string]any
+	require.NoError(t, common.Unmarshal(persisted.Data, &projected))
+	projectedData, ok := projected["detail"].(map[string]any)["data"].([]any)
+	require.True(t, ok)
+	require.NotEmpty(t, projectedData)
+	firstURL, _ := projectedData[0].(map[string]any)["download_url"].(string)
+	assert.Equal(t, "https://cdn.example/"+long+"-0.png", firstURL, "truncation keeps the leading artifact")
 	artifacts, err := relay.GetTaskAdaptor(persisted.Platform).(relaychannel.TaskArtifactProvider).ListArtifacts(&persisted)
 	require.NoError(t, err)
 	require.NotEmpty(t, artifacts)
