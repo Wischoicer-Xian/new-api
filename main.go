@@ -172,6 +172,9 @@ func main() {
 	// 入账事务提交后异步收敛 user:{id} 缓存；失败时由本任务重试，只删缓存不修改 quota。
 	model.StartWischoicerCacheScanTask()
 	model.StartTokenQuotaHoldSweep()
+	// 终态结算台账的兜底扫描（仅 master 节点）：推进停在 pending 的终态结算行，
+	// 把卡住的 applying 行转人工并告警（WIS #83 / #88）。
+	service.StartTaskSettlementSweep()
 
 	// Report this process as a system instance so the System Info page can show
 	// all currently alive nodes in multi-instance deployments.

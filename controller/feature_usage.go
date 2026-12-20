@@ -117,6 +117,26 @@ func GetFeatureUsageTasks(c *gin.Context) {
 
 // GetFeatureUsageDetails GET /api/log/self/feature-usage/details（RFC §4.3）。
 func GetFeatureUsageDetails(c *gin.Context) {
+	featureUsageDetails(c, false)
+}
+
+// GetManagedFeatureUsageDetails serves the fee-read mount
+// /api/internal/wischoicer/fees/:id/details. It is the customer-facing details
+// list plus the request chain ids (WIS #83 / #88): the fee reader deduplicates
+// by provider receipt id, and the self endpoint keeps cropping those ids
+// (WIS-514).
+func GetManagedFeatureUsageDetails(c *gin.Context) {
+	featureUsageDetails(c, true)
+}
+
+// feeReadUsageDetailItem is the fee-read projection of one detail item.
+type feeReadUsageDetailItem struct {
+	model.FeatureUsageDetailItem
+	RequestID         *string `json:"request_id"`
+	UpstreamRequestID *string `json:"upstream_request_id"`
+}
+
+func featureUsageDetails(c *gin.Context, withRequestChain bool) {
 	userId := c.GetInt("id")
 	start, end, ok := parseFeatureUsageRange(c)
 	if !ok {
@@ -139,7 +159,21 @@ func GetFeatureUsageDetails(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, result)
+	if !withRequestChain {
+		common.ApiSuccess(c, result)
+		return
+	}
+	items := make([]feeReadUsageDetailItem, 0, len(result.Items))
+	for _, item := range result.Items {
+		items = append(items, feeReadUsageDetailItem{
+			FeatureUsageDetailItem: item,
+			RequestID:              item.RequestID,
+			UpstreamRequestID:      item.UpstreamRequestID,
+		})
+	}
+	common.ApiSuccess(c, gin.H{
+		"page": result.Page, "page_size": result.PageSize, "total": result.Total, "items": items,
+	})
 }
 
 // GetFeatureUsageAnalytics GET /api/log/self/feature-usage/analytics（WIS-523）。

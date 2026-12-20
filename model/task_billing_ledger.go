@@ -19,6 +19,10 @@ const (
 	TaskBillingReserve TaskBillingStage = "reserve"
 	TaskBillingSettle  TaskBillingStage = "settle"
 	TaskBillingRefund  TaskBillingStage = "refund"
+	// TaskBillingTerminal tracks the terminal settlement of a generic task
+	// relay task (pipeline G). Its money steps run outside the ledger
+	// transaction, so the row walks pending → applying → applied.
+	TaskBillingTerminal TaskBillingStage = "terminal"
 )
 
 var (
@@ -83,7 +87,7 @@ func RecordBillingStage(tx *gorm.DB, intent TaskBillingStageIntent) (created boo
 	if tx == nil {
 		return false, nil, fmt.Errorf("record billing stage: nil database transaction")
 	}
-	if intent.Stage != TaskBillingReserve && intent.Stage != TaskBillingSettle && intent.Stage != TaskBillingRefund {
+	if intent.Stage != TaskBillingReserve && intent.Stage != TaskBillingSettle && intent.Stage != TaskBillingRefund && intent.Stage != TaskBillingTerminal {
 		return false, nil, ErrInvalidBillingStage
 	}
 	if intent.QuotaAmount < 0 {
