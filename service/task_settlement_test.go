@@ -719,6 +719,10 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, summary.StaleApplying)
 		assert.Equal(t, model.BillingStateApplying, terminalLedgerOf(t, task).State)
+		// 宽限期之内的 applying 读作 pending，不是 manual_review。
+		fresh := taskReceiptOf(t, task)
+		assert.Equal(t, ReceiptStatePending, fresh.Settlement.State)
+		assert.False(t, fresh.Settlement.Final)
 	})
 
 	t.Run("F10 rollback window books a refunded task without moving money", func(t *testing.T) {

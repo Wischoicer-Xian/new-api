@@ -236,6 +236,93 @@ func quotaValue(quota *int) int {
 	return *quota
 }
 
+// 管线 I（图片任务处理器，平台 wis_image）的终态与结算是同一事务，回执直接读它自己的
+// reserve / settle / refund 台账行（C49、C50）。这些任务没有跟踪标记，也不进兜底扫描。
+func TestTaskReceipt_ImagePipelineReadsItsOwnLedger(t *testing.T) {
+	f := setupReceiptTest(t)
+	imageTask := func(t *testing.T, status model.TaskStatus) *model.Task {
+		t.Helper()
+		task := f.task(t, status, 0, receiptTestToken, func(task *model.Task) {
+			task.Platform = constant.TaskPlatformWischoicerImage
+			task.PrivateData.SettlementVersion = 0
+		})
+		return task
+	}
+	stage := func(t *testing.T, task *model.Task, stage model.TaskBillingStage, state string, quota int) {
+		t.Helper()
+		_, ledger, err := model.RecordBillingStage(model.DB, model.TaskBillingStageIntent{
+			TaskDBID: task.ID, Stage: stage, QuotaAmount: quota,
+		})
+		require.NoError(t, err)
+		if state != model.BillingStatePending {
+			require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("state", state).Error)
+		}
+	}
+	applied := model.BillingStateApplied
+
+	t.Run("a running image task is not terminal", func(t *testing.T) {
+		task := imageTask(t, model.TaskStatusInProgress)
+		stage(t, task, model.TaskBillingReserve, applied, 500)
+		receipt := taskReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateNotTerminal, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+		assert.True(t, receipt.Settlement.Authoritative)
+		assert.Equal(t, 500, quotaValue(receipt.Settlement.PreQuota))
+	})
+
+	type stageRow struct {
+		stage model.TaskBillingStage
+		quota int
+	}
+	for _, tc := range []struct {
+		name                string
+		extra               []stageRow
+		wantState, wantKind string
+		wantNet, wantRefund int
+	}{
+		{name: "reserve only is settled", wantState: service.ReceiptStateSettled, wantKind: service.ReceiptKindNone, wantNet: 500},
+		{name: "a settle stage is a charge", extra: []stageRow{{model.TaskBillingSettle, 200}},
+			wantState: service.ReceiptStateSettled, wantKind: service.ReceiptKindCharge, wantNet: 700},
+		{name: "a full refund stage is refunded", extra: []stageRow{{model.TaskBillingRefund, 500}},
+			wantState: service.ReceiptStateRefunded, wantKind: service.ReceiptKindRefund, wantRefund: 500},
+		{name: "a partial refund stage is partial_refunded", extra: []stageRow{{model.TaskBillingRefund, 200}},
+			wantState: service.ReceiptStatePartialRefunded, wantKind: service.ReceiptKindPartialRefund, wantNet: 300, wantRefund: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := imageTask(t, model.TaskStatusSuccess)
+			stage(t, task, model.TaskBillingReserve, applied, 500)
+			for _, extra := range tc.extra {
+				stage(t, task, extra.stage, applied, extra.quota)
+			}
+			receipt := taskReceipt(t, task)
+			assert.Equal(t, tc.wantState, receipt.Settlement.State)
+			assert.Equal(t, tc.wantKind, receipt.Settlement.Kind)
+			assert.True(t, receipt.Settlement.Final, "the terminal state and its ledger rows are one transaction")
+			assert.True(t, receipt.Settlement.Authoritative)
+			assert.Equal(t, service.ReceiptAmountLedger, receipt.Settlement.AmountSource)
+			assert.Equal(t, 500, quotaValue(receipt.Settlement.PreQuota))
+			assert.Equal(t, tc.wantNet, quotaValue(receipt.Settlement.NetChargedQuota))
+			assert.Equal(t, tc.wantRefund, quotaValue(receipt.Settlement.RefundQuota))
+		})
+	}
+
+	t.Run("a terminal image task without an applied reserve row has no receipt", func(t *testing.T) {
+		task := imageTask(t, model.TaskStatusSuccess)
+		stage(t, task, model.TaskBillingReserve, model.BillingStatePending, 500)
+		status, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+		assert.Equal(t, http.StatusNotFound, status)
+		assert.Equal(t, service.ReceiptErrReceiptUnavailable, receiptCode(t, status, body))
+	})
+}
+
+// taskReceipt reads one task's receipt the way its route does and returns it.
+func taskReceipt(t *testing.T, task *model.Task) *service.TaskReceipt {
+	t.Helper()
+	status, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+	require.Equal(t, http.StatusOK, status, body)
+	return decodeReceipt(t, body)
+}
+
 // 台账或在途预占读不出来是查询失败（500 receipt_query_failed），不能报成「没有台账行」
 // 或「hold 已不在」：后者是调用方会当成结论的状态。
 func TestTaskReceipt_ReadFailureIsQueryFailed(t *testing.T) {
@@ -417,6 +504,16 @@ func TestTaskReceipt_MisjudgmentCases(t *testing.T) {
 		receipt := reviewReceipt(t, task)
 		assert.Equal(t, service.ReceiptStatePending, receipt.Settlement.State)
 		assert.False(t, receipt.Settlement.Final)
+	})
+
+	t.Run("1b a tracked task without its ledger row is pending and says so", func(t *testing.T) {
+		// 带标记却没有台账行：扫描找不到它，回执不能把它混成「结算还没排到」。
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStatePending, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+		assert.Equal(t, []string{service.ReceiptWarnSettlementLedgerMissing}, receipt.Warnings)
 	})
 
 	t.Run("4 consume log unavailable keeps it final with no log id", func(t *testing.T) {
@@ -679,6 +776,26 @@ func TestRequestReceipt(t *testing.T) {
 		receipt := decodeReceipt(t, body)
 		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
 		assert.True(t, receipt.Settlement.Final, "known gap: the funding refund result cannot be read back")
+	})
+
+	t.Run("a task log sharing the request id does not answer for the call", func(t *testing.T) {
+		// 异步任务的提交日志带着提交请求的 ID，并且在任务结清之前就写了。
+		f := setupReceiptTest(t)
+		f.log(t, receiptTestUser, model.LogTypeConsume, 50, requestID, `{"is_task":true,"task_id":"task_receipt_other"}`)
+		status, body, _ := callRequest(t, requestID, "")
+		assert.Equal(t, http.StatusNotFound, status, "a task's submit log must not read as a settled call")
+		assert.Equal(t, service.ReceiptErrRequestNotFound, receiptCode(t, status, body))
+
+		// 同一请求 ID 下既有任务的日志又有同步调用的日志：金额只算同步调用自己的。
+		f.hold(t, "req_task_and_call", receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedBySettle, "req_task_and_call")
+		f.log(t, receiptTestUser, model.LogTypeConsume, 50, "req_task_and_call", `{"is_task":true,"task_id":"task_receipt_other"}`)
+		f.log(t, receiptTestUser, model.LogTypeConsume, 42, "req_task_and_call", `{}`)
+		status, body, _ = callRequest(t, "req_task_and_call", "")
+		require.Equal(t, http.StatusOK, status, body)
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, 42, quotaValue(receipt.Settlement.NetChargedQuota))
+		require.Len(t, receipt.Entries, 1)
 	})
 
 	t.Run("C26 a task hold sharing the request id does not answer for the call", func(t *testing.T) {

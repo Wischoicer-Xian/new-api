@@ -228,7 +228,7 @@ func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, st
 		receipt.Hold = hold
 	}
 	if constant.IsImageTaskPlatform(task.Platform) {
-		settlement, code := imagePipelineSettlement(task, now)
+		settlement, code := imagePipelineSettlement(task)
 		if code != "" {
 			return nil, code, nil
 		}
@@ -423,8 +423,9 @@ func legacyDerivedSettlement(task *model.Task, logs []*model.Log, warnings *[]st
 // imagePipelineSettlement reads the ledger of the image task processor
 // (pipeline I): its terminal state and its settle / refund ledger rows are
 // written in one transaction, so an applied reserve row on a terminal task is
-// the settlement.
-func imagePipelineSettlement(task *model.Task, now int64) (ReceiptSettlement, string) {
+// the settlement. Until the task is terminal nothing after the reserve has
+// happened, and the receipt is not final.
+func imagePipelineSettlement(task *model.Task) (ReceiptSettlement, string) {
 	ledgers, err := model.GetTaskBillingStageLedgers(task.ID)
 	if err != nil {
 		return ReceiptSettlement{}, ReceiptErrQueryFailed
@@ -435,33 +436,37 @@ func imagePipelineSettlement(task *model.Task, now int64) (ReceiptSettlement, st
 			stages[ledger.Stage] = ledger
 		}
 	}
+	terminal := receiptTaskTerminal(task.Status)
 	reserve := stages[model.TaskBillingReserve]
 	if reserve == nil || reserve.State != model.BillingStateApplied {
-		if !receiptTaskTerminal(task.Status) {
+		if !terminal {
 			return ReceiptSettlement{State: ReceiptStateNotTerminal, Kind: ReceiptKindNone, PreQuota: quotaPtr(task.Quota), AmountSource: ReceiptAmountTask}, ""
 		}
 		// 这类任务的计费不走台账，回执无从给出。
 		return ReceiptSettlement{}, ReceiptErrReceiptUnavailable
 	}
 	settlement := ReceiptSettlement{
-		Authoritative: true, Final: true, Kind: ReceiptKindNone, AmountSource: ReceiptAmountLedger,
+		Kind: ReceiptKindNone, AmountSource: ReceiptAmountLedger,
 		PreQuota: quotaPtr(reserve.QuotaAmount), FinalQuota: quotaPtr(reserve.QuotaAmount),
-		RefundQuota: quotaPtr(0), NetChargedQuota: quotaPtr(reserve.QuotaAmount), RecordID: reserve.ID,
+		RefundQuota: quotaPtr(0), SettledAt: reserve.UpdatedAt, RecordID: reserve.ID,
 	}
-	if !receiptTaskTerminal(task.Status) {
-		settlement.State = ReceiptStateNotTerminal
-		settlement.NetChargedQuota = nil
+	if !terminal {
+		settlement.State, settlement.Authoritative = ReceiptStateNotTerminal, true
 		return settlement, ""
 	}
-	settlement.State = ReceiptStateSettled
-	if refund := stages[model.TaskBillingRefund]; refund != nil && refund.State == model.BillingStateApplied {
-		net := reserve.QuotaAmount - refund.QuotaAmount
+	settlement.State, settlement.Authoritative, settlement.Final = ReceiptStateSettled, true, true
+	settlement.NetChargedQuota = quotaPtr(reserve.QuotaAmount)
+	switch {
+	case stageApplied(stages, model.TaskBillingRefund):
+		refund := stages[model.TaskBillingRefund]
+		net := max(reserve.QuotaAmount-refund.QuotaAmount, 0)
 		settlement.NetChargedQuota, settlement.FinalQuota, settlement.RefundQuota = quotaPtr(net), quotaPtr(net), quotaPtr(refund.QuotaAmount)
-		settlement.Kind, settlement.SettledAt = ReceiptKindPartialRefund, refund.UpdatedAt
-		if net <= 0 {
-			settlement.Kind = ReceiptKindRefund
+		settlement.Kind, settlement.State, settlement.SettledAt = ReceiptKindPartialRefund, ReceiptStatePartialRefunded, refund.UpdatedAt
+		if net == 0 {
+			settlement.Kind, settlement.State = ReceiptKindRefund, ReceiptStateRefunded
 		}
-	} else if settle := stages[model.TaskBillingSettle]; settle != nil && settle.State == model.BillingStateApplied {
+	case stageApplied(stages, model.TaskBillingSettle):
+		settle := stages[model.TaskBillingSettle]
 		net := reserve.QuotaAmount + settle.QuotaAmount
 		settlement.NetChargedQuota, settlement.FinalQuota, settlement.SettledAt = quotaPtr(net), quotaPtr(net), settle.UpdatedAt
 		if settle.QuotaAmount > 0 {
@@ -469,6 +474,11 @@ func imagePipelineSettlement(task *model.Task, now int64) (ReceiptSettlement, st
 		}
 	}
 	return settlement, ""
+}
+
+func stageApplied(stages map[model.TaskBillingStage]*model.TaskBillingLedger, stage model.TaskBillingStage) bool {
+	ledger := stages[stage]
+	return ledger != nil && ledger.State == model.BillingStateApplied
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +504,15 @@ func BuildRequestReceipt(userID, tokenID int, requestID string) (*TaskReceipt, s
 	if err != nil {
 		return nil, ReceiptErrQueryFailed, err
 	}
+	// 异步任务的提交、结算、退款日志带着提交请求的 ID，而提交日志在任务结清之前就写了：
+	// 它们证明不了这次调用的钱已结清。同步回执只认同步调用自己的日志。
+	sync := make([]*model.Log, 0, len(logs))
+	for _, lg := range logs {
+		if lg != nil && logOtherMap(lg)["is_task"] != true {
+			sync = append(sync, lg)
+		}
+	}
+	logs = sync
 	if hold == nil && len(logs) == 0 {
 		return nil, ReceiptErrRequestNotFound, nil
 	}

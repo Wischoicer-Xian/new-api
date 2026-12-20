@@ -132,6 +132,8 @@
 | hold 以 `reclaim` 释放 | `unknown` | false |
 
 违规费在同一请求 ID 下追加一条消费日志，回执里是一条 `entry_id = {request_id}#violation_fee` 的独立条目。
+异步任务的提交、结算、退款日志也带着提交请求的 ID，而提交日志在任务结清之前就写了，所以同步回执不读它们：
+用任务的提交请求 ID 查同步回执得到 404 `request_not_found`，任务请用任务回执。
 
 ## 4. 结算台账
 
