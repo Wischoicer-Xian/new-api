@@ -79,32 +79,34 @@ func TestResolveFundingReadOnly_DecisionsAndNoMutation(t *testing.T) {
 
 	t.Run("wallet_only 够 -> wallet/ok，余额不变", func(t *testing.T) {
 		qBefore := getUserQuota(t, uid)
-		f, cur, ok, r, un := resolveFundingReadOnly(uid, "wallet_only", 500)
-		assert.Equal(t, "wallet", f)
-		assert.True(t, ok)
-		assert.Equal(t, "ok", r)
-		assert.False(t, un)
-		assert.Equal(t, 1000, cur)
+		d := resolveFundingReadOnly(uid, "wallet_only", 500)
+		assert.Equal(t, "wallet", d.source)
+		assert.True(t, d.canStart)
+		assert.Equal(t, "ok", d.reason)
+		assert.False(t, d.unlimited)
+		assert.Equal(t, 1000, d.current)
+		assert.False(t, d.subAttempted, "wallet_only 不碰订阅")
 		assert.Equal(t, qBefore, getUserQuota(t, uid), "wallet 读后不可变")
 	})
 
 	t.Run("wallet_only 不够 -> wallet/insufficient_user_quota，余额不变", func(t *testing.T) {
-		f, cur, ok, r, _ := resolveFundingReadOnly(uid, "wallet_only", 2000)
-		assert.Equal(t, "wallet", f)
-		assert.False(t, ok)
-		assert.Equal(t, "insufficient_user_quota", r)
-		assert.Equal(t, 1000, cur)
+		d := resolveFundingReadOnly(uid, "wallet_only", 2000)
+		assert.Equal(t, "wallet", d.source)
+		assert.False(t, d.canStart)
+		assert.Equal(t, "insufficient_user_quota", d.reason)
+		assert.Equal(t, 1000, d.current)
 		assert.Equal(t, 1000, getUserQuota(t, uid), "wallet 读后不可变（不可因预扣变少）")
 	})
 
 	t.Run("subscription_only 单张够 -> subscription/ok，amount_used 不变", func(t *testing.T) {
 		usedBefore := getSubAmountUsed(t, 3002)
-		f, cur, ok, r, un := resolveFundingReadOnly(uid, "subscription_only", 30000)
-		assert.Equal(t, "subscription", f)
-		assert.True(t, ok)
-		assert.Equal(t, "ok", r)
-		assert.False(t, un)
-		assert.Equal(t, 40000, cur)
+		d := resolveFundingReadOnly(uid, "subscription_only", 30000)
+		assert.Equal(t, "subscription", d.source)
+		assert.True(t, d.canStart)
+		assert.Equal(t, "ok", d.reason)
+		assert.False(t, d.unlimited)
+		assert.Equal(t, 40000, d.current)
+		assert.True(t, d.subAttempted)
 		assert.Equal(t, usedBefore, getSubAmountUsed(t, 3002), "subscription.amount_used 读后不可变（不可预扣）")
 	})
 }
@@ -116,11 +118,12 @@ func TestResolveFundingReadOnly_NoSubscriptionFallsBackToWallet(t *testing.T) {
 	const uid = 1003
 	seedUser(t, uid, 800) // 无订阅
 
-	f, cur, ok, r, _ := resolveFundingReadOnly(uid, "subscription_first", 300)
-	assert.Equal(t, "wallet", f, "无活跃订阅 → subscription_first 应回退 wallet")
-	assert.True(t, ok)
-	assert.Equal(t, "ok", r)
-	assert.Equal(t, 800, cur)
+	d := resolveFundingReadOnly(uid, "subscription_first", 300)
+	assert.Equal(t, "wallet", d.source, "无活跃订阅 → subscription_first 应回退 wallet")
+	assert.True(t, d.canStart)
+	assert.Equal(t, "ok", d.reason)
+	assert.Equal(t, 800, d.current)
+	assert.False(t, d.subAttempted, "没有活跃订阅就不碰令牌")
 	assert.Equal(t, 800, getUserQuota(t, uid), "wallet 读后不可变")
 }
 
@@ -134,10 +137,11 @@ func TestResolveFundingReadOnly_SubscriptionSingleSubNoSum(t *testing.T) {
 	seedSubscription(t, 4001, uid, 20000, 5000)
 	seedSubscription(t, 4002, uid, 20000, 5000)
 
-	f, _, ok, r, _ := resolveFundingReadOnly(uid, "subscription_only", 20000)
-	assert.Equal(t, "subscription", f)
-	assert.False(t, ok, "真实预扣锁单张、不跨订阅求和；单张不够即 can_start=false")
-	assert.Equal(t, "insufficient_user_quota", r)
+	d := resolveFundingReadOnly(uid, "subscription_only", 20000)
+	assert.Equal(t, "subscription", d.source)
+	assert.False(t, d.canStart, "真实预扣锁单张、不跨订阅求和；单张不够即 can_start=false")
+	assert.Equal(t, "insufficient_user_quota", d.reason)
+	assert.True(t, d.subAttempted, "订阅尝试先预扣令牌")
 }
 
 // TestResolveFundingReadOnly_SubscriptionUnlimited（记星 R2 P1#1）：AmountTotal<=0 的无限订阅
@@ -148,9 +152,9 @@ func TestResolveFundingReadOnly_SubscriptionUnlimited(t *testing.T) {
 	seedUser(t, uid, 0)
 	seedSubscription(t, 4003, uid, 0, 0) // AmountTotal=0 → 无限订阅
 
-	f, _, ok, r, un := resolveFundingReadOnly(uid, "subscription_only", 20000)
-	assert.Equal(t, "subscription", f)
-	assert.True(t, ok, "无限订阅（AmountTotal<=0）覆盖任意 need")
-	assert.Equal(t, "ok", r)
-	assert.True(t, un, "应识别为 unlimited")
+	d := resolveFundingReadOnly(uid, "subscription_only", 20000)
+	assert.Equal(t, "subscription", d.source)
+	assert.True(t, d.canStart, "无限订阅（AmountTotal<=0）覆盖任意 need")
+	assert.Equal(t, "ok", d.reason)
+	assert.True(t, d.unlimited, "应识别为 unlimited")
 }
