@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/service"
@@ -41,9 +42,11 @@ type preflightQuoteRequest struct {
 
 	// Text 是将要发给 /v1/chat/completions 的请求体原文；不出现（或为 null）时按图片报价。
 	Text json.RawMessage `json:"text"`
-	// TokenStrictQuotaCap 与 SubKeyTokenId 只在文本报价里有意义，见 service.QuoteInput。
-	TokenStrictQuotaCap bool `json:"token_strict_quota_cap"`
-	SubKeyTokenId       int  `json:"sub_key_token_id"`
+	// TokenStrictQuotaCap 与 SubKeyTokenId 只在文本报价里有意义，见 service.QuoteInput。先用原文接住、
+	// 到文本分支再解：类型不对回 400，而图片报价对它们保持 N1 之前的宽容（未知字段被忽略），
+	// 不会因为同名异型字段绑定失败。
+	TokenStrictQuotaCap json.RawMessage `json:"token_strict_quota_cap"`
+	SubKeyTokenId       json.RawMessage `json:"sub_key_token_id"`
 }
 
 // 文本报价的错误码是稳定值，CW 按它映射：超限对应「Skill 正文过大」，入参非法对应调用方的缺陷。
@@ -98,12 +101,18 @@ func QuotePreConsume(c *gin.Context) {
 		return
 	}
 
+	switches, switchesErr := parseTextQuoteSwitches(req.TokenStrictQuotaCap, req.SubKeyTokenId)
+	if switchesErr != nil {
+		respondTextQuoteError(c, http.StatusBadRequest, quoteCodeInvalidRequest, switchesErr.Error())
+		return
+	}
+
 	result := service.ComputePreflightQuote(c, req.UserId, service.QuoteInput{
 		Model:               req.Model,
 		Headers:             req.Headers,
 		Text:                text,
-		TokenStrictQuotaCap: req.TokenStrictQuotaCap,
-		SubKeyTokenId:       req.SubKeyTokenId,
+		TokenStrictQuotaCap: switches.strictCap,
+		SubKeyTokenId:       switches.subKeyID,
 	})
 	switch {
 	case result.Reason == service.QuoteReasonInvalidRequest:
@@ -125,6 +134,32 @@ func respondTextQuoteError(c *gin.Context, status int, code, message string) {
 	common.ApiErrorStatus(c, status, errors.New(message), gin.H{"code": code})
 }
 
+// textQuoteSwitches 是文本报价专用的两个开关。
+type textQuoteSwitches struct {
+	strictCap bool
+	subKeyID  int
+}
+
+// parseTextQuoteSwitches 解 token_strict_quota_cap 与 sub_key_token_id：缺省与 null 取默认值，
+// 类型不对返回错误。错误码稳定为 invalid_request，调用方按它定位自己的缺陷。
+func parseTextQuoteSwitches(strictRaw, subKeyRaw json.RawMessage) (textQuoteSwitches, error) {
+	var switches textQuoteSwitches
+	if raw := bytes.TrimSpace(strictRaw); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		if err := common.Unmarshal(raw, &switches.strictCap); err != nil {
+			return switches, errors.New("token_strict_quota_cap 必须是布尔值")
+		}
+	}
+	if raw := bytes.TrimSpace(subKeyRaw); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		if err := common.Unmarshal(raw, &switches.subKeyID); err != nil {
+			return switches, errors.New("sub_key_token_id 必须是整数")
+		}
+		if switches.subKeyID < 0 {
+			return switches, errors.New("sub_key_token_id 不能为负数")
+		}
+	}
+	return switches, nil
+}
+
 // textQuotePayload 报告 text 成员是否出现。缺省与 null 都算没出现：N1 之前这两个写法都被忽略，
 // 按图片报价，这里保持一致。
 func textQuotePayload(raw json.RawMessage) []byte {
@@ -138,36 +173,74 @@ func textQuotePayload(raw json.RawMessage) []byte {
 // textQuoteBodyKey 是触发上限的顶层成员名。
 const textQuoteBodyKey = "text"
 
+// textQuoteReadChunk 是单次从请求体读入的字节上限。解码器按自己不断增长的缓冲区要数据，不限长的话
+// 一次 Read 就能把还没扫描过的内容整块预读进来；扫描器只对看过的字节作数，所以按块喂给它。
+const textQuoteReadChunk = 32 << 10
+
+// text 的值的三种形状，决定值到哪里为止。
+const (
+	textValueLiteral   = iota // 数字、true、false、null：到分隔符或空白为止
+	textValueString           // 字符串：到收尾引号为止
+	textValueContainer        // 对象或数组：到让深度回到值开始之前的收尾括号为止
+)
+
 // textQuoteBodyLimiter 包在报价请求体外层，只为带 text 成员的请求限制读取量。
 //
 // 图片报价的 body 镜像可能带 base64 图片，所以请求体整体不设上限：读到顶层 text 成员之前原样放行，
 // 行为与 N1 之前一致。读到之后只放行该成员的值的 limit 个字节，超出立刻报错，后面的内容不再读。
 //
-// 它只认未转义拼写的顶层键 text（大小写不敏感，与 JSON 解码器一致）。别的写法，以及扫描器本身漏掉的
-// 情况，由解码之后的精确校验（len(text) > limit → 413）兜底，那里的判定才是权威的。
+// 它按 JSON 语法走结构：顶层键按解码规则还原（转义与 \uXXXX 都算，键名不分大小写，与解码器一致），
+// 值的结束位置按形状定，值前后的空白不计。解码之后的精确校验（len(text) > limit → 413）仍然保留，
+// 那里的判定是权威的。
 type textQuoteBodyLimiter struct {
 	r     io.Reader
 	limit int64
 
-	depth    int                         // 当前 { [ 的嵌套深度
-	inString bool                        // 正在 JSON 字符串里
-	escaped  bool                        // 字符串里刚读到反斜杠
-	strLen   int                         // 顶层字符串已读到的字节数（只记到键长）
-	strBuf   [len(textQuoteBodyKey)]byte // 顶层字符串开头的字节，字母按小写记
-	keyDone  bool                        // 顶层刚结束一个内容是 text 的字符串，等它后面的冒号
-	inText   bool                        // 正在读 text 成员的值
-	textRead int64                       // text 成员的值已读到的字节数
-	exceeded bool                        // 已超限
+	depth       int                             // 当前 { [ 的嵌套深度，顶层对象里面是 1
+	expectKey   bool                            // 深度 1 上下一个字符串是键（刚进对象，或刚过逗号）
+	inString    bool                            // 正在 JSON 字符串里
+	escaped     bool                            // 字符串里刚读到反斜杠
+	unicodeLeft int                             // \u 还差的十六进制位数
+	unicode     rune                            // \u 已读到的码点
+	decodingKey bool                            // 正在解一个顶层键
+	keyLen      int                             // 键已解码出的字节数，最多记到键长加一
+	keyBuf      [len(textQuoteBodyKey) + 1]byte // 键的开头，字母按小写记
+	textPending bool                            // 顶层键解出来是 text，等它后面的冒号
+
+	inText      bool  // 正在读 text 成员的值
+	textStarted bool  // 值的第一个字节到了没有
+	textKind    int   // 值的形状
+	textDepth   int   // 容器值开始前的深度
+	textRead    int64 // text 的值已读到的字节数
+	exceeded    bool  // 已超限
 }
 
 func (l *textQuoteBodyLimiter) Read(p []byte) (int, error) {
 	if l.exceeded {
 		return 0, errTextQuoteBodyTooLarge
 	}
+	if len(p) > textQuoteReadChunk {
+		p = p[:textQuoteReadChunk]
+	}
+	if l.inText && l.textStarted {
+		// text 的值最多再多读一个字节：够判断超限，不把它后面的内容预读进来。
+		if allowance := l.limit - l.textRead + 1; int64(len(p)) > allowance {
+			p = p[:allowance]
+		}
+	}
 	n, err := l.r.Read(p)
 	for i := 0; i < n; {
-		if !l.inString && !l.keyDone && !l.inText {
-			// 图片报价的请求体可能很大：没有状态要跟踪时成段跳过，只停在会改变状态的字节上。
+		if l.inString {
+			if !l.decodingKey && !l.inText {
+				// 普通字符串里只有引号与反斜杠会改变状态。
+				j := bytes.IndexAny(p[i:n], "\"\\")
+				if j < 0 {
+					break
+				}
+				i += j
+			}
+		} else if !l.inText && l.depth != 1 {
+			// 顶层以外只有结构字符会改变状态；图片 body 镜像的嵌套对象与大字段都在这里成段跳过。
 			j := bytes.IndexAny(p[i:n], "\"{[]}")
 			if j < 0 {
 				break
@@ -191,68 +264,160 @@ func (l *textQuoteBodyLimiter) Close() error {
 	return nil
 }
 
-// feed 吃进一个字节并更新状态，返回 text 成员是否超限。
+// feed 吃进一个字节并推进状态，返回 text 成员的值是否超限。
 func (l *textQuoteBodyLimiter) feed(b byte) bool {
 	if l.inString {
-		if l.inText {
-			l.textRead++
-			if l.textRead > l.limit {
-				return true
-			}
+		l.stepString(b)
+		if !l.inText {
+			return false
 		}
-		switch {
-		case l.escaped:
-			l.escaped = false
-		case b == '\\':
-			l.escaped = true
-		case b == '"':
-			l.inString = false
-			l.keyDone = l.depth == 1 && l.strLen == len(textQuoteBodyKey) && string(l.strBuf[:]) == textQuoteBodyKey
-		default:
-			if l.depth == 1 && l.strLen < len(textQuoteBodyKey) {
-				l.strBuf[l.strLen] = b | 0x20
-			}
-			if l.strLen <= len(textQuoteBodyKey) {
-				l.strLen++
-			}
+		exceeded := l.countTextByte()
+		if !l.inString && l.textKind == textValueString {
+			l.inText = false // 标量字符串值到收尾引号为止
 		}
-		return false
+		return exceeded
 	}
 
-	if l.keyDone {
-		switch b {
-		case ' ', '\t', '\r', '\n':
-			return false
-		case ':':
-			l.keyDone, l.inText, l.textRead = false, true, 0
-			return false
-		}
-		l.keyDone = false
-	}
 	if l.inText {
-		// 值在深度 1 上遇到分隔符即结束；容器自己的收尾括号发生在更深的深度上。
-		if l.depth == 1 && (b == ',' || b == '}') {
-			l.inText = false
-		} else if l.textRead > 0 || !isQuoteBodySpace(b) {
-			l.textRead++
-			if l.textRead > l.limit {
-				return true
+		switch {
+		case !l.textStarted:
+			if isQuoteBodySpace(b) {
+				return false // 冒号与值之间的空白不属于值
 			}
+			l.textStarted = true
+			switch b {
+			case '{', '[':
+				l.textKind, l.textDepth = textValueContainer, l.depth
+			case '"':
+				l.textKind = textValueString
+			default:
+				l.textKind = textValueLiteral
+			}
+		case l.textKind == textValueLiteral && (isQuoteBodySpace(b) || b == ',' || b == '}' || b == ']'):
+			l.inText = false // 数字、true、false、null 到分隔符或空白为止，分隔符本身不算
 		}
 	}
+
 	switch b {
 	case '"':
-		l.inString, l.escaped, l.strLen = true, false, 0
-	case '{', '[':
+		l.inString, l.escaped, l.unicodeLeft = true, false, 0
+		l.decodingKey, l.keyLen = l.depth == 1 && l.expectKey, 0
+		l.expectKey = false
+	case '{':
 		l.depth++
+		l.expectKey = l.depth == 1
+	case '[':
+		l.depth++
+		l.expectKey = false
 	case '}', ']':
 		if l.depth > 0 {
 			l.depth--
 		}
+	case ',':
+		if l.depth == 1 {
+			l.expectKey, l.textPending = true, false
+		}
+	case ':':
+		if l.depth == 1 {
+			l.expectKey = false
+			if l.textPending {
+				l.textPending, l.inText, l.textStarted, l.textRead = false, true, false, 0
+				return false // 冒号本身不属于值
+			}
+		}
 	}
-	return false
+
+	if !l.inText {
+		return false
+	}
+	exceeded := l.countTextByte()
+	if l.textKind == textValueContainer && (b == '}' || b == ']') && l.depth == l.textDepth {
+		l.inText = false // 容器值的收尾括号让深度回到了值开始之前
+	}
+	return exceeded
+}
+
+// stepString 吃进字符串里的一个字节。只有顶层键需要按解码规则还原，别的字符串只需走完转义。
+func (l *textQuoteBodyLimiter) stepString(b byte) {
+	if l.unicodeLeft > 0 {
+		digit, ok := quoteBodyHexDigit(b)
+		if !ok {
+			l.emitKeyByte(0) // 非法的 \u 转义：解码器会报错，这里只需保证键匹配不上
+			l.unicodeLeft = 0
+			return
+		}
+		l.unicode = l.unicode<<4 | rune(digit)
+		l.unicodeLeft--
+		if l.unicodeLeft == 0 {
+			if l.unicode < utf8.RuneSelf {
+				l.emitKeyByte(byte(l.unicode))
+			} else {
+				l.emitKeyByte(0) // 非 ASCII 不可能是 text
+			}
+		}
+		return
+	}
+	if l.escaped {
+		l.escaped = false
+		switch b {
+		case 'u':
+			l.unicode, l.unicodeLeft = 0, 4
+		case 'b':
+			l.emitKeyByte('\b')
+		case 'f':
+			l.emitKeyByte('\f')
+		case 'n':
+			l.emitKeyByte('\n')
+		case 'r':
+			l.emitKeyByte('\r')
+		case 't':
+			l.emitKeyByte('\t')
+		case '"', '\\', '/':
+			l.emitKeyByte(b)
+		default:
+			l.emitKeyByte(0) // 非法转义
+		}
+		return
+	}
+	switch b {
+	case '\\':
+		l.escaped = true
+	case '"':
+		l.inString = false
+		if l.decodingKey {
+			l.decodingKey = false
+			l.textPending = l.keyLen == len(textQuoteBodyKey) && string(l.keyBuf[:l.keyLen]) == textQuoteBodyKey
+		}
+	default:
+		l.emitKeyByte(b)
+	}
+}
+
+func (l *textQuoteBodyLimiter) emitKeyByte(b byte) {
+	if !l.decodingKey || l.keyLen >= len(l.keyBuf) {
+		return
+	}
+	l.keyBuf[l.keyLen] = b | 0x20 // 与解码器一致：键名不分大小写
+	l.keyLen++
+}
+
+func (l *textQuoteBodyLimiter) countTextByte() bool {
+	l.textRead++
+	return l.textRead > l.limit
 }
 
 func isQuoteBodySpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func quoteBodyHexDigit(b byte) (int, bool) {
+	switch {
+	case '0' <= b && b <= '9':
+		return int(b - '0'), true
+	case 'a' <= b && b <= 'f':
+		return int(b-'a') + 10, true
+	case 'A' <= b && b <= 'F':
+		return int(b-'A') + 10, true
+	}
+	return 0, false
 }

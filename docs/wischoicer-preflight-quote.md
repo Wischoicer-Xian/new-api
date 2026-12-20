@@ -7,7 +7,7 @@
 ## 1. 共同约定
 
 - **鉴权**：`middleware.AdminAuth()`。门面用内部服务令牌换取 admin token 后调用；用个人或企业 PAT 调用需要 `billing:read`。
-- **纯读**：报价不预占、不写日志、不扣费。钱包、子 Key 余额、订阅已用量与在途预占在报价前后恒等。
+- **不产生资金与额度副作用**：报价不预占、不扣费、不写消费日志。钱包、子 Key 余额、订阅已用量与在途预占在报价前后恒等。读路径上的 getter 在 Redis 未命中、数据库读取成功时会异步回填缓存，并可能写系统日志；缓存回填属于读路径的既有行为，不是额度变更。
 - **金额单位**：new-api 内部额度，`500000` = 1 美元，整数。
 - **不是 200 的情况见第 5 节**。其余情况一律 HTTP 200，结果在 `data` 里，阻断与否由调用方按 `can_start` 与 `reason` 决定。
 - 请求体里没有识别的字段被忽略。
@@ -105,6 +105,17 @@
 - 传了 `sub_key_token_id`：受限与否以这把子 Key 的策略位（`strict_quota_cap`）为准，与真实路径鉴权时读到的一致；余额不足预扣额时报 `insufficient_token_quota`（真实路径在这里回 403 `pre_consume_token_quota_failed`）。
 - 两者都传：任一为受限即按受限口径。
 
+子 Key 余额以鉴权与预占实际使用的来源为准：
+
+| 环境 | 余额来源 |
+|---|---|
+| Redis 关闭 | 数据库 |
+| Redis 开启、缓存命中 | 缓存里的余额。批量更新模式下数据库会落后，以缓存为准 |
+| Redis 开启、缓存未命中 | 照真实读取路径用数据库快照初始化缓存后再读；批量更新模式下先把已入队、还没落库的增量补进快照 |
+| Redis 开启但读不到（Redis 出错，或元数据变更的围栏期内缓存不写入） | 回 500 `internal_error`，不拿可能已经落后的数据库余额去猜 |
+
+**金额为 0 的付费请求不是免费。** 真实预扣照样建计费会话并做准入：钱包要有正余额，走订阅时订阅至少预占 1（令牌也先预占 1）。报价照常判定，`can_start` 与真实预扣一致。只有真实预扣认定的免费模型（`quota_setting.enable_free_model_pre_consume` 关闭，且模型或分组价格为 0）才整段跳过准入，回「免费模型，可直接调用」。
+
 ### 3.3 响应
 
 ```json
@@ -155,13 +166,20 @@
 
 | 取值 | HTTP | 含义 | `required_quota` |
 |---|---|---|---|
-| `ok` | 200 | 额度够。免费模型（预扣额为 0）也是 `ok` | 预扣额 |
+| `ok` | 200 | 额度够。金额为 0 的付费请求要求钱包正余额或订阅至少 1；真实路径认定的免费模型也是 `ok` | 预扣额 |
 | `insufficient_user_quota` | 200 | 钱包或订阅不够 | 预扣额 |
-| `insufficient_token_quota` | 200 | 传了 `sub_key_token_id`，子 Key 余额不够 | 大于 0 表示余额不够这个数；0 表示连输入加一个输出 token 都付不起 |
+| `insufficient_token_quota` | 200 | 传了 `sub_key_token_id`，子 Key 余额不够 | 大于 0 表示余额不够这个数（走订阅时至少是 1）；0 表示连输入加一个输出 token 都付不起 |
 | `model_price_not_configured` | 200 | 模型未配计费规则，或计价失败，fail-closed | 0 |
-| `internal_error` | 500 | 读用户、读子 Key 等技术失败 | 0 |
+| `internal_error` | 500 | 读用户、读子 Key 等技术失败；开着 Redis 却读不到子 Key 的权威余额 | 0 |
 
-`insufficient_token_quota` 时没有去看钱包与订阅，`funding_source` 为空、`current_quota` 为 0。
+`insufficient_token_quota` 时钱包与订阅还没有预占，`funding_source` 为空、`current_quota` 为 0。
+
+钱包和子 Key 都不够时报哪一个，照真实路径的先后：
+
+- 钱包出钱：真实路径先查钱包余额，不够就不预扣令牌。报价同样报 `insufficient_user_quota`。
+- 订阅出钱：真实路径先预扣令牌（至少 1），不够就不预占订阅。报价报 `insufficient_token_quota`。
+
+预扣额为 0 且钱包出钱时，真实路径不碰令牌，子 Key 余额是负的也照常放行，报价一致。
 
 ## 4. 请求体上限
 
@@ -176,7 +194,13 @@
 - `text` 是整个 chat 请求体，除 Skill 正文外还有固定系统指令、用户原始描述和 JSON 转义，所以上限取正文默认上限的两倍。
 - **CW 调大 `SKILL_MAX_BODY_BYTES` 时，必须在同一改动里同步调大 new-api 的 `service.TextQuoteMaxBytes`。** 它是常量，不是环境变量。
 
-上限是常量 `service.TextQuoteMaxBytes`。new-api 边读边判断：读到顶层 `text` 成员后只放行 512 KiB，超出立刻回 413，不把请求体后面的内容读完。解码之后还有一次精确校验，以它为准。
+上限是常量 `service.TextQuoteMaxBytes`。new-api 按 JSON 语义边读边判断：
+
+- 顶层键按解码规则还原，转义与 `\uXXXX` 都算，键名不分大小写，与解码器一致。`"te\u0078t"` 与 `"text"` 同样触发上限，`"te\nxt"` 这类形似的未知键不触发。
+- 值到哪里为止按形状定：字符串到收尾引号，对象与数组到让深度回去的收尾括号，数字与字面量到分隔符或空白。值前后的空白不计入。
+- 读到顶层 `text` 成员后只放行 512 KiB，超出立刻回 413。只读到超限的那个字节为止，不预读它后面的内容；单次底层读取不超过 32 KiB。
+
+解码之后还有一次精确校验（`len(text) > 512 KiB` 同样回 413），以它为准。
 
 ## 5. 非 200 与失败响应
 
@@ -198,6 +222,7 @@
 - `max_tokens` 家族超过中继入口的上界
 - `messages` 带图片、音频、文件或视频分段
 - `sub_key_token_id` 为负、不存在，或不属于 `user_id`
+- `token_strict_quota_cap` 不是布尔值，或 `sub_key_token_id` 不是整数。这两个字段只在文本报价里校验；图片报价对它们保持 N1 之前的宽容，类型不对也不报错
 
 ## 6. 与真实预扣的已知差异
 
@@ -207,6 +232,7 @@
 - **`auto` 分组的子 Key。** 真实路径在选渠道后才知道分组，报价按用户分组算。
 - **不校验令牌状态。** 子 Key 停用、过期、模型白名单、IP 限制、渠道可用性都不在报价里，这些只在真实调用时被拒绝。
 - **余额是读取时刻的快照。** 受限收紧按报价那一刻的子 Key 余额算，两次调用之间余额变了，真实预扣也会变。
+- **缓存未命中时报价会回填令牌缓存。** 这与真实鉴权、预占的读路径相同，不是额度变更。
 - **信任额度旁路不体现在报价里。** 钱包充足且 Key 不受限时，真实路径可能不在预扣环节扣款，报价给的仍是估算的预扣额，最终按实扣结算。
 - **不限额的受限子 Key。** 真实路径把它的受限预算当 0（鉴权不写 `token_quota`），按输出计价的模型会被拒绝，报价同样报 `insufficient_token_quota`。
 
@@ -219,22 +245,24 @@
 
 ## 8. 兼容性
 
-- `text` 不出现时，请求解析与响应逐字节不变。`controller/testdata/quote_image_characterization.json` 存着 N1 之前（`origin/develop` @ `26e89e0e9`）带 `promptTokens`、`maxTokens`、`text: null` 等写法的响应原文，测试逐字节比对。
+- `text` 不出现时，请求解析与响应逐字节不变。`controller/testdata/quote_image_characterization.json` 存着 12 个请求在 N1 之前的响应原文，测试逐字节比对：9 个录自 `origin/develop` @ `26e89e0e9`（带 `promptTokens`、`maxTokens`、`text: null` 等写法），3 个带 `token_strict_quota_cap`、`sub_key_token_id` 的录自 `origin/develop` @ `5fc9b6483`。
 - 新增的响应字段都带 `omitempty`，图片报价里整个字段缺省。
 - `reason` 只增不改名。
-- `token_strict_quota_cap`、`sub_key_token_id` 只在文本报价里有意义。
+- `token_strict_quota_cap`、`sub_key_token_id` 只在文本报价里有意义。图片报价请求里带这两个字段，无论类型对不对，都按未知字段忽略。
 
 ## 9. 测试索引
 
 | 测试 | 位置 | 证明什么 |
 |---|---|---|
-| `TestQuotePreConsume_ImageQuoteUnchangedWithoutText` | `controller/quote_test.go` | 不带 `text` 的请求状态码与响应逐字节不变 |
-| `TestQuotePreConsume_TextQuoteSelectsTokenizerByModel` | 同上 | 分词器按模型选，与真实预扣一致 |
+| `TestQuotePreConsume_ImageQuoteUnchangedWithoutText` | `controller/quote_test.go` | 不带 `text` 的 12 个请求状态码与响应逐字节不变 |
 | `TestQuotePreConsume_TextQuoteCountsPromptTokensItselfAndSkipsOutput` | 同上 | prompt token 由 new-api 数；非受限不含输出 |
-| `TestQuotePreConsume_TextQuoteStrictSubKeyPricesOutputWithinBalance` | 同上 | 受限收紧与注入的四种来源（C33） |
-| `TestQuotePreConsume_TextQuotePerRequestPriceChecksSubKeyBalance` 等三条 | 同上 | 按次计价、付不起输入、回退写法、估算开关关闭、免费模型 |
-| `TestQuotePreConsume_TextQuoteHasNoSideEffects` | 同上 | 报价只读（C54） |
-| `TestQuotePreConsume_TextQuoteOverLimitIsRejectedBeforeReadingTheWholeBody` 等三条 | 同上 | 512 KiB 上限、不读完整个请求体、转义键名由精确校验兜底 |
-| `TestQuotePreConsume_TextQuoteInvalidInputReturnsBadRequest` | 同上 | 非法入参回 400 |
-| `TestTextQuoteBodyLimiterCountsOnlyTopLevelTextValue` | 同上 | 流式扫描只数顶层 `text` 的值 |
-| `TestPrepareRequestBillingMatchesTextQuote` | `relay/request_billing_test.go` | 防漂移：真实预扣与报价的预扣额、prompt token、输出上限逐项相等 |
+| `TestQuotePreConsume_TextQuoteSelectsTokenizerByModel` | 同上 | 分词器按模型选，与真实预扣一致 |
+| `TestQuotePreConsume_TextQuoteStrictSubKeyPricesOutputWithinBalance` 等四条 | 同上 | 受限收紧与注入的四种来源（C33）、按次计价、回退写法、估算开关关闭 |
+| `TestQuotePreConsume_TextQuoteZeroAmountPaidModelStillChecksFunding` | 同上 | 金额为 0 的付费请求照样判资金；只有真实路径认定的免费模型才放行 |
+| `TestQuotePreConsume_TextQuoteSubKeyBalanceFollowsAuthoritativeCache` 等四条 | 同上 | 子 Key 余额以鉴权与预占使用的权威来源为准：批量更新未落库、冷缓存水合、未落库增量、Redis 不可用时技术失败、令牌分组与 `auto` |
+| `TestQuotePreConsume_TextQuoteHasNoSideEffects` | 同上 | 报价不产生资金与额度副作用（C54） |
+| `TestQuotePreConsume_TextQuoteLimitFollowsJsonSemantics` 等两条 | 同上 | 512 KiB 上限按 JSON 语义扫描，转义键、值后空白、形似键、大尾字段，每个用例断言实际读取的字节数 |
+| `TestQuotePreConsume_TextQuoteInvalidInputReturnsBadRequest`、`TestQuotePreConsume_TextQuoteSwitchFieldsAcceptNull` | 同上 | 非法入参与开关字段类型错误回 400；开关字段写 `null` 取默认值 |
+| `TestTextQuoteBodyLimiter*` 等三条 | 同上 | 扫描器只数顶层 `text` 的值、按块读取、读到上限多一个字节就停 |
+| `TestPrepareRequestBillingMatchesTextQuote` | `relay/request_billing_test.go` | 防漂移：真实预扣与报价的预扣额、prompt token、输出上限、放行与拒绝逐项相等；钱包与子 Key 同时不够时报同一个码 |
+| `TestPrepareRequestBillingMatchesTextQuoteWhenTokenBalanceIsNotFlushed` | 同上 | 批量更新未落库时，报价与真实预扣的放行和拒绝一致 |

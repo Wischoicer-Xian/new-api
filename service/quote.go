@@ -160,44 +160,62 @@ func ComputePreflightQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResu
 		return res
 	}
 
-	return finishQuote(res, userId, userSetting, priceData.QuotaToPreConsume, "生成")
+	return finishQuote(res, userId, userSetting, priceData.QuotaToPreConsume, priceData.QuotaToPreConsume <= 0, "生成")
 }
 
 // finishQuote 填 required_quota 之后的公共部分：免费放行、按用户计费偏好只读判定资金、人话。
+// freeModel 为 true 表示真实预扣整段跳过（图片报价沿用它原有的「预扣额为 0 即免费」口径），
 // verb 是这次报价的动作（「生成」或「调用」），只进人话。
-func finishQuote(res *QuoteResult, userId int, userSetting dto.UserSetting, required int, verb string) *QuoteResult {
+func finishQuote(res *QuoteResult, userId int, userSetting dto.UserSetting, required int, freeModel bool, verb string) *QuoteResult {
 	res.RequiredQuota = required
 	res.RequiredDisplay = logger.FormatQuota(required)
 
-	// 免费模型（required<=0）：无需额度，直接放行。
-	if required <= 0 {
+	if freeModel {
 		res.CanStart = true
 		res.Reason = "ok"
 		res.CurrentDisplay = "—"
 		res.Message = "免费模型，可直接" + verb
 		return res
 	}
+	resolveQuoteFunding(userId, userSetting, required).writeTo(res, verb)
+	return res
+}
 
+// quoteFunding 是一次只读资金判定的结果，来源与含义同 resolveFundingReadOnly。
+type quoteFunding struct {
+	source    string
+	current   int
+	canStart  bool
+	reason    string
+	unlimited bool
+}
+
+func resolveQuoteFunding(userId int, userSetting dto.UserSetting, required int) quoteFunding {
 	pref := common.NormalizeBillingPreference(userSetting.BillingPreference)
-	funding, current, canStart, reason, unlimited := resolveFundingReadOnly(userId, pref, required)
-	res.FundingSource = funding
-	res.CurrentQuota = current
-	if unlimited {
+	source, current, canStart, reason, unlimited := resolveFundingReadOnly(userId, pref, required)
+	return quoteFunding{source: source, current: current, canStart: canStart, reason: reason, unlimited: unlimited}
+}
+
+// writeTo 把资金判定写进报价：funding_source、current_quota、can_start、reason 与人话。
+// required 为 0 时真实路径照样建计费会话，钱包要正余额、订阅至少预占 1，判定口径不变。
+func (f quoteFunding) writeTo(res *QuoteResult, verb string) {
+	res.FundingSource = f.source
+	res.CurrentQuota = f.current
+	if f.unlimited {
 		res.CurrentDisplay = "不限（订阅）"
 	} else {
-		res.CurrentDisplay = logger.FormatQuota(current)
+		res.CurrentDisplay = logger.FormatQuota(f.current)
 	}
-	res.CanStart = canStart
-	res.Reason = reason
+	res.CanStart = f.canStart
+	res.Reason = f.reason
 	switch {
-	case canStart:
+	case f.canStart:
 		res.Message = "额度充足，可以" + verb
-	case reason == "insufficient_user_quota":
+	case f.reason == "insufficient_user_quota":
 		res.Message = fmt.Sprintf("账户额度不足，需 %s，当前 %s，请充值或联系管理员后再试", res.RequiredDisplay, res.CurrentDisplay)
 	default:
 		res.Message = "无法判定额度，请稍后重试或联系管理员"
 	}
-	return res
 }
 
 // resolveFundingReadOnly 复刻 NewBillingSession 的 switch 决策（service/billing_session.go:401-441），
@@ -306,7 +324,7 @@ func resolveFundingReadOnly(userId int, pref string, required int) (funding stri
 //	             再走同一个估算器（EstimateRequestToken），喂进去的文本与真实路径逐字节相同。
 //	预扣额：    EstimateRequestPreConsume(prompt token, 输出上限, 子 Key 余额)，与真实路径同一个函数。
 //
-// 全程只读：不预占、不写日志、不扣费。防漂移测试在 relay/request_billing_test.go。
+// 不预占、不扣费、不写消费日志。防漂移测试在 relay/request_billing_test.go。
 
 // computeTextQuote 按 in.Text 给一次文本调用报价。
 func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
@@ -330,8 +348,9 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 		return res
 	}
 
-	// 真实路径在鉴权时读令牌行（middleware/auth.go SetupContextForToken）：令牌带分组就按令牌分组计价，
-	// 不限额令牌不写 token_quota（受限预算按 0）。传了 sub_key_token_id 就照这把子 Key 来。
+	// 真实路径在鉴权时读令牌（middleware/auth.go SetupContextForToken）：令牌带分组就按令牌分组计价，
+	// 不限额令牌不写 token_quota（受限预算按 0），余额以鉴权与预占实际使用的来源为准。传了
+	// sub_key_token_id 就照这把子 Key 来。
 	usingGroup := group
 	var subKey *model.Token
 	if in.SubKeyTokenId < 0 {
@@ -340,18 +359,23 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 		return res
 	}
 	if in.SubKeyTokenId > 0 {
-		token, tokenErr := model.GetTokenByIds(in.SubKeyTokenId, userId)
+		token, tokenErr := model.GetTokenForQuotaDecision(in.SubKeyTokenId, userId)
 		switch {
 		case errors.Is(tokenErr, gorm.ErrRecordNotFound):
 			res.Reason = QuoteReasonInvalidRequest
 			res.Message = "sub_key_token_id 不存在或不属于该用户"
+			return res
+		case errors.Is(tokenErr, model.ErrTokenQuotaCacheUnavailable):
+			// 开着 Redis 却读不到权威余额时数据库可能已经落后，不拿它猜，按技术失败处理。
+			res.Message = "子 Key 余额暂时无法判定，请稍后重试"
 			return res
 		case tokenErr != nil:
 			res.Message = "无法读取子 Key"
 			return res
 		}
 		subKey = token
-		if token.Group != "" {
+		// auto 分组的令牌在真实路径里由分发器选分组，报价时还不知道选哪个，按用户分组算。
+		if token.Group != "" && token.Group != "auto" {
 			usingGroup = token.Group
 		}
 	}
@@ -500,16 +524,33 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 	res.DefaultMaxTokens = &defaultMaxTokens
 	res.MaxTokensSource = source
 
-	// 真实路径先预扣令牌额度再预扣资金来源，所以子 Key 不够时不去看钱包与订阅。
-	if subKey != nil && !subKey.UnlimitedQuota && subKey.RemainQuota < quota {
-		return rejectForTokenQuota(res, quota, fmt.Sprintf("子 Key 额度不足，需 %s，当前 %s，请充值或联系管理员后再试",
-			logger.FormatQuota(quota), logger.FormatQuota(subKey.RemainQuota)))
+	if priceData.FreeModel {
+		// 只有真实预扣认定的免费模型才整段跳过准入。
+		return finishQuote(res, userId, userSetting, quota, true, "调用")
 	}
-	return finishQuote(res, userId, userSetting, quota, "调用")
+
+	// 金额为 0 的付费请求不是免费：真实路径照样建计费会话并做准入（钱包要正余额、订阅至少预占 1）。
+	res.RequiredQuota = quota
+	res.RequiredDisplay = logger.FormatQuota(quota)
+	funding := resolveQuoteFunding(userId, userSetting, quota)
+	// 两边都不够时报哪一个，照真实路径的先后：
+	//   钱包分支先查钱包余额，不够就不预扣令牌；够了才预扣令牌，预扣额为 0 时不碰令牌。
+	//   订阅分支先预扣令牌，至少 1（金额为 0 也是），再预占订阅。
+	tokenNeed := quota
+	if funding.source == "subscription" && tokenNeed < 1 {
+		tokenNeed = 1
+	}
+	walletRefused := funding.source == "wallet" && !funding.canStart
+	if !walletRefused && tokenNeed > 0 && subKey != nil && !subKey.UnlimitedQuota && subKey.RemainQuota < tokenNeed {
+		return rejectForTokenQuota(res, tokenNeed, fmt.Sprintf("子 Key 额度不足，需 %s，当前 %s，请充值或联系管理员后再试",
+			logger.FormatQuota(tokenNeed), logger.FormatQuota(subKey.RemainQuota)))
+	}
+	funding.writeTo(res, "调用")
+	return res
 }
 
-// rejectForTokenQuota 是 insufficient_token_quota 的结果。此时没有评估钱包与订阅（真实路径先预扣令牌额度），
-// 所以 funding_source 为空、current_quota 为 0；required_quota 为 0 表示连输入加一个输出 token 都付不起。
+// rejectForTokenQuota 是 insufficient_token_quota 的结果。真实路径在这里还没预占钱包与订阅，所以
+// funding_source 为空、current_quota 为 0；required_quota 为 0 表示连输入加一个输出 token 都付不起。
 func rejectForTokenQuota(res *QuoteResult, required int, message string) *QuoteResult {
 	res.CanStart = false
 	res.Reason = QuoteReasonInsufficientTokenQuota

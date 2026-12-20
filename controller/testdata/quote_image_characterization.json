@@ -24,6 +24,24 @@
     "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
   },
   {
+    "name": "switch_fields_wrong_type_ignored",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"token_strict_quota_cap\":\"yes\",\"sub_key_token_id\":\"oops\"}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "switch_fields_typed_ignored",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"token_strict_quota_cap\":true,\"sub_key_token_id\":2001}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "switch_fields_wrong_type_ignored_2",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"token_strict_quota_cap\":1,\"sub_key_token_id\":1.5}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
     "name": "ratio_priced",
     "request": "{\"user_id\":1001,\"model\":\"quote-golden-ratio\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\"}",
     "status": 200,

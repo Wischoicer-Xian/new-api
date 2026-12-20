@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -21,7 +22,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -189,17 +193,22 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 		return nil
 	}))
 	savedPrice, savedRatio, savedCompletion := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
+	savedGroupRatio := ratio_setting.GroupRatio2JSONString()
 	t.Cleanup(func() {
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrice))
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatio))
 		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(savedCompletion))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedGroupRatio))
 		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
 	})
 	// 信任额度旁路会让真实路径不预扣（FinalPreConsumedQuota 为 0）。要比的是估算出的预扣额，所以关掉它。
 	quotaSetting := operation_setting.GetQuotaSetting()
-	previousTrust := quotaSetting.TrustQuotaUSD
+	previousTrust, previousFreePreConsume := quotaSetting.TrustQuotaUSD, quotaSetting.EnableFreeModelPreConsume
 	quotaSetting.TrustQuotaUSD = 0
-	t.Cleanup(func() { quotaSetting.TrustQuotaUSD = previousTrust })
+	t.Cleanup(func() {
+		quotaSetting.TrustQuotaUSD = previousTrust
+		quotaSetting.EnableFreeModelPreConsume = previousFreePreConsume
+	})
 
 	// 三种计价：比率（输入 2、输出 2×3=6 个内部额度每 token）、按次（0.05 美元 = 25000）、
 	// tiered 表达式（输入 1、输出 5 个内部额度每 token）。
@@ -210,11 +219,17 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 		"billing_setting.billing_expr": `{"parity-tiered":"` + tieredExpr + `"}`,
 	}))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"parity-call":0.05}`))
-	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"parity-ratio":2,"parity-gpt":2,"parity-claude":2}`))
-	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"parity-ratio":3,"parity-gpt":3,"parity-claude":3}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"parity-ratio":2,"parity-gpt":2,"parity-claude":2,"parity-free":0}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"parity-ratio":3,"parity-gpt":3,"parity-claude":3,"parity-free":3}`))
+	// vip 分组的倍率是 2：带 vip 分组的令牌在真实路径里按 vip 计价。
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2}`))
 
 	// remain 是子 Key 余额：over(n) 表示比输入预扣多 n，fixed(n) 表示固定值。refused 表示真实预扣与报价
-	// 都必须拒绝：连输入加一个输出 token 都付不起，或者按次价高于余额。
+	// 都必须拒绝，以及两边各报什么码：子 Key 付不起（连输入加一个输出 token 都付不起，或按次价高于余额），
+	// 或者金额为 0 的付费请求撞上空钱包。
+	type refusal struct{ quoteReason, realCode string }
+	tokenRefused := refusal{service.QuoteReasonInsufficientTokenQuota, string(types.ErrorCodePreConsumeTokenQuotaFailed)}
+	walletRefused := refusal{"insufficient_user_quota", string(types.ErrorCodeInsufficientUserQuota)}
 	over := func(extra int) func(int) int {
 		return func(base int) int { return base + extra }
 	}
@@ -229,7 +244,12 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 		maxTokens  string
 		strict     bool
 		remain     func(inputBase int) int
-		refused    bool
+		// wallet 是钱包余额，0 表示空钱包；tokenGroup 是令牌分组；freeModel 关掉「免费模型不预扣」的开关，
+		// 让零倍率模型成为真实路径认定的免费模型。
+		wallet     int
+		tokenGroup string
+		freeModel  bool
+		refused    refusal
 	}{
 		{name: "ratio/unstrict/with max_tokens", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: rich},
 		{name: "ratio/unstrict/without max_tokens", model: "parity-ratio", countToken: true, remain: rich},
@@ -239,13 +259,26 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 		{name: "ratio/strict/default max_tokens tightened", model: "parity-ratio", countToken: true, strict: true, remain: tightened},
 		{name: "ratio/strict/explicit zero", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":0`, strict: true, remain: rich},
 		{name: "ratio/strict/token estimation off", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, strict: true, remain: rich},
-		{name: "ratio/strict/below input cost", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: over(-10), refused: true},
+		{name: "ratio/strict/below input cost", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: over(-10), refused: tokenRefused},
 		// 真实路径用原始模型名选分词器：GPT 系用 tiktoken，Claude 系用它自己的估算权重，都与未知模型的估算不同。
 		{name: "ratio/strict/gpt family tokenizer", model: "parity-gpt", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: rich},
 		{name: "ratio/unstrict/claude family tokenizer", model: "parity-claude", countToken: true, remain: rich},
 		{name: "per_request/unstrict", model: "parity-call", countToken: true, maxTokens: `,"max_tokens":512`, remain: rich},
 		{name: "per_request/strict", model: "parity-call", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: rich},
-		{name: "per_request/strict/below price", model: "parity-call", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: fixed(20000), refused: true},
+		{name: "per_request/strict/below price", model: "parity-call", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: fixed(20000), refused: tokenRefused},
+		// 准入：金额为 0 的付费请求不是免费，真实预扣照样建计费会话，钱包要正余额。
+		{name: "ratio/unstrict/token estimation off/wallet empty", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, refused: walletRefused},
+		{name: "ratio/unstrict/token estimation off/wallet positive", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, wallet: 5},
+		{name: "ratio/strict/explicit zero/wallet empty", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":0`, strict: true, remain: rich, refused: walletRefused},
+		{name: "ratio/strict/explicit zero/wallet positive", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":0`, strict: true, remain: rich, wallet: 5},
+		{name: "ratio/free model/wallet empty", model: "parity-free", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: fixed(0), freeModel: true},
+		{name: "ratio/strict/token group vip", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: rich, tokenGroup: "vip"},
+		// 钱包与子 Key 同时不够时报哪一个，照真实路径的先后：钱包分支先查钱包余额，所以都报钱包额度不足；
+		// 钱包够了才预扣令牌。预扣额为 0 时钱包分支不碰令牌，子 Key 透支也照常放行。
+		{name: "ratio/unstrict/below pre-consume", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: over(-10), refused: tokenRefused},
+		{name: "ratio/unstrict/below pre-consume/wallet empty", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: over(-10), refused: walletRefused},
+		{name: "per_request/strict/below price/wallet empty", model: "parity-call", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: fixed(20000), refused: walletRefused},
+		{name: "ratio/unstrict/explicit zero/overdrawn sub key", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":0`, remain: fixed(-10), wallet: 5},
 		{name: "tiered/unstrict", model: "parity-tiered", countToken: true, maxTokens: `,"max_tokens":512`, remain: rich},
 		{name: "tiered/strict/max_tokens within balance", model: "parity-tiered", countToken: true, maxTokens: `,"max_tokens":512`, strict: true, remain: rich},
 		{name: "tiered/strict/max_tokens tightened", model: "parity-tiered", countToken: false, maxTokens: `,"max_tokens":100000`, strict: true, remain: fixed(7500)},
@@ -271,13 +304,22 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 				}
 			}
 			remain := tc.remain(inputBase)
+			wallet := tc.wallet
+			if wallet == 0 && tc.refused != walletRefused {
+				wallet = 100_000_000
+			}
+			quotaSetting.EnableFreeModelPreConsume = !tc.freeModel
+			usingGroup := "default"
+			if tc.tokenGroup != "" {
+				usingGroup = tc.tokenGroup
+			}
 			require.NoError(t, database.Create(&model.User{
 				Id: userID, Username: fmt.Sprintf("parity-user-%d", userID), Role: common.RoleCommonUser,
-				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: 100_000_000, AffCode: fmt.Sprintf("AFF%d", userID),
+				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: wallet, AffCode: fmt.Sprintf("AFF%d", userID),
 			}).Error)
 			require.NoError(t, database.Create(&model.Token{
 				Id: tokenID, UserId: userID, Key: fmt.Sprintf("parity-key-%d", tokenID), Status: common.TokenStatusEnabled,
-				ExpiredTime: -1, RemainQuota: remain, StrictQuotaCap: tc.strict,
+				ExpiredTime: -1, RemainQuota: remain, StrictQuotaCap: tc.strict, Group: tc.tokenGroup,
 			}).Error)
 
 			// 照鉴权与分发中间件写入的上下文键（middleware/auth.go SetupContextForToken、distributor）。
@@ -286,7 +328,8 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 			c.Request.Header.Set("Content-Type", "application/json")
 			c.Set("id", userID)
 			c.Set(string(constant.ContextKeyUserGroup), "default")
-			c.Set(string(constant.ContextKeyUsingGroup), "default")
+			// 鉴权时令牌带分组就按令牌分组（middleware/auth.go：tokenGroup 非空则覆盖用户分组）。
+			c.Set(string(constant.ContextKeyUsingGroup), usingGroup)
 			c.Set(string(constant.ContextKeyTokenId), tokenID)
 			c.Set(string(constant.ContextKeyTokenKey), fmt.Sprintf("parity-key-%d", tokenID))
 			c.Set(string(constant.ContextKeyTokenUnlimited), false)
@@ -316,21 +359,22 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 				Headers: info.RequestHeaders, Text: []byte(body),
 				TokenStrictQuotaCap: tc.strict, SubKeyTokenId: tokenID,
 			})
-			if tc.refused {
-				require.Equal(t, service.QuoteReasonInsufficientTokenQuota, quote.Reason, quote.Message)
+			if tc.refused != (refusal{}) {
+				require.Equal(t, tc.refused.quoteReason, quote.Reason, quote.Message)
+				assert.False(t, quote.CanStart)
 			} else {
 				require.Equal(t, "ok", quote.Reason, quote.Message)
 			}
 			assert.Equal(t, remain, remainQuota(), "报价不预占子 Key")
-			assert.Equal(t, 100_000_000, userQuota(), "报价不预扣钱包")
+			assert.Equal(t, wallet, userQuota(), "报价不预扣钱包")
 
 			// 再走真实预扣。
 			apiErr := PrepareRequestBilling(c, info)
-			if tc.refused {
+			if tc.refused != (refusal{}) {
 				require.NotNil(t, apiErr, "真实预扣必须拒绝")
-				assert.Equal(t, types.ErrorCodePreConsumeTokenQuotaFailed, apiErr.GetErrorCode())
+				assert.Equal(t, types.ErrorCode(tc.refused.realCode), apiErr.GetErrorCode())
 				assert.Equal(t, remain, remainQuota(), "被拒的请求不预占")
-				assert.Equal(t, 100_000_000, userQuota(), "被拒的请求不预扣")
+				assert.Equal(t, wallet, userQuota(), "被拒的请求不预扣")
 				return
 			}
 			require.Nil(t, apiErr)
@@ -338,20 +382,154 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 			assert.Equal(t, info.GetStrictPromptTokens(), *quote.PromptTokens, "prompt token 数与真实估算一致")
 			assert.Equal(t, info.FinalPreConsumedQuota, quote.RequiredQuota, "预扣额与真实预扣一致")
 			assert.Equal(t, remain-info.FinalPreConsumedQuota, remainQuota(), "子 Key 实扣等于报价")
-			assert.Equal(t, 100_000_000-info.FinalPreConsumedQuota, userQuota(), "钱包实扣等于报价")
+			assert.Equal(t, wallet-info.FinalPreConsumedQuota, userQuota(), "钱包实扣等于报价")
 			if tc.strict {
 				effective := *quote.DefaultMaxTokens
 				if quote.MaxTokensSource == "request" {
 					effective = requested
 				}
-				assert.Equal(t, info.StrictMaxOutputTokens, effective, "受限子 Key 生效的输出上限与真实预扣一致")
+				if tc.freeModel {
+					// 免费模型不做受限收紧：真实预扣整段跳过，不改写输出上限；报价照实报请求值且不计输出。
+					assert.Zero(t, info.StrictMaxOutputTokens)
+					assert.Equal(t, requested, effective)
+				} else {
+					assert.Equal(t, info.StrictMaxOutputTokens, effective, "受限子 Key 生效的输出上限与真实预扣一致")
+				}
 				assert.Equal(t, tc.model == "parity-tiered", quote.PricingMode == "tiered_expr", "报价报告的计价方式")
 				assert.Equal(t, tc.model == "parity-call", quote.PricingMode == "per_request", "报价报告的计价方式")
-				// 按次价与显式 0 不计输出上限，其余受限用例都计。
-				wantOutput := tc.model != "parity-call" && tc.maxTokens != `,"max_tokens":0`
+				// 按次价、显式 0 与免费模型不计输出上限，其余受限用例都计。
+				wantOutput := tc.model != "parity-call" && tc.maxTokens != `,"max_tokens":0` && !tc.freeModel
 				require.NotNil(t, quote.IncludesOutputTokens)
 				assert.Equal(t, wantOutput, *quote.IncludesOutputTokens, "预扣是否计入输出上限")
 			}
+		})
+	}
+}
+
+// 批量更新模式下数据库余额落后于缓存：鉴权与预占用的是缓存里的权威余额。报价按它判断时，
+// 与真实预扣的放行和拒绝一致；按数据库余额判断会放行真实预扣拒绝的请求。
+func TestPrepareRequestBillingMatchesTextQuoteWhenTokenBalanceIsNotFlushed(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{}))
+	model.InitCol()
+	previousRedis, previousBatch, previousCountToken := common.RedisEnabled, common.BatchUpdateEnabled, constant.CountToken
+	savedRatio, savedCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
+	quotaSetting := operation_setting.GetQuotaSetting()
+	previousTrust := quotaSetting.TrustQuotaUSD
+	t.Cleanup(func() {
+		common.RedisEnabled, common.BatchUpdateEnabled, constant.CountToken = previousRedis, previousBatch, previousCountToken
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatio))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(savedCompletion))
+		quotaSetting.TrustQuotaUSD = previousTrust
+	})
+
+	server := miniredis.RunT(t)
+	previousClient := common.RDB
+	common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1, DialTimeout: time.Second})
+	t.Cleanup(func() {
+		// 读路径上的 getter 会起协程回填缓存，等它们跑完再换回全局的 Redis 客户端。
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		_ = common.RDB.Close()
+		common.RDB = previousClient
+	})
+	common.RedisEnabled, common.BatchUpdateEnabled = true, true
+	constant.CountToken = true
+	// 模型倍率 0.5：非受限请求的预扣 = prompt token × 0.5，期望值按真实估算公式手算。
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"parity-ratio":0.5}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"parity-ratio":2}`))
+
+	const userID, staleTokenID, freshTokenID = 7400, 7401, 7402
+	const staleKey, freshKey = "parity-stale-key", "parity-fresh-key"
+	const wallet, remain, reserved = 100_000_000, 70, 60
+	body := `{"model":"parity-ratio","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 60) + `world"}]}`
+	request := &dto.GeneralOpenAIRequest{}
+	require.NoError(t, common.Unmarshal([]byte(body), request))
+	meta := request.GetTokenCountMeta()
+	want := (tokenkit.Count("parity-ratio", meta.CombineText) + meta.MessagesCount*3 + 3) / 2
+	require.Greater(t, want, remain-reserved, "预扣要超过缓存里扣剩下的余额")
+	require.LessOrEqual(t, want, remain, "预扣要在没扣过的余额之内")
+
+	require.NoError(t, database.Create(&model.User{
+		Id: userID, Username: "parity-cache-user", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: wallet, AffCode: "AFF7400",
+	}).Error)
+	for id, key := range map[int]string{staleTokenID: staleKey, freshTokenID: freshKey} {
+		require.NoError(t, database.Create(&model.Token{
+			Id: id, UserId: userID, Key: key, Status: common.TokenStatusEnabled,
+			ExpiredTime: -1, RemainQuota: remain, StrictQuotaCap: false,
+		}).Error)
+		_, err := model.GetTokenByKey(key, false) // 照鉴权的读路径把缓存热起来
+		require.NoError(t, err)
+	}
+	// 真实预占 60：缓存立刻扣到 10，批量模式下数据库还是 70。
+	reservedOK, err := model.TryReserveTokenQuota(staleTokenID, staleKey, reserved, false)
+	require.NoError(t, err)
+	require.True(t, reservedOK)
+	cached, err := model.GetTokenByKey(staleKey, false)
+	require.NoError(t, err)
+	row, err := model.GetTokenByIds(staleTokenID, userID)
+	require.NoError(t, err)
+	require.Equal(t, remain-reserved, cached.RemainQuota, "缓存里是扣过之后的权威余额")
+	require.Equal(t, remain, row.RemainQuota, "批量更新还没落库，数据库余额是旧的")
+	t.Cleanup(func() { require.NoError(t, model.IncreaseTokenQuota(staleTokenID, staleKey, reserved)) })
+
+	cases := []struct {
+		name    string
+		tokenID int
+		key     string
+		refused bool
+	}{
+		{name: "数据库 70、缓存 10：报价与真实预扣都拒绝", tokenID: staleTokenID, key: staleKey, refused: true},
+		{name: "缓存 70：报价与真实预扣都放行且金额相等", tokenID: freshTokenID, key: freshKey},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 照鉴权与分发中间件写入的上下文键；token_quota 取鉴权读到的（缓存里的）余额。
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("id", userID)
+			c.Set(string(constant.ContextKeyUserGroup), "default")
+			c.Set(string(constant.ContextKeyUsingGroup), "default")
+			c.Set(string(constant.ContextKeyTokenId), tc.tokenID)
+			c.Set(string(constant.ContextKeyTokenKey), tc.key)
+			c.Set(string(constant.ContextKeyTokenUnlimited), false)
+			c.Set(string(constant.ContextKeyTokenStrictQuotaCap), false)
+			token, err := model.GetTokenByKey(tc.key, false)
+			require.NoError(t, err)
+			c.Set("token_quota", token.RemainQuota)
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "parity-ratio")
+			request, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAI)
+			require.NoError(t, err)
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, request, nil)
+			require.NoError(t, err)
+
+			// 先报价：只读，缓存余额不动。
+			quote := service.ComputePreflightQuote(c, userID, service.QuoteInput{
+				Headers: info.RequestHeaders, Text: []byte(body), SubKeyTokenId: tc.tokenID,
+			})
+			require.Equal(t, want, quote.RequiredQuota)
+			cachedAfterQuote, err := model.GetTokenByKey(tc.key, false)
+			require.NoError(t, err)
+			assert.Equal(t, token.RemainQuota, cachedAfterQuote.RemainQuota, "报价不改缓存余额")
+
+			// 再走真实预扣。
+			apiErr := PrepareRequestBilling(c, info)
+			if tc.refused {
+				require.Equal(t, service.QuoteReasonInsufficientTokenQuota, quote.Reason, quote.Message)
+				assert.False(t, quote.CanStart)
+				require.NotNil(t, apiErr, "真实预扣必须拒绝")
+				assert.Equal(t, types.ErrorCodePreConsumeTokenQuotaFailed, apiErr.GetErrorCode())
+				return
+			}
+			require.Equal(t, "ok", quote.Reason, quote.Message)
+			require.Nil(t, apiErr)
+			assert.Equal(t, info.FinalPreConsumedQuota, quote.RequiredQuota, "预扣额与真实预扣一致")
+			// 真实预扣在批量更新的队列里留了增量，加回去，免得带进后面的测试。
+			require.NoError(t, model.IncreaseTokenQuota(tc.tokenID, tc.key, info.FinalPreConsumedQuota))
+			require.NoError(t, model.IncreaseUserQuota(userID, info.FinalPreConsumedQuota, false))
 		})
 	}
 }
