@@ -1,17 +1,25 @@
 package service
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/pricing"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 // ─── WIS-460 preflight（跨服务只读额度预检，new-api 层）───
@@ -19,11 +27,28 @@ import (
 // 目的：在 content-workstation Step2 发车（置 references_generating）之前，让 wischoicer-user
 // 门面调本接口问一次「这个用户按现行计费规则，能否启动一次 image2 生成」。纯读，绝不 reserve/decrease。
 //
-// 命门（记星 R2 review 绑定）：预检口径必须 == 真实预扣口径。本文件只复用 helper.ModelPriceHelper
-// （已被 controller/channel-test.go 无副作用调用）算 required_quota，并按 PreConsumeUserSubscription
+// 命门（记星 R2 review 绑定）：预检口径必须 == 真实预扣口径。图片报价复用 ModelPriceHelper
+// （已被 controller/channel-test.go 无副作用调用）算 required_quota；文本报价（#83 N1，QuoteInput.Text）
+// 与真实预扣共用同一个 token 估算器与 EstimateRequestPreConsume。两者都按 PreConsumeUserSubscription
 // 的真实单订阅语义判定 funding；**绝不调用** PreConsumeBilling / NewBillingSession / preConsume /
 // PreConsumeTokenQuota / DecreaseUserQuota / DecreaseTokenQuota / WalletFunding.PreConsume /
-// SubscriptionFunding.PreConsume / PreConsumeUserSubscription。不变量测试见 quote_test.go。
+// SubscriptionFunding.PreConsume / PreConsumeUserSubscription。不变量测试见 quote_test.go 与
+// controller/quote_test.go；防漂移测试见 relay/request_billing_test.go。
+
+// TextQuoteMaxBytes 是文本报价里 text 成员（chat 请求体的 JSON）的字节上限，超限由入口回 413。
+//
+// 512 KiB 覆盖 content-workstation 默认配置下的一次转写请求：Skill 正文上限 256 KiB
+// （SKILL_MAX_BODY_BYTES，默认 262144，最高可配到 4 MiB）加固定系统指令、用户原始描述和 JSON 转义。
+// 它是常量，不是运行时配置；CW 调大 SKILL_MAX_BODY_BYTES 时必须在同一改动里同步调大它。
+const TextQuoteMaxBytes = 512 << 10
+
+// 文本报价新增的 reason 取值。图片报价不会返回它们。
+const (
+	// QuoteReasonInsufficientTokenQuota：传了 sub_key_token_id，而该子 Key 的余额付不起本次调用。
+	QuoteReasonInsufficientTokenQuota = "insufficient_token_quota"
+	// QuoteReasonInvalidRequest：文本报价的入参非法，入口回 400。
+	QuoteReasonInvalidRequest = "invalid_request"
+)
 
 // QuoteInput 是预检入参 = Step2 将要发给 image2 的「真实计费输入镜像」（记星 P1#1 + R2 P1#2）。
 // Body/Headers 非空时原样作为 tiered_expr 的 RequestInput（防 billing mode 切 body/header 依赖时
@@ -37,23 +62,46 @@ type QuoteInput struct {
 	Body []byte
 	// Headers 是真实 header 镜像；tiered_expr 的 header()/param() 可能读，不可传 nil 截断。
 	Headers map[string]string
+
+	// Text 非空即按文本报价（#83 N1），上面的图片字段全部忽略。它是将要发给 /v1/chat/completions
+	// 的请求体原文：带 messages 时用与真实预扣相同的估算器、同一份字节数 prompt token；不带 messages
+	// 时回退读它里面的 prompt_tokens。详见 computeTextQuote 与 docs/wischoicer-preflight-quote.md。
+	Text []byte
+	// TokenStrictQuotaCap 为 true 时按受限子 Key 的口径报价：预扣额计入输出上限。
+	TokenStrictQuotaCap bool
+	// SubKeyTokenId 大于 0 时读取该子 Key（必须属于 userId）：受限收紧以它的余额为预算，
+	// 并预判它自己的额度是否足够。
+	SubKeyTokenId int
 }
 
 // QuoteResult 是预检契约（机读/人话分层，记星 P1#4）。
 type QuoteResult struct {
 	CanStart        bool   `json:"can_start"`
-	Reason          string `json:"reason"`           // 稳定机读码：ok|insufficient_user_quota|model_price_not_configured|internal_error
+	Reason          string `json:"reason"`           // 稳定机读码：ok|insufficient_user_quota|model_price_not_configured|internal_error|insufficient_token_quota|invalid_request
 	RequiredQuota   int    `json:"required_quota"`   // 机读 + 埋点
 	CurrentQuota    int    `json:"current_quota"`    // 机读 + 埋点（wallet=用户额度；subscription=单张可覆盖订阅的剩余，无限订阅=required）
 	RequiredDisplay string `json:"required_display"` // 人话（前端直出）
 	CurrentDisplay  string `json:"current_display"`  // 人话
 	Message         string `json:"message"`          // 人话（前端直出）
 	FundingSource   string `json:"funding_source"`   // wallet|subscription|""（记星 P1：只这两个）
+
+	// 以下字段只在文本报价里出现。图片报价的响应必须逐字节不变，所以它们用指针加 omitempty：
+	// 文本报价里一定输出（包括显式的 0 / false），图片报价里整个字段缺省。
+	QuoteKind            string `json:"quote_kind,omitempty"`             // text
+	PromptTokens         *int   `json:"prompt_tokens,omitempty"`          // 参与报价的 prompt token 数
+	PricingMode          string `json:"pricing_mode,omitempty"`           // per_request|ratio|tiered_expr
+	IncludesOutputTokens *bool  `json:"includes_output_tokens,omitempty"` // 预扣额是否计入输出上限
+	DefaultMaxTokens     *int   `json:"default_max_tokens,omitempty"`     // 请求不带输出上限时 NA 会注入的值；不注入为 0
+	MaxTokensSource      string `json:"max_tokens_source,omitempty"`      // request|model_setting|fallback|affordable_bound；缺省表示不适用
 }
 
 // ComputePreflightQuote 纯读：算 required_quota + 按用户计费偏好只读判定 funding_source / 余额 / 是否够。
 // 返回 *QuoteResult（始终非 nil，reason 填失败码）；调用方（controller）按 reason 决定 HTTP 状态。
 func ComputePreflightQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
+	if len(in.Text) > 0 {
+		return computeTextQuote(c, userId, in)
+	}
+
 	res := &QuoteResult{Reason: "internal_error"}
 
 	group, err := model.GetUserGroup(userId, false)
@@ -112,7 +160,12 @@ func ComputePreflightQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResu
 		return res
 	}
 
-	required := priceData.QuotaToPreConsume
+	return finishQuote(res, userId, userSetting, priceData.QuotaToPreConsume, "生成")
+}
+
+// finishQuote 填 required_quota 之后的公共部分：免费放行、按用户计费偏好只读判定资金、人话。
+// verb 是这次报价的动作（「生成」或「调用」），只进人话。
+func finishQuote(res *QuoteResult, userId int, userSetting dto.UserSetting, required int, verb string) *QuoteResult {
 	res.RequiredQuota = required
 	res.RequiredDisplay = logger.FormatQuota(required)
 
@@ -121,7 +174,7 @@ func ComputePreflightQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResu
 		res.CanStart = true
 		res.Reason = "ok"
 		res.CurrentDisplay = "—"
-		res.Message = "免费模型，可直接生成"
+		res.Message = "免费模型，可直接" + verb
 		return res
 	}
 
@@ -138,7 +191,7 @@ func ComputePreflightQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResu
 	res.Reason = reason
 	switch {
 	case canStart:
-		res.Message = "额度充足，可以生成"
+		res.Message = "额度充足，可以" + verb
 	case reason == "insufficient_user_quota":
 		res.Message = fmt.Sprintf("账户额度不足，需 %s，当前 %s，请充值或联系管理员后再试", res.RequiredDisplay, res.CurrentDisplay)
 	default:
@@ -243,4 +296,284 @@ func resolveFundingReadOnly(userId int, pref string, required int) (funding stri
 		}
 		return f, cur, ok, r, un
 	}
+}
+
+// ─── 文本报价（#83 N1）：给将要发出的那一次 /v1/chat/completions 调用报价 ───
+//
+// 口径与真实预扣（relay.PrepareRequestBilling）逐项对齐：
+//
+//	prompt token：调用方给 prompt_tokens 时直接采用；否则用同一个解码器解 text 得到请求 DTO，
+//	             再走同一个估算器（EstimateRequestToken），喂进去的文本与真实路径逐字节相同。
+//	预扣额：    EstimateRequestPreConsume(prompt token, 输出上限, 子 Key 余额)，与真实路径同一个函数。
+//
+// 全程只读：不预占、不写日志、不扣费。防漂移测试在 relay/request_billing_test.go。
+
+// computeTextQuote 按 in.Text 给一次文本调用报价。
+func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
+	res := &QuoteResult{Reason: "internal_error", QuoteKind: "text"}
+
+	chatReq, promptTokens, err := parseTextQuoteRequest(in.Text, in.Model)
+	if err != nil {
+		res.Reason = QuoteReasonInvalidRequest
+		res.Message = err.Error()
+		return res
+	}
+
+	group, err := model.GetUserGroup(userId, false)
+	if err != nil {
+		res.Message = "无法读取用户分组"
+		return res
+	}
+	userSetting, err := model.GetUserSetting(userId, false)
+	if err != nil {
+		res.Message = "无法读取用户设置"
+		return res
+	}
+
+	// 真实路径在鉴权时读令牌行（middleware/auth.go SetupContextForToken）：令牌带分组就按令牌分组计价，
+	// 不限额令牌不写 token_quota（受限预算按 0）。传了 sub_key_token_id 就照这把子 Key 来。
+	usingGroup := group
+	var subKey *model.Token
+	if in.SubKeyTokenId < 0 {
+		res.Reason = QuoteReasonInvalidRequest
+		res.Message = "sub_key_token_id 不能为负数"
+		return res
+	}
+	if in.SubKeyTokenId > 0 {
+		token, tokenErr := model.GetTokenByIds(in.SubKeyTokenId, userId)
+		switch {
+		case errors.Is(tokenErr, gorm.ErrRecordNotFound):
+			res.Reason = QuoteReasonInvalidRequest
+			res.Message = "sub_key_token_id 不存在或不属于该用户"
+			return res
+		case tokenErr != nil:
+			res.Message = "无法读取子 Key"
+			return res
+		}
+		subKey = token
+		if token.Group != "" {
+			usingGroup = token.Group
+		}
+	}
+	strict := in.TokenStrictQuotaCap || (subKey != nil && subKey.StrictQuotaCap)
+	remain := 0
+	switch {
+	case subKey == nil:
+		// 不知道是哪把子 Key：按余额付得起硬上界报价，不收紧输出上限。真实余额不足时实扣会更低或被拒。
+		remain = common.MaxQuota
+	case !subKey.UnlimitedQuota:
+		remain = subKey.RemainQuota
+	}
+
+	// 与 relay.PrepareRequestBilling 的 meta 构造一致：token 估算开关打开时由请求 DTO 自己汇总文本，
+	// 关闭时只带输出上限（此时估算结果恒为 0，真实路径同理）。
+	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
+	if constant.CountToken {
+		meta = chatReq.GetTokenCountMeta()
+	} else {
+		meta.MaxTokens = int(max(lo.FromPtr(chatReq.MaxTokens), lo.FromPtr(chatReq.MaxCompletionTokens)))
+	}
+	if len(meta.Files) > 0 {
+		res.Reason = QuoteReasonInvalidRequest
+		res.Message = "text 只支持纯文本消息，不能带图片、音频或文件"
+		return res
+	}
+	requested := meta.MaxTokens
+
+	headers := in.Headers
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	// newInfo 照真实路径在 PrepareRequestBilling 时的 RelayInfo 搭一份临时对象；报价路径传临时对象
+	// 承接 ApplyStrictQuotaCap 写回的 max_tokens，用完即弃。tiered 表达式的 param()/header() 读
+	// text 原文与 headers 镜像（真实路径读的是请求体原文与请求头）。
+	newInfo := func(request *dto.GeneralOpenAIRequest) *relaycommon.RelayInfo {
+		requestInput := billingexpr.RequestInput{Headers: headers, Body: in.Text}
+		info := &relaycommon.RelayInfo{
+			UserId:                 userId,
+			UserGroup:              group,
+			UsingGroup:             usingGroup,
+			OriginModelName:        request.Model,
+			UserSetting:            userSetting,
+			RequestHeaders:         headers,
+			RelayFormat:            types.RelayFormatOpenAI,
+			RelayMode:              relayconstant.RelayModeChatCompletions,
+			IsStream:               request.IsStream(nil),
+			TokenStrictQuotaCap:    strict,
+			StrictTokenRemainQuota: remain,
+			Request:                request,
+		}
+		info.BillingRequestInput = &requestInput
+		return info
+	}
+
+	// 真实路径从请求上下文读原始模型名来选分词器（middleware/distributor.go 写 original_model）。
+	// 报价不改入口请求的上下文，在它的副本上补这一个键。
+	estimateCtx := c.Copy()
+	common.SetContextKey(estimateCtx, constant.ContextKeyOriginalModel, chatReq.Model)
+
+	tokens := promptTokens
+	if promptTokens < 0 {
+		tokens, err = EstimateRequestToken(estimateCtx, meta, newInfo(chatReq))
+		if err != nil {
+			res.Reason = QuoteReasonInvalidRequest
+			res.Message = "无法估算 text 的 prompt token: " + err.Error()
+			return res
+		}
+	}
+
+	info := newInfo(chatReq)
+	info.SetStrictPromptTokens(tokens)
+	priceData, quota, err := EstimateRequestPreConsume(c, info, tokens, meta)
+	if errors.Is(err, ErrStrictTokenQuotaInsufficient) {
+		return rejectForTokenQuota(res, 0, "子 Key 额度连输入加一个输出 token 都付不起，请充值或联系管理员")
+	}
+	if err != nil {
+		// 与图片报价同一处理：定价失败按配置缺失 fail-closed。错误原文可能带表达式细节，不进人话。
+		res.Reason = "model_price_not_configured"
+		res.Message = fmt.Sprintf("模型 %s 的计费规则不可用，请联系管理员", chatReq.Model)
+		return res
+	}
+
+	// 受限收紧实际生效的条件与 ApplyStrictQuotaCap、EstimateRequestPreConsume 一致：
+	// 受限 Key、不是免费模型、显式 0 保持原样（显式 0 表示不产生输出）。
+	explicitZero := strictQuotaExplicitZero(chatReq)
+	capped := strict && !explicitZero && !priceData.FreeModel
+
+	// 受限子 Key 不带输出上限时 NA 会注入一个值。把请求里的输出上限去掉再估一次，注入规则就只有
+	// ApplyStrictQuotaCap 一份；估出来的临时对象用完即弃，不回写请求。
+	defaultMaxTokens := 0
+	if capped {
+		omitted, omittedMeta := *chatReq, *meta
+		omitted.MaxTokens, omitted.MaxCompletionTokens = nil, nil
+		omittedMeta.MaxTokens = 0
+		omittedInfo := newInfo(&omitted)
+		omittedInfo.SetStrictPromptTokens(tokens)
+		if _, _, omittedErr := EstimateRequestPreConsume(c, omittedInfo, tokens, &omittedMeta); omittedErr != nil {
+			res.Message = "无法估算默认输出上限"
+			return res
+		}
+		defaultMaxTokens = omittedInfo.StrictMaxOutputTokens
+	}
+
+	source := ""
+	switch {
+	case explicitZero, requested > 0:
+		source = "request"
+		if capped && info.StrictMaxOutputTokens < requested {
+			source = "affordable_bound"
+		}
+	case capped:
+		// 请求没带输出上限：NA 注入默认值，余额不够时夹到可支付上限。
+		switch {
+		case defaultMaxTokens < strictQuotaDefaultMaxTokens(info):
+			source = "affordable_bound"
+		case model_setting.GetClaudeSettings().GetDefaultMaxTokens(chatReq.Model) > 0:
+			source = "model_setting"
+		default:
+			source = "fallback"
+		}
+	}
+
+	// includes_output_tokens：预扣额含输出上限，当且仅当受限收紧实际生效且计价带输出维度。
+	// 按次价没有输出维度；tiered 表达式看命中的叶子按 token 计价且引用了 c。
+	tiered := info.TieredBillingSnapshot != nil
+	includesOutput := capped
+	switch {
+	case !capped:
+	case tiered:
+		snapshot := info.TieredBillingSnapshot
+		includesOutput = snapshot.EstimatedBillingUnit == billingexpr.BillingUnitToken &&
+			billingexpr.UsedVarsByHash(snapshot.ExprString, snapshot.ExprHash)["c"]
+	case priceData.UsePrice || priceData.ModelRatio <= 0:
+		includesOutput = false
+	}
+	mode := "ratio"
+	switch {
+	case tiered:
+		mode = "tiered_expr"
+	case priceData.UsePrice:
+		mode = "per_request"
+	}
+
+	res.PromptTokens = &tokens
+	res.PricingMode = mode
+	res.IncludesOutputTokens = &includesOutput
+	res.DefaultMaxTokens = &defaultMaxTokens
+	res.MaxTokensSource = source
+
+	// 真实路径先预扣令牌额度再预扣资金来源，所以子 Key 不够时不去看钱包与订阅。
+	if subKey != nil && !subKey.UnlimitedQuota && subKey.RemainQuota < quota {
+		return rejectForTokenQuota(res, quota, fmt.Sprintf("子 Key 额度不足，需 %s，当前 %s，请充值或联系管理员后再试",
+			logger.FormatQuota(quota), logger.FormatQuota(subKey.RemainQuota)))
+	}
+	return finishQuote(res, userId, userSetting, quota, "调用")
+}
+
+// rejectForTokenQuota 是 insufficient_token_quota 的结果。此时没有评估钱包与订阅（真实路径先预扣令牌额度），
+// 所以 funding_source 为空、current_quota 为 0；required_quota 为 0 表示连输入加一个输出 token 都付不起。
+func rejectForTokenQuota(res *QuoteResult, required int, message string) *QuoteResult {
+	res.CanStart = false
+	res.Reason = QuoteReasonInsufficientTokenQuota
+	res.RequiredQuota = required
+	if required > 0 {
+		res.RequiredDisplay = logger.FormatQuota(required)
+	}
+	res.Message = message
+	return res
+}
+
+// parseTextQuoteRequest 解出文本报价的计费输入。返回的 promptTokens 大于等于 0 表示调用方直接给了
+// token 数（text 没有 messages、只有 prompt_tokens 的回退分支），小于 0 表示要按请求体估算。
+func parseTextQuoteRequest(text []byte, fallbackModel string) (*dto.GeneralOpenAIRequest, int, error) {
+	if trimmed := bytes.TrimSpace(text); len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, 0, errors.New("text 必须是 chat 请求体（JSON 对象）")
+	}
+	// 真实路径解内存里的 JSON 请求体走的就是 UnmarshalNoCopy；同一个解码器解同一份字节，
+	// 之后 GetTokenCountMeta 汇出的文本与真实路径逐字节相同。
+	chatReq := &dto.GeneralOpenAIRequest{}
+	if err := common.UnmarshalNoCopy(text, chatReq); err != nil {
+		return nil, 0, fmt.Errorf("text 不是合法的 chat 请求体: %w", err)
+	}
+	// prompt_tokens 不是 chat 请求体的字段，是报价回退分支用的，单独读一次。
+	var probe struct {
+		PromptTokens *int `json:"prompt_tokens"`
+	}
+	if err := common.Unmarshal(text, &probe); err != nil {
+		return nil, 0, fmt.Errorf("text 不是合法的 JSON 对象: %w", err)
+	}
+
+	given := probe.PromptTokens
+	switch {
+	case len(chatReq.Messages) > 0 && given != nil:
+		return nil, 0, errors.New("text 带了 messages 时不能再带 prompt_tokens")
+	case len(chatReq.Messages) == 0 && given == nil:
+		return nil, 0, errors.New("text 缺少 messages；不带请求体时必须给 prompt_tokens")
+	case given != nil && (*given < 0 || *given > TextQuoteMaxBytes):
+		// 上限之内的请求体数不出比字节数更多的 token，超过它的数只可能是错填。
+		return nil, 0, fmt.Errorf("text.prompt_tokens 必须在 0 到 %d 之间", TextQuoteMaxBytes)
+	}
+
+	if chatReq.Model == "" {
+		chatReq.Model = fallbackModel
+	}
+	switch {
+	case chatReq.Model == "":
+		return nil, 0, errors.New("缺少 model（text.model 或请求的 model）")
+	case fallbackModel != "" && chatReq.Model != fallbackModel:
+		return nil, 0, errors.New("text.model 与请求的 model 不一致")
+	}
+	// 与 relay 入口的 max_tokens 家族上界同值同口径：helper 的 maxTokensLimit 就是 common.MaxQuota / 2
+	// （service 不能 import relay/helper）。超过它的请求真实调用会被 400 拒绝，报价同样不接。
+	for _, field := range []*uint{chatReq.MaxTokens, chatReq.MaxCompletionTokens, chatReq.MinTokens} {
+		if lo.FromPtrOr(field, 0) > uint(strictQuotaMaxOutputTokens) {
+			return nil, 0, errors.New("text 的 max_tokens 家族超出允许范围")
+		}
+	}
+
+	promptTokens := -1
+	if given != nil {
+		promptTokens = *given
+	}
+	return chatReq, promptTokens, nil
 }
