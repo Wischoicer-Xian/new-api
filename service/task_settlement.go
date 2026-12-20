@@ -612,7 +612,12 @@ func RunTaskSettlementSweepOnce(ctx context.Context, now int64) (TaskSettlementS
 		}
 		if sent {
 			summary.SentToReview++
-			alertTaskTerminalReview(ledger, nil, model.TaskTerminalReasonApplyingStuck)
+			task, err := model.GetTaskForSettlement(ledger.TaskDBID)
+			if err != nil {
+				// 告警照发，只是缺任务与用户字段；台账 ID 与任务库内 ID 足以回查。
+				logger.LogWarn(ctx, common.LogText("task terminal settlement ledger %d load task for alert failed: %s", ledger.ID, err.Error()))
+			}
+			alertTaskTerminalReview(ledger, task, model.TaskTerminalReasonApplyingStuck)
 		}
 	}
 	if err := alertPendingTaskTerminalReviews(now); err != nil {
@@ -710,7 +715,7 @@ func sweepTaskTerminalLedger(ctx context.Context, ledger *model.TaskBillingLedge
 		return sweepSendToReview(ctx, ledger, task, model.TaskTerminalReasonSubmitUnfinished)
 	}
 	if !plan.HasPlan() {
-		derived, review, reconcileOnly := deriveTaskTerminalPlanFromEvidence(task)
+		derived, review, reconcileOnly := deriveTaskTerminalPlanFromEvidence(task, ledger.QuotaAmount)
 		if review != "" {
 			return sweepSendToReview(ctx, ledger, task, review)
 		}
@@ -764,15 +769,16 @@ func sweepSendToReview(ctx context.Context, ledger *model.TaskBillingLedger, tas
 }
 
 // deriveTaskTerminalPlanFromEvidence settles a plan-less row from what the
-// task row, the hold and the logs prove. refundEvidence reports a full refund
-// that already took place without the ledger (rollback window: the previous
-// version settled the task).
-func deriveTaskTerminalPlanFromEvidence(task *model.Task) (plan *model.TaskTerminalPlan, review string, reconcileOnly bool) {
+// task row, the hold and the logs prove. reservedQuota is what the ledger row
+// recorded when it was created, before anything could change the task's quota:
+// a refund that took place without the ledger (rollback window: the previous
+// version settled the task) has already zeroed the task's own quota.
+func deriveTaskTerminalPlanFromEvidence(task *model.Task, reservedQuota int) (plan *model.TaskTerminalPlan, review string, reconcileOnly bool) {
 	if task.Status == model.TaskStatusFailure {
 		if task.Quota == 0 || taskHasFullRefundEvidence(task) {
-			// 只记账：退过了，或本来就没有预扣。
+			// 只记账：退过了，或本来就没有预扣。任务行上的额度已经清零，预扣额取建行时的预留额。
 			plan := trackedTerminalRefundPlan(task, task.FailReason)
-			plan.Reason = taskTerminalReasonReconciled
+			plan.Reason, plan.PreQuota = taskTerminalReasonReconciled, reservedQuota
 			plan.NetQuota = 0
 			return plan, "", true
 		}

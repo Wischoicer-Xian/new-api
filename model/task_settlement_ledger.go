@@ -380,12 +380,20 @@ func GetTaskTerminalLedgerByID(ledgerID int64) (*TaskBillingLedger, error) {
 	return &ledger, nil
 }
 
+// ErrTaskTerminalSubmitPhaseManualOnly is returned when an operator tries to
+// hand a submit-stage row back to the sweep. The plan of such a row can only
+// run inside the submit request that created it, which is gone; nothing
+// automatic is left to execute it, so only funds_handled closes the row.
+var ErrTaskTerminalSubmitPhaseManualOnly = errors.New("task terminal ledger: a submit-stage settlement can only be closed as funds_handled")
+
 // ResolveTaskTerminalLedgerReview records an operator's conclusion on a
 // manual_review row. funds_handled closes the row as applied (the receipt
-// becomes final). funds_untouched puts it back to pending with its retries
-// reset, so the sweep executes the retained plan or re-derives one from
-// evidence. Neither decision moves money here.
-func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, resolution *TaskTerminalManualResolution, now int64) (bool, error) {
+// becomes final); netQuota is the net amount the operator verified was charged
+// in the end, which the receipt then reports in place of the plan's target.
+// funds_untouched puts it back to pending with its retries reset, so the sweep
+// executes the retained plan or re-derives one from evidence. Neither decision
+// moves money here.
+func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, netQuota int, resolution *TaskTerminalManualResolution, now int64) (bool, error) {
 	ledger, err := GetTaskTerminalLedgerByID(ledgerID)
 	if err != nil {
 		return false, err
@@ -401,8 +409,12 @@ func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, resolution
 	switch decision {
 	case TaskTerminalReviewDecisionFundsHandled:
 		plan.AppliedBy = TaskTerminalAppliedByManual
+		plan.NetQuota = netQuota
 		return MarkTaskTerminalLedgerApplied(ledgerID, plan, []string{BillingStateManualReview}, now)
 	case TaskTerminalReviewDecisionFundsUntouched:
+		if plan.Phase == TaskTerminalPhaseSubmit {
+			return false, ErrTaskTerminalSubmitPhaseManualOnly
+		}
 		snapshot, err := plan.JSON()
 		if err != nil {
 			return false, err

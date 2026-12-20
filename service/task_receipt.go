@@ -308,28 +308,33 @@ func terminalSettlement(task *model.Task, logs []*model.Log, now int64, warnings
 		RecordID: ledger.ID, Revision: ledger.AttemptCount, UpdatedAt: ledger.UpdatedAt,
 		Attempts: ledger.AttemptCount, NextRetryAt: ledger.NextRunAt, Reason: plan.Reason, Clamped: plan.Clamped,
 	}
+	// 方案定下来之前预扣额取建行时记下的预留额。方案里的预扣额另有出处：提交即终态的行
+	// 由提交请求记下结算前的预占额，对账的行取预留额（任务行上的额度已经被旧版本改过）。
 	preQuota := plan.PreQuota
-	if preQuota == 0 {
+	if !plan.HasPlan() {
 		preQuota = ledger.QuotaAmount
 	}
 	settlement.PreQuota = quotaPtr(preQuota)
 	switch ledger.State {
 	case model.BillingStateApplied:
 		settlement.Final = true
-		settlement.Kind, settlement.FinalQuota, settlement.RefundQuota = receiptPlanAmounts(plan)
-		settlement.NetChargedQuota = quotaPtr(plan.NetQuota)
-		settlement.SettledAt = plan.SettledAt
-		if plan.AppliedBy == model.TaskTerminalAppliedByManual && plan.Reason == "" {
+		amounts := plan
+		if plan.AppliedBy == model.TaskTerminalAppliedByManual {
+			// 人工收口：金额是操作者核对后声明的净实扣，不是方案原本要做的事。
+			amounts = &model.TaskTerminalPlan{Kind: model.TaskTerminalKindRecalc, PreQuota: preQuota, FinalQuota: plan.NetQuota}
+			if plan.NetQuota == 0 && preQuota > 0 {
+				amounts.Kind = model.TaskTerminalKindRefund
+			}
 			settlement.Reason = ReceiptReasonManualConfirmed
 		}
-		switch plan.Kind {
-		case model.TaskTerminalKindRefund:
+		settlement.Kind, settlement.FinalQuota, settlement.RefundQuota = receiptPlanAmounts(amounts)
+		settlement.NetChargedQuota = quotaPtr(plan.NetQuota)
+		settlement.SettledAt = plan.SettledAt
+		switch settlement.Kind {
+		case ReceiptKindRefund:
 			settlement.State = ReceiptStateRefunded
-		case model.TaskTerminalKindRecalc:
-			settlement.State = ReceiptStateSettled
-			if plan.FinalQuota < preQuota {
-				settlement.State = ReceiptStatePartialRefunded
-			}
+		case ReceiptKindPartialRefund:
+			settlement.State = ReceiptStatePartialRefunded
 		default:
 			settlement.State = ReceiptStateSettled
 		}

@@ -119,12 +119,12 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, sent)
 		// 人工结论之外的状态不被接受。
-		_, err = ResolveTaskTerminalLedgerReview(ledger.ID, "refund_now", nil, now)
+		_, err = ResolveTaskTerminalLedgerReview(ledger.ID, "refund_now", 0, nil, now)
 		require.Error(t, err)
 
 		// 人工确认资金没动过：回到 pending，重试次数清零，扫描会接手。
 		untouched := &TaskTerminalManualResolution{Decision: TaskTerminalReviewDecisionFundsUntouched, Note: "checked the wallet", AdminID: 1, ResolvedAt: now}
-		ok, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, untouched, now)
+		ok, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, 0, untouched, now)
 		require.NoError(t, err)
 		require.True(t, ok)
 		stored := terminalLedgerRow(t, 4204)
@@ -135,7 +135,7 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		assert.Equal(t, TaskTerminalKindRefund, storedPlan.Kind, "the retained plan stays executable")
 		assert.Equal(t, TaskTerminalReviewDecisionFundsUntouched, storedPlan.ManualResolution.Decision)
 		// 已经离开 manual_review 的行不能被重复处置。
-		ok, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, nil, now)
+		ok, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, 70, nil, now)
 		require.NoError(t, err)
 		assert.False(t, ok)
 
@@ -147,7 +147,7 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, sent)
 		handled := &TaskTerminalManualResolution{Decision: TaskTerminalReviewDecisionFundsHandled, Note: "refunded by hand", AdminID: 1, ResolvedAt: now}
-		ok, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, handled, now)
+		ok, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, 30, handled, now)
 		require.NoError(t, err)
 		require.True(t, ok)
 		stored = terminalLedgerRow(t, 4204)
@@ -155,7 +155,29 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		handledPlan, err := DecodeTaskTerminalPlan(stored.BillingSnapshot)
 		require.NoError(t, err)
 		assert.Equal(t, TaskTerminalAppliedByManual, handledPlan.AppliedBy)
+		// 人工声明的净实扣记在结果里；方案原本的目标额（全额退款）原样保留。
+		assert.Equal(t, 30, handledPlan.NetQuota)
+		assert.Equal(t, TaskTerminalKindRefund, handledPlan.Kind)
 		assert.Equal(t, "refunded by hand", handledPlan.ManualResolution.Note)
+	})
+
+	t.Run("review resolution of a submit stage row", func(t *testing.T) {
+		truncateTaskBillingLedger(t)
+		ledger, err := EnsureTaskTerminalLedger(4206, 70)
+		require.NoError(t, err)
+		submitPlan := newTaskTerminalPlan(TaskTerminalPhaseSubmit)
+		sent, err := SendTaskTerminalLedgerToReview(ledger.ID, TaskTerminalReasonSubmitSettlementFailed, []string{BillingStatePending}, submitPlan, now)
+		require.NoError(t, err)
+		require.True(t, sent)
+
+		// 提交阶段的方案只能由提交请求执行：交回扫描没有意义，行必须留在待处理。
+		_, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, 0, nil, now)
+		require.ErrorIs(t, err, ErrTaskTerminalSubmitPhaseManualOnly)
+		assert.Equal(t, BillingStateManualReview, terminalLedgerRow(t, 4206).State)
+		ok, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, 70, nil, now)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, BillingStateApplied, terminalLedgerRow(t, 4206).State)
 	})
 
 	t.Run("defer and stale review", func(t *testing.T) {

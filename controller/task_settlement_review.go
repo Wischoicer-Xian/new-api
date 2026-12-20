@@ -17,9 +17,10 @@ import (
 // 终态结算转 manual_review 后，资金是否已动无法由程序判定。这两个端点只记录
 // 操作者核对后的结论，不自动动钱：
 //
-//	funds_handled   人工确认资金已处理完毕 → 台账置 applied，回执随之 final
+//	funds_handled   人工确认资金已处理完毕，并声明最终的净实扣（net_quota）→ 台账置 applied，回执随之 final
 //	funds_untouched 人工确认资金没动过   → 台账置回 pending，交给兜底扫描执行
 //
+// 提交即终态的行（phase=submit）没有扫描能执行的方案，只能用 funds_handled 收口。
 // 发现入口：日志里的固定 key task_settlement_manual_review / task_settlement_review_pending，
 // 处置入口是下面的列表端点。
 
@@ -32,6 +33,8 @@ const (
 
 type taskSettlementResolutionRequest struct {
 	Decision string `json:"decision"`
+	// NetQuota 是 funds_handled 必填的净实扣（new-api 内部额度单位）。
+	NetQuota *int   `json:"net_quota"`
 	Note     string `json:"note"`
 }
 
@@ -63,6 +66,7 @@ func ListTaskSettlementReviews(c *gin.Context) {
 			"quota":      ledger.QuotaAmount,
 			"reason":     plan.ReviewReason,
 			"lastError":  ledger.LastError,
+			"phase":      plan.Phase,
 			"planKind":   plan.Kind,
 			"preQuota":   plan.PreQuota,
 			"finalQuota": plan.FinalQuota,
@@ -110,6 +114,18 @@ func ResolveTaskSettlementReview(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, errors.New("note is too long"))
 		return
 	}
+	netQuota := 0
+	if req.Decision == model.TaskTerminalReviewDecisionFundsHandled {
+		if req.NetQuota == nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, errors.New("net_quota is required with funds_handled"))
+			return
+		}
+		netQuota = *req.NetQuota
+		if netQuota < 0 || netQuota > common.MaxQuota {
+			common.ApiErrorStatus(c, http.StatusBadRequest, errors.New("net_quota is out of range"))
+			return
+		}
+	}
 	ledger, err := model.GetTaskTerminalLedgerByID(ledgerID)
 	if err != nil {
 		common.ApiError(c, err)
@@ -122,8 +138,12 @@ func ResolveTaskSettlementReview(c *gin.Context) {
 	resolution := &model.TaskTerminalManualResolution{
 		Decision: req.Decision, Note: req.Note, AdminID: c.GetInt("id"), ResolvedAt: common.GetTimestamp(),
 	}
-	resolved, err := model.ResolveTaskTerminalLedgerReview(ledgerID, req.Decision, resolution, common.GetTimestamp())
+	resolved, err := model.ResolveTaskTerminalLedgerReview(ledgerID, req.Decision, netQuota, resolution, common.GetTimestamp())
 	if err != nil {
+		if errors.Is(err, model.ErrTaskTerminalSubmitPhaseManualOnly) {
+			common.ApiErrorStatus(c, http.StatusConflict, errors.New("a submit-stage settlement can only be closed as funds_handled"))
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -132,7 +152,7 @@ func ResolveTaskSettlementReview(c *gin.Context) {
 		return
 	}
 	recordManageAudit(c, "task_settlement_review.resolve", map[string]any{
-		"ledger_id": ledgerID, "task_db_id": ledger.TaskDBID, "decision": req.Decision, "note": req.Note,
+		"ledger_id": ledgerID, "task_db_id": ledger.TaskDBID, "decision": req.Decision, "net_quota": netQuota, "note": req.Note,
 	})
 	state := model.BillingStatePending
 	if req.Decision == model.TaskTerminalReviewDecisionFundsHandled {

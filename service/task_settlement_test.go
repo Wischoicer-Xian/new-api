@@ -701,7 +701,9 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		ledger = terminalLedgerOf(t, task)
 		assert.Equal(t, model.BillingStateManualReview, ledger.State)
 		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "the sweep moved no money")
-		assert.Contains(t, alerts.String(), "task_settlement_manual_review:")
+		// 告警带得上任务与用户，值班的人不用先回查台账才知道是哪一笔。
+		assert.Contains(t, alerts.String(), fmt.Sprintf("task_settlement_manual_review: ledger_id=%d task_db_id=%d task_id=task_f3 user_id=%d quota=50",
+			ledger.ID, task.ID, acct.userID))
 		assert.Equal(t, model.TaskTerminalReasonApplyingStuck, taskReceiptOf(t, task).Settlement.Reason)
 	})
 
@@ -751,6 +753,10 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
 		assert.True(t, receipt.Settlement.Final, "a tracked row that was reconciled is authoritative")
 		assert.Equal(t, taskTerminalReasonReconciled, receipt.Settlement.Reason)
+		// 任务行上的额度已被旧版本清零：回执的预扣额与退款额仍要说出退了多少。
+		assert.Equal(t, quota, quotaValue(receipt.Settlement.PreQuota))
+		assert.Equal(t, quota, quotaValue(receipt.Settlement.RefundQuota))
+		assert.Equal(t, 0, quotaValue(receipt.Settlement.NetChargedQuota))
 	})
 
 	t.Run("F10 rollback window sends an unverified failure to review", func(t *testing.T) {

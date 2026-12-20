@@ -59,7 +59,7 @@
 | `settlement.kind` | `none` / `charge`（补扣）/ `partial_refunded`（退差）/ `refund`（全额退款） |
 | `settlement.net_charged_quota` | 结算后的净实扣，等于结算完成后的 `tasks.quota`；未结清时为 `null` |
 | `settlement.clamped` | 受限子 Key 的实扣超过预扣，被夹到预扣 |
-| `settlement.reason` | 结算依据（如 `token_recalc`、`expression_error`、`per_call`）或转人工的原因 |
+| `settlement.reason` | 结算依据（如 `token_recalc`、`expression_error`、`per_call`）或转人工的原因。人工收口的行恒为 `manual_confirmed`，金额是人工核对后声明的净实扣 |
 | `settlement.record_id` / `revision` | 台账行 ID / 尝试次数 |
 | `settlement.amount_source` | `ledger` / `log` / `hold` / `task` / `derived` / `unavailable` |
 | `hold` | 受限子 Key 的在途预占。`status=absent` 表示记录已不在（已释放的 hold 保留 7 天），不等于「未释放」 |
@@ -155,7 +155,7 @@ stateDiagram-v2
     applying --> manual_review: 钱已动而回写未完成，或重试用尽
     applying --> manual_review: 超过 120 秒未结束（扫描）
     pending --> manual_review: 扫描无法判定
-    manual_review --> applied: 人工确认资金已处理
+    manual_review --> applied: 人工确认资金已处理，并声明净实扣
     manual_review --> pending: 人工确认资金没动过，交扫描执行
     applied --> [*]
 ```
@@ -174,8 +174,7 @@ stateDiagram-v2
 | 轮询终态（单任务、批量、连续失败转失败） | 终态 CAS 之前 | 建行失败则本轮不推进终态，下一轮重试 |
 | 超时扫描 | 终态 CAS 之前 | 同上 |
 | 批量失败（上游任务 ID 为空、渠道信息读取失败） | 批量更新之前 | 原先既不退款也不记日志；现在建行并走同一条收尾 |
-| 提交即终态 | 与任务行同一事务 | 没有终态 CAS；提交请求结算完置 `applied`，结算失败直接转人工 |
-
+| 提交即终态 | 与任务行同一事务 | 没有终态 CAS；提交请求结算完置 `applied`，结算失败直接转人工。回执的预扣额取补扣之后、结算之前的预占额 |
 CAS 赢家：算出方案 → 写入台账（仍是 `pending`）→ 置 `applying` → 调用既有资金函数 → 置 `applied`。
 资金动作只经 `RecalculateTaskQuota` / `RefundTaskQuota` / `settleStrictTaskTokenQuota`，它们的内部实现没有改动。
 
@@ -223,7 +222,7 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行。只查台账�
 | 无方案 | `FAILURE`，`tasks.quota > 0`，标记已丢 | 转人工（`rollback_window_unverified`）。旧版本可能已经动过钱，不凭台账停在这里就退款 |
 | 无方案 | `SUCCESS`，按次计费 | 只记账，并幂等释放 hold |
 | 无方案 | `SUCCESS`，可能产生差额 | 转人工（`usage_result_lost`）：轮询结果已丢，无法重算 |
-| 提交阶段的行 | 任意 | 扫描无法执行；超过 120 秒转人工（`submit_settlement_unfinished`） |
+| 提交阶段的行（`phase=submit`） | 任意 | 扫描无法执行；超过 120 秒转人工（`submit_settlement_unfinished`）。这类行只能人工收口，见 §7.3 |
 | `applying` 超过 120 秒 | 任意 | 转人工并告警，不动钱（`applying_stuck`） |
 | `manual_review` | 任意 | 不动，等人工处理；有待处理项时持续提醒 |
 
@@ -248,7 +247,7 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行。只查台账�
 ### 7.2 核对
 
 `GET /api/task-settlement-reviews?page=1&pageSize=50`（root）列出待处理项：台账 ID、任务 ID、用户、金额、
-转人工原因、上次错误、尝试次数、时间、方案种类与金额。按 `reason` 分三类：
+转人工原因、上次错误、阶段（`phase`）、尝试次数、时间、方案种类与金额。按 `reason` 分三类：
 
 | `reason` | 资金状态 | 核对什么 |
 |---|---|---|
@@ -258,16 +257,25 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行。只查台账�
 
 ### 7.3 处置
 
-`POST /api/task-settlement-reviews/{ledger_id}/resolutions`（root），请求体 `{"decision": "…", "note": "…"}`。
-端点只记录人工结论，自己不动钱；每次处置写审计。
+`POST /api/task-settlement-reviews/{ledger_id}/resolutions`（root），请求体 `{"decision": "…", "net_quota": N, "note": "…"}`。
+端点只记录人工结论，自己不动钱；每次处置连同 `net_quota` 写审计。
 
-| `decision` | 含义 | 结果 |
-|---|---|---|
-| `funds_handled` | 人工确认资金已处理完毕（含人工补齐之后） | 台账置 `applied`，回执随之 `final=true` |
-| `funds_untouched` | 人工确认资金没动过 | 台账置回 `pending`，重试次数清零，交给扫描执行 |
+| `decision` | 含义 | 请求体 | 结果 |
+|---|---|---|---|
+| `funds_handled` | 人工确认资金已处理完毕（含人工补齐之后），或认定这笔钱无需再动 | `net_quota` 必填：核对后这笔任务最终的净实扣（内部额度单位） | 台账置 `applied`，回执随之 `final=true` |
+| `funds_untouched` | 人工确认资金没动过 | — | 台账置回 `pending`，重试次数清零，交给扫描执行 |
+
+人工收口的金额取自 `net_quota`，不取自方案：操作者可能没有按方案做（例如核对后认定这笔钱应当照收）。
+回执按「预扣额」与 `net_quota` 的关系给出 `refunded` / `partial_refunded` / `settled`（`kind` 为 `none` 或 `charge`），
+`reason=manual_confirmed`，`net_charged_quota` 即 `net_quota`。new-api 为这个数背书的依据是操作者的核对与审计记录。
 
 `funds_untouched` 之后，带方案的行由扫描执行方案；无方案的行按 §6 的证据表处理。
 只有 `manual_review` 状态的行能被处置，重复处置返回 409。
+
+**提交阶段的行只能用 `funds_handled` 收口**（含 `submit_settlement_failed`、`submit_settlement_unfinished`）：它的方案只能由
+创建它的那次提交请求执行，请求结束后没有任何自动路径会接手，`funds_untouched` 只会让它在「待处理」与「扫描」之间来回。
+对这类行提交 `funds_untouched` 返回 409，行留在待处理。处置步骤：对照用户额度流水与该任务的提交日志确认实际扣了多少，
+需要退的钱在钱包 / 订阅 / 子 Key 上人工退掉，再用 `funds_handled` 声明最终的净实扣。
 
 ## 8. 回滚
 

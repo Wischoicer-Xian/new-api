@@ -810,7 +810,7 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 		assert.Equal(t, 20, listed.Data.PageSize)
 		require.Len(t, listed.Data.Items, 1)
 		item := listed.Data.Items[0]
-		for _, key := range []string{"ledgerId", "taskDbId", "taskId", "userId", "username", "quota", "reason", "lastError", "attempts", "createdAt", "updatedAt"} {
+		for _, key := range []string{"ledgerId", "taskDbId", "taskId", "userId", "username", "quota", "reason", "lastError", "phase", "planKind", "attempts", "createdAt", "updatedAt"} {
 			assert.Contains(t, item, key)
 		}
 		assert.Equal(t, float64(task.ID), item["taskDbId"])
@@ -819,6 +819,7 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 		assert.Equal(t, "receipt-user", item["username"])
 		assert.Equal(t, float64(50), item["quota"])
 		assert.Equal(t, model.TaskTerminalReasonRollbackUnverified, item["reason"])
+		assert.Equal(t, model.TaskTerminalPhaseTerminal, item["phase"])
 	})
 
 	t.Run("funds untouched hands the row back to the sweep", func(t *testing.T) {
@@ -851,7 +852,7 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 
 		target, params := resolutionPath(ledger.ID)
 		code, body, c := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
-			`{"decision":"funds_handled","note":"refunded by hand"}`, params)
+			`{"decision":"funds_handled","net_quota":0,"note":"refunded by hand"}`, params)
 		require.Equal(t, http.StatusOK, code)
 		assert.Contains(t, body, `"state":"applied"`)
 		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyAuditLogged))
@@ -860,21 +861,70 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 		receipt := decodeReceipt(t, body)
 		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
 		assert.True(t, receipt.Settlement.Final, "the receipt follows the manual conclusion")
+		assert.Equal(t, 50, quotaValue(receipt.Settlement.RefundQuota))
+		assert.Equal(t, service.ReceiptReasonManualConfirmed, receipt.Settlement.Reason)
 		ageReceiptLedger(t, ledger.ID, taskTerminalSettleGraceForTest+1)
 		summary, err := service.RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp())
 		require.NoError(t, err)
 		assert.Zero(t, summary.Applied+summary.SentToReview, "a resolved row is never replayed")
 
 		// 已经处置过的行不能重复处置。
-		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled"}`, params)
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled","net_quota":0}`, params)
 		assert.Equal(t, http.StatusConflict, code)
+	})
+
+	t.Run("funds handled reports the net the operator declared, not the plan", func(t *testing.T) {
+		// 同一条全额退款的方案：操作者核对后认定这笔钱应当照收。回执不能报成退款。
+		f := setupReceiptTest(t)
+		task, ledger := reviewedRow(t, f, model.TaskTerminalKindRefund)
+
+		target, params := resolutionPath(ledger.ID)
+		code, body, _ := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_handled","net_quota":50,"note":"the charge stands"}`, params)
+		require.Equal(t, http.StatusOK, code, body)
+		_, body, _ = callTask(t, receiptTestToken, task.TaskID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.Equal(t, service.ReceiptKindNone, receipt.Settlement.Kind)
+		assert.Equal(t, 50, quotaValue(receipt.Settlement.NetChargedQuota))
+		assert.Equal(t, 0, quotaValue(receipt.Settlement.RefundQuota))
+		assert.True(t, receipt.Settlement.Final)
+	})
+
+	t.Run("a submit stage row only closes as funds handled", func(t *testing.T) {
+		// 提交即终态的行没有终态 CAS，它的方案只能在提交请求里执行；交回扫描没有谁会接手。
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 0, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 0)
+		require.NoError(t, err)
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseSubmit,
+			Kind: model.TaskTerminalKindRefund, PreQuota: 30, FinalQuota: 0}
+		_, err = model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonSubmitSettlementFailed,
+			[]string{model.BillingStatePending}, plan, common.GetTimestamp())
+		require.NoError(t, err)
+
+		target, params := resolutionPath(ledger.ID)
+		code, _, _ := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_untouched","note":"the wallet was not refunded"}`, params)
+		assert.Equal(t, http.StatusConflict, code, "the row must stay in review instead of looping back to the sweep")
+		stored, err := model.GetTaskTerminalLedgerByID(ledger.ID)
+		require.NoError(t, err)
+		assert.Equal(t, model.BillingStateManualReview, stored.State)
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled","net_quota":0}`, params)
+		require.Equal(t, http.StatusOK, code)
+		_, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
+		assert.Equal(t, 30, quotaValue(receipt.Settlement.RefundQuota))
+		assert.True(t, receipt.Settlement.Final)
 	})
 
 	t.Run("invalid input is rejected", func(t *testing.T) {
 		f := setupReceiptTest(t)
 		_, pending := reviewedRow(t, f, "")
 		// 让这一行回到 pending：不在待处理状态的行不能被处置。
-		ok, err := model.ResolveTaskTerminalLedgerReview(pending.ID, model.TaskTerminalReviewDecisionFundsUntouched, nil, common.GetTimestamp())
+		ok, err := model.ResolveTaskTerminalLedgerReview(pending.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
 		require.NoError(t, err)
 		require.True(t, ok)
 
@@ -891,8 +941,14 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{broken`, params)
 		assert.Equal(t, http.StatusBadRequest, code)
 
+		// 人工收口必须带上核对后的净实扣。
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled"}`, params)
+		assert.Equal(t, http.StatusBadRequest, code)
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled","net_quota":-1}`, params)
+		assert.Equal(t, http.StatusBadRequest, code)
+
 		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, "/api/task-settlement-reviews/999999/resolutions",
-			`{"decision":"funds_handled"}`, gin.Params{{Key: "id", Value: "999999"}})
+			`{"decision":"funds_handled","net_quota":0}`, gin.Params{{Key: "id", Value: "999999"}})
 		assert.Equal(t, http.StatusNotFound, code)
 
 		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, "/api/task-settlement-reviews/x/resolutions",
@@ -984,6 +1040,26 @@ func setupSubmissionDatabaseWithLogs(t *testing.T, events *[]string) *gorm.DB {
 	return database
 }
 
+// receiptSubmissionBilling remembers the reservation the way a BillingSession does:
+// it starts at the pre-consumed quota and Reserve only raises it. The submit path
+// reads it back for the pre-quota of a task that is terminal at submit.
+type receiptSubmissionBilling struct {
+	taskSubmissionTestBilling
+	reserved int
+}
+
+func (b *receiptSubmissionBilling) Reserve(quota int) error {
+	if err := b.taskSubmissionTestBilling.Reserve(quota); err != nil {
+		return err
+	}
+	b.reserved = max(b.reserved, quota)
+	return nil
+}
+
+func (b *receiptSubmissionBilling) ReserveBeforeSubmit(quota int) error { return b.Reserve(quota) }
+
+func (b *receiptSubmissionBilling) GetPreConsumedQuota() int { return b.reserved }
+
 func TestTaskSubmission_RecordsWhatTheReceiptsNeed(t *testing.T) {
 	previousRedis, previousMemory := common.RedisEnabled, common.MemoryCacheEnabled
 	common.RedisEnabled, common.MemoryCacheEnabled = false, false
@@ -1065,34 +1141,56 @@ func TestTaskSubmission_RecordsWhatTheReceiptsNeed(t *testing.T) {
 	})
 
 	t.Run("C25 an immediate terminal submit closes its ledger row", func(t *testing.T) {
-		events := make([]string, 0, 4)
-		database := setupSubmissionDatabaseWithLogs(t, &events)
-		billing := &taskSubmissionTestBilling{events: &events}
-		c := taskSubmissionTestContext()
-		info := taskSubmissionRelayInfo(billing)
-		info.Action = "submit"
+		// 回执的预扣额取补扣之后、结算之前的预占额：成功时等于任务行的额度，失败时是结算退回的额度。
+		cases := []struct {
+			name                         string
+			reserved                     int
+			quota                        int
+			immediate                    model.TaskStatus
+			wantState, wantKind          string
+			wantPre, wantRefund, wantNet int
+		}{
+			{name: "success", reserved: 5, quota: 7, immediate: model.TaskStatusSuccess,
+				wantState: service.ReceiptStateSettled, wantKind: service.ReceiptKindNone, wantPre: 7, wantNet: 7},
+			{name: "failure", reserved: 7, quota: 0, immediate: model.TaskStatusFailure,
+				wantState: service.ReceiptStateRefunded, wantKind: service.ReceiptKindRefund, wantPre: 7, wantRefund: 7},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				events := make([]string, 0, 4)
+				database := setupSubmissionDatabaseWithLogs(t, &events)
+				billing := &receiptSubmissionBilling{reserved: tc.reserved}
+				billing.events = &events
+				c := taskSubmissionTestContext()
+				info := taskSubmissionRelayInfo(billing)
+				info.Action = "submit"
 
-		outcome, taskErr := executeTaskSubmissionWith(c, info, submitOK(7, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: "100%"}))
+				outcome, taskErr := executeTaskSubmissionWith(c, info, submitOK(tc.quota, &relaycommon.TaskInfo{Status: string(tc.immediate), Progress: "100%"}))
 
-		require.Nil(t, taskErr)
-		ledger, err := model.GetTaskTerminalLedger(outcome.Task.ID)
-		require.NoError(t, err)
-		require.NotNil(t, ledger, "the row is stored with the task, in the same transaction")
-		assert.Equal(t, model.BillingStateApplied, ledger.State)
-		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
-		require.NoError(t, err)
-		assert.Equal(t, model.TaskTerminalPhaseSubmit, plan.Phase)
-		assert.Equal(t, model.TaskTerminalAppliedBySubmit, plan.AppliedBy)
-		assert.Equal(t, 7, plan.NetQuota)
-		var rows int64
-		require.NoError(t, database.Model(&model.TaskBillingLedger{}).Where("task_db_id = ?", outcome.Task.ID).Count(&rows).Error)
-		assert.EqualValues(t, 1, rows, "exactly one ledger row per task")
-		status, body, _ := call(t, GetTaskReceipt, outcome.Task.UserId, outcome.Task.PrivateData.TokenId,
-			gin.Params{{Key: "key", Value: outcome.Task.TaskID}}, "/v1/tasks/"+outcome.Task.TaskID+"/receipt")
-		require.Equal(t, http.StatusOK, status, body)
-		receipt := decodeReceipt(t, body)
-		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
-		assert.True(t, receipt.Settlement.Final, "the receipt is final as soon as the submit responds")
+				require.Nil(t, taskErr)
+				ledger, err := model.GetTaskTerminalLedger(outcome.Task.ID)
+				require.NoError(t, err)
+				require.NotNil(t, ledger, "the row is stored with the task, in the same transaction")
+				assert.Equal(t, model.BillingStateApplied, ledger.State)
+				plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+				require.NoError(t, err)
+				assert.Equal(t, model.TaskTerminalPhaseSubmit, plan.Phase)
+				assert.Equal(t, model.TaskTerminalAppliedBySubmit, plan.AppliedBy)
+				var rows int64
+				require.NoError(t, database.Model(&model.TaskBillingLedger{}).Where("task_db_id = ?", outcome.Task.ID).Count(&rows).Error)
+				assert.EqualValues(t, 1, rows, "exactly one ledger row per task")
+				status, body, _ := call(t, GetTaskReceipt, outcome.Task.UserId, outcome.Task.PrivateData.TokenId,
+					gin.Params{{Key: "key", Value: outcome.Task.TaskID}}, "/v1/tasks/"+outcome.Task.TaskID+"/receipt")
+				require.Equal(t, http.StatusOK, status, body)
+				receipt := decodeReceipt(t, body)
+				assert.Equal(t, tc.wantState, receipt.Settlement.State)
+				assert.True(t, receipt.Settlement.Final, "the receipt is final as soon as the submit responds")
+				assert.Equal(t, tc.wantKind, receipt.Settlement.Kind)
+				assert.Equal(t, tc.wantPre, quotaValue(receipt.Settlement.PreQuota), "pre_quota is the reservation after the submit-time adjustment")
+				assert.Equal(t, tc.wantRefund, quotaValue(receipt.Settlement.RefundQuota))
+				assert.Equal(t, tc.wantNet, quotaValue(receipt.Settlement.NetChargedQuota))
+			})
+		}
 	})
 
 	t.Run("C25 a failed submit settlement goes to review", func(t *testing.T) {

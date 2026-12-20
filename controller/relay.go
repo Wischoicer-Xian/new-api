@@ -885,12 +885,6 @@ func executeTaskSubmissionWith(
 	// after the barrier normally has a zero positive delta. A relayed event
 	// stream is billed even when this reserve fails: settlement then charges
 	// past the available quota, as it does for any usage above its reservation.
-	// 提交即终态的任务没有终态 CAS，它的结算在这一次请求里完成。预扣额要在 Reserve
-	// 之前记下，回执的预扣额取它。
-	submitPreQuota := 0
-	if relayInfo.Billing != nil {
-		submitPreQuota = relayInfo.Billing.GetPreConsumedQuota()
-	}
 	if relayInfo.Billing != nil {
 		stage = "reserve"
 		diagnostics.reserve("reserve_start", result.Quota)
@@ -904,6 +898,12 @@ func executeTaskSubmissionWith(
 		} else {
 			diagnostics.reserve("reserve_complete", result.Quota)
 		}
+	}
+	// 提交即终态的任务没有终态 CAS，它的结算在这一次请求里完成。回执的预扣额取补扣之后、
+	// 结算之前的预占额：成功时等于任务行记的额度，失败时是这一次结算要退回的额度。
+	submitPreQuota := 0
+	if relayInfo.Billing != nil {
+		submitPreQuota = relayInfo.Billing.GetPreConsumedQuota()
 	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
 		diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
