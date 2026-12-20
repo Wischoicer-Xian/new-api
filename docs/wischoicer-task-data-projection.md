@@ -44,7 +44,7 @@
 | `relay/relay_task.go:232` | 读 | `ApplyChannelPin` 把原任务 `data` 复制给插件的 `ctx.originTasks[]` |
 | `relay/relay_task.go:508`、`adaptor.go:237-249` | 读 | 提交阶段的 `AdjustBillingOnSubmit(parsed.TaskData)` 读的是**投影前**的原始结果；本改动不触及计费 |
 | `relay/relay_task.go:780-802`（`TaskModel2Dto`） | 读 | `TaskDto.Data`：视频取件 `relay/relay_task.go:633-636` 与任务列表 `controller/task.go:479`；列表查询本身省略 `data` 列（`model/task.go:425,470`） |
-| `controller/relay.go:669` | 读 | 幂等重放把已落库的 `task.Data` 作为 `TaskData` 返回 |
+| `controller/relay.go:671` | 读 | 幂等重放把已落库的 `task.Data` 作为 `TaskData` 返回 |
 | `controller/task.go:128` | 读 | 仅 Suno 的旧音频片段 |
 | `service/image_task_processor_steps.go:63`、`model/image_task_processor_state.go:286-298` | 读 | 管线 I（图片任务处理器）用 `data` 重建上游请求，**不投影** |
 
