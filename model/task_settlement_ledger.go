@@ -144,7 +144,9 @@ const (
 // attempt. A marker of an earlier attempt is not one: the current attempt has
 // not started its money step until it writes its own marker, so the result is
 // empty. A marker that carries no attempt (written before attempts were bound
-// to markers) is taken at face value, which errs towards refusing a replay.
+// to markers) is taken at face value; that only matters for rows written before
+// the binding existed, where the only writer of an unbound not_moved is an
+// operator confirming attempt 0 never moved money.
 func (p *TaskTerminalPlan) FundingStepFor(attempt int) string {
 	if p == nil || p.FundingStep == "" {
 		return ""

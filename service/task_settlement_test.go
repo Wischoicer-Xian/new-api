@@ -39,6 +39,10 @@ func resetTaskTerminalSettlement(t *testing.T) {
 	require.NoError(t, model.DB.AutoMigrate(&model.TokenQuotaHold{}))
 	t.Cleanup(func() { model.DB.Exec("DELETE FROM token_quota_holds") })
 	taskTerminalReviewDigest.count, taskTerminalReviewDigest.at = 0, 0
+	unreadableSettlementAlerted.Range(func(key, _ any) bool {
+		unreadableSettlementAlerted.Delete(key)
+		return true
+	})
 }
 
 // settleAccount seeds a user, a channel and, for a strict sub-key, its token.
@@ -114,9 +118,10 @@ func recordSubmitLogForSettleTest(t *testing.T, task *model.Task) {
 	}).Error)
 }
 
-// legacyTaskBillingLog writes a task usage log the way the previous version did:
-// the request id is empty and no billing_stage is stamped; other.task_id still
-// names the task.
+// legacyTaskBillingLog writes a task usage log the way an older build (or a
+// direct insert) did: the request id is empty and no billing_stage is stamped;
+// other.task_id still names the task. Builds after 2026-06-22 stamp a random
+// request id instead — see RecordTaskBillingLog in the F10 random id case.
 func legacyTaskBillingLog(t *testing.T, userID, logType, quota int, taskID string, extra map[string]any) *model.Log {
 	t.Helper()
 	other := model.NewLogOther()
@@ -135,6 +140,14 @@ func terminalLedgerOf(t *testing.T, task *model.Task) *model.TaskBillingLedger {
 	require.NoError(t, err)
 	require.NotNil(t, ledger, "the task must have a terminal ledger row")
 	return ledger
+}
+
+func receiptEntryIDs(receipt *TaskReceipt) []string {
+	ids := make([]string, 0, len(receipt.Entries))
+	for _, entry := range receipt.Entries {
+		ids = append(ids, entry.EntryID)
+	}
+	return ids
 }
 
 func taskReceiptOf(t *testing.T, task *model.Task) *TaskReceipt {
@@ -881,7 +894,7 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 	t.Run("F10 rollback window books a refunded task without moving money", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		acct := newSettleAccount(t, 505, 10_000, false)
-		// 旧版本整行写回会抹掉跟踪标记，并把没有 request_id 的退款日志和 tasks.quota=0 留下。
+		// 旧版本整行写回会抹掉跟踪标记，并留下空 request_id 的退款日志与 tasks.quota=0（更早版本日志的形态）。
 		task := acct.task(t, "task_f10_refunded", model.TaskStatusFailure, 0, false, false)
 		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
 		require.NoError(t, err)
@@ -905,10 +918,66 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		assert.Equal(t, quota, quotaValue(receipt.Settlement.PreQuota))
 		assert.Equal(t, quota, quotaValue(receipt.Settlement.RefundQuota))
 		assert.Equal(t, 0, quotaValue(receipt.Settlement.NetChargedQuota))
-		// 旧版本日志没有 request_id：回退按 other.task_id 找到它，条目仍带 log_id。
-		require.Len(t, receipt.Entries, 1)
-		assert.Equal(t, task.TaskID+"#refund", receipt.Entries[0].EntryID)
-		assert.NotNil(t, receipt.Entries[0].LogID, "the legacy refund log is found by its task id")
+		// 条目按方案生成：#submit 与 #refund 都在；更早版本的日志没有 request_id，回退按 other.task_id
+		// 找到它并挂到 #refund 上。
+		require.Len(t, receipt.Entries, 2)
+		assert.Equal(t, task.TaskID+"#submit", receipt.Entries[0].EntryID)
+		assert.Equal(t, "submit", receipt.Entries[0].Stage)
+		assert.Nil(t, receipt.Entries[0].LogID, "no submit log exists; the entry still comes from the ledger")
+		assert.Equal(t, quota, receipt.Entries[0].Quota)
+		assert.Equal(t, task.TaskID+"#refund", receipt.Entries[1].EntryID)
+		assert.Equal(t, "refund", receipt.Entries[1].Type)
+		assert.NotNil(t, receipt.Entries[1].LogID, "the legacy refund log is found by its task id")
+	})
+
+	t.Run("F10 a legacy refund log with a random request id cannot be verified and goes to review", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 517, 10_000, false)
+		// 2026-06-22 之后的旧版本经 createLog 落库时会给日志盖上随机 request_id，回执按
+		// request_id 找不到它，回退查询只找空 request_id 的行也找不到。方向 fail-closed：转人工。
+		task := acct.task(t, "task_f10_random_request", model.TaskStatusFailure, quota, false, false)
+		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
+		require.NoError(t, err)
+		other := model.NewLogOther()
+		other.SetPublic("is_task", true)
+		other.SetPublic("task_id", task.TaskID)
+		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+			UserId: acct.userID, LogType: model.LogTypeRefund, ModelName: "test-model", Quota: quota, Other: other,
+		})
+		require.Empty(t, taskBillingLogs(t, task), "the old-version refund log carries a random request id and is not addressable")
+		var stored model.Log
+		require.NoError(t, model.LOG_DB.Where("type = ? AND quota = ?", model.LogTypeRefund, quota).First(&stored).Error)
+		assert.NotEmpty(t, stored.RequestId, "the old call path stamps a random request id on the log")
+
+		start := common.GetTimestamp()
+		ageLedger(t, terminalLedgerOf(t, task).ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		assert.Zero(t, summary.Reconciled, "the unaddressable refund log is not evidence")
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "no second refund")
+		assert.Equal(t, model.TaskTerminalReasonRollbackUnverified, taskReceiptOf(t, task).Settlement.Reason)
+	})
+
+	t.Run("F10 a stored plan whose tracking marker was erased is not executed", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 518, 10_000, false)
+		// 旧版本整行写回抹掉标记，它可能已经结算过（只是 quota 回写没落库，看起来仍等于预扣额）。
+		task := acct.task(t, "task_f10_plan_marker_lost", model.TaskStatusFailure, quota, false, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, quota)
+		require.NoError(t, err)
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, trackedTerminalRefundPlan(task, "upstream failed"))
+		require.NoError(t, err)
+		require.True(t, written)
+
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		assert.Zero(t, summary.Applied, "a stored plan is not proof that money did not move when the marker is gone")
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		assert.Equal(t, model.TaskTerminalReasonRollbackUnverified, taskReceiptOf(t, task).Settlement.Reason)
 	})
 
 	t.Run("F10 rollback window sends an unverified failure to review", func(t *testing.T) {
@@ -1069,7 +1138,7 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 	t.Run("F10 rollback window trusts a full refund log even when the task quota was not cleared", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		acct := newSettleAccount(t, 515, 10_000, false)
-		// 旧版本退了钱，但 tasks.quota 的回写没有落库：额度看起来还留着。不能再退一次。
+		// 更早版本的旧版本退了钱（空 request_id 日志），但 tasks.quota 的回写没有落库：额度看起来还留着。不能再退一次。
 		task := acct.task(t, "task_f10_refund_log", model.TaskStatusFailure, quota, false, false)
 		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
 		require.NoError(t, err)
@@ -1085,8 +1154,11 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
 		assert.True(t, receipt.Settlement.Final)
 		assert.Equal(t, quota, quotaValue(receipt.Settlement.RefundQuota))
-		require.Len(t, receipt.Entries, 1, "the legacy full refund log is evidence and an entry")
-		assert.Equal(t, task.TaskID+"#refund", receipt.Entries[0].EntryID)
+		require.Len(t, receipt.Entries, 2)
+		assert.Equal(t, task.TaskID+"#submit", receipt.Entries[0].EntryID)
+		assert.Nil(t, receipt.Entries[0].LogID)
+		assert.Equal(t, task.TaskID+"#refund", receipt.Entries[1].EntryID)
+		assert.NotNil(t, receipt.Entries[1].LogID, "the legacy full refund log is evidence and is attached to #refund")
 	})
 
 	t.Run("a difference refund log is not evidence of a full refund", func(t *testing.T) {
@@ -1264,7 +1336,7 @@ func TestTrackedTerminalSettlement_ReclaimRacingSettlementKeepsSubKeyConsistent(
 	}
 }
 
-// F11：日志库不可用。结算完成，回执 final=true，log_id 为空。
+// F11：日志库不可用。结算完成，回执 final=true，两个阶段条目仍在，log_id 为空。
 func TestTrackedTerminalSettlement_LogWriteFailureKeepsItFinal(t *testing.T) {
 	resetTaskTerminalSettlement(t)
 	injectTableWriteFailure(t, "create", "logs")
@@ -1276,7 +1348,15 @@ func TestTrackedTerminalSettlement_LogWriteFailureKeepsItFinal(t *testing.T) {
 	receipt := taskReceiptOf(t, task)
 	assert.Equal(t, ReceiptStateSettled, receipt.Settlement.State)
 	assert.True(t, receipt.Settlement.Final)
-	assert.Empty(t, receipt.Entries)
+	require.Len(t, receipt.Entries, 2, "the ledger plan, not a log, says which stages happened")
+	assert.Equal(t, task.TaskID+"#submit", receipt.Entries[0].EntryID)
+	assert.Equal(t, 50, receipt.Entries[0].Quota)
+	assert.Nil(t, receipt.Entries[0].LogID)
+	assert.Equal(t, task.TaskID+"#settle", receipt.Entries[1].EntryID)
+	assert.Equal(t, "consume", receipt.Entries[1].Type)
+	assert.Equal(t, 30, receipt.Entries[1].Quota)
+	assert.Nil(t, receipt.Entries[1].LogID)
+	assert.Equal(t, receipt.Settlement.SettledAt, receipt.Entries[1].CreatedAt)
 }
 
 // F12：hold 记录过保留期被清理。回执 hold.status=absent，final 只看台账。
@@ -1397,11 +1477,12 @@ func TestTrackedTerminalTransition_WaitsForItsLedgerRow(t *testing.T) {
 	t.Run("timeout sweep leaves the task unfinished", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		acct := newSettleAccount(t, 552, 10_000, false)
-		if constant.TaskTimeoutMinutes <= 0 {
-			t.Skip("TASK_TIMEOUT_MINUTES disables the timeout sweep")
-		}
+		previousTimeout := constant.TaskTimeoutMinutes
+		constant.TaskTimeoutMinutes = 1
+		t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 		task := acct.task(t, "task_no_row_timeout", model.TaskStatusInProgress, 50, true, false)
 		task.Platform = constant.TaskPlatform("kling")
+		require.NoError(t, model.DB.Save(task).Error)
 		require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).
 			Update("submit_time", time.Now().Unix()-int64(constant.TaskTimeoutMinutes)*60-60).Error)
 		injectTableWriteFailure(t, "create", "task_billing_ledgers")
@@ -1410,24 +1491,75 @@ func TestTrackedTerminalTransition_WaitsForItsLedgerRow(t *testing.T) {
 
 		var reloaded model.Task
 		require.NoError(t, model.DB.Where("id = ?", task.ID).First(&reloaded).Error)
+		assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), reloaded.Status, "no terminal status without the ledger row")
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		ledger, err := model.GetTaskTerminalLedger(task.ID)
+		require.NoError(t, err)
+		assert.Nil(t, ledger)
+	})
+
+	t.Run("batch poll leaves the task non-terminal", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 553, 10_000, false)
+		acct.pollingChannel(t)
+		task := acct.task(t, "task_no_row_batch_poll", model.TaskStatusInProgress, 50, true, false)
+		task.PrivateData.UpstreamTaskID = "up-no-row-batch"
+		task.Platform = constant.TaskPlatform("kling")
+		require.NoError(t, model.DB.Save(task).Error)
+		injectTableWriteFailure(t, "create", "task_billing_ledgers")
+		adaptor := &scriptedBatchPollingAdaptor{results: map[string]*BatchTaskResult{
+			"up-no-row-batch": {TaskInfo: relaycommon.TaskInfo{TaskID: "up-no-row-batch", Status: string(model.TaskStatusFailure), Reason: "upstream failed"}},
+		}}
+
+		require.NoError(t, UpdateBatchTasks(context.Background(), adaptor,
+			map[int][]string{acct.channelID: {"up-no-row-batch"}}, map[string]*model.Task{"up-no-row-batch": task}))
+
+		var reloaded model.Task
+		require.NoError(t, model.DB.Where("id = ?", task.ID).First(&reloaded).Error)
+		assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), reloaded.Status, "no terminal status without the ledger row")
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		ledger, err := model.GetTaskTerminalLedger(task.ID)
+		require.NoError(t, err)
+		assert.Nil(t, ledger)
+	})
+
+	t.Run("poll failure cutoff leaves the task unfinished", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 554, 10_000, false)
+		previousMax := constant.TaskPollMaxFailures
+		constant.TaskPollMaxFailures = 1
+		t.Cleanup(func() { constant.TaskPollMaxFailures = previousMax })
+		task := acct.task(t, "task_no_row_poll_failure", model.TaskStatusInProgress, 50, true, false)
+		injectTableWriteFailure(t, "create", "task_billing_ledgers")
+
+		err := recordPollFailure(context.Background(), &mockAdaptor{}, task, task.Status, pollClassTransient, 500, "upstream unavailable")
+		require.Error(t, err, "the failure cutoff cannot advance a tracked task without its ledger row")
+		var reloaded model.Task
+		require.NoError(t, model.DB.Where("id = ?", task.ID).First(&reloaded).Error)
 		assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), reloaded.Status)
 		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		ledger, err := model.GetTaskTerminalLedger(task.ID)
+		require.NoError(t, err)
+		assert.Nil(t, ledger)
 	})
 }
 
 // C19：超时扫描把带标记的任务经台账退款一次。不带标记的任务照旧：豁免期之后的旧任务
 // 走原路径退款，豁免期之前的旧任务不退款，两者都不产生台账行。
 func TestSweepTimedOutTasks_SettlesTrackedTaskThroughLedger(t *testing.T) {
-	if constant.TaskTimeoutMinutes <= 0 {
-		t.Skip("TASK_TIMEOUT_MINUTES disables the timeout sweep")
-	}
 	resetTaskTerminalSettlement(t)
 	acct := newSettleAccount(t, 560, 10_000, false)
+	previousTimeout := constant.TaskTimeoutMinutes
+	constant.TaskTimeoutMinutes = 1
+	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 	timedOut := time.Now().Unix() - int64(constant.TaskTimeoutMinutes)*60 - 60
 	tracked := acct.task(t, "task_timeout_tracked", model.TaskStatusInProgress, 50, true, false)
 	legacy := acct.task(t, "task_timeout_legacy", model.TaskStatusInProgress, 50, false, false)
 	waived := acct.task(t, "task_timeout_waived", model.TaskStatusInProgress, 50, false, false)
 	for _, task := range []*model.Task{tracked, legacy, waived} {
+		// 超时扫描的 SQL 带平台允许列表；空平台不在其中。
+		task.Platform = constant.TaskPlatform("kling")
+		require.NoError(t, model.DB.Save(task).Error)
 		require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).Update("submit_time", timedOut).Error)
 	}
 	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", waived.ID).Update("submit_time", model.TaskRefundLegacyCutoff-60).Error)
@@ -1442,7 +1574,11 @@ func TestSweepTimedOutTasks_SettlesTrackedTaskThroughLedger(t *testing.T) {
 		assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), reloaded.Status)
 	}
 	assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, &reloadedTracked).State)
-	assert.True(t, taskReceiptOf(t, &reloadedTracked).Settlement.Final)
+	trackedReceipt := taskReceiptOf(t, &reloadedTracked)
+	assert.True(t, trackedReceipt.Settlement.Final)
+	assert.Equal(t, ReceiptStateRefunded, trackedReceipt.Settlement.State)
+	require.Len(t, trackedReceipt.Entries, 2)
+	assert.Equal(t, []string{tracked.TaskID + "#submit", tracked.TaskID + "#refund"}, receiptEntryIDs(trackedReceipt))
 	// 豁免期之后的旧任务由原路径退款（各退 50）；豁免期之前的旧任务不退款。
 	assert.Equal(t, acct.wallet+100, getUserQuota(t, acct.userID))
 	assert.Zero(t, reloadedWaived.Quota, "a waived task has its refundable quota cleared")
@@ -1451,10 +1587,47 @@ func TestSweepTimedOutTasks_SettlesTrackedTaskThroughLedger(t *testing.T) {
 	assert.Nil(t, waivedLedger, "the sweep never creates a ledger row for an untracked task")
 	waivedReceipt := taskReceiptOf(t, &reloadedWaived)
 	assert.Equal(t, ReceiptStateLegacyDerived, waivedReceipt.Settlement.State)
-	assert.Contains(t, waivedReceipt.Warnings, ReceiptWarnRefundWaivedLegacy)
+	assert.Contains(t, waivedReceipt.Warnings, ReceiptWarnRefundWaivedLegacy, "the waiver warning survives the sweep clearing the quota")
 
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, acct.wallet+100, getUserQuota(t, acct.userID), "a second sweep moves no money")
+}
+
+// C20：轮询连续失败达到上限时，带标记的任务经台账退款一次，回执 final。
+func TestPollFailureCutoff_SettlesTrackedTaskThroughLedger(t *testing.T) {
+	resetTaskTerminalSettlement(t)
+	acct := newSettleAccount(t, 561, 10_000, false)
+	previousMax := constant.TaskPollMaxFailures
+	constant.TaskPollMaxFailures = 2
+	t.Cleanup(func() { constant.TaskPollMaxFailures = previousMax })
+	task := acct.task(t, "task_poll_failures", model.TaskStatusInProgress, 50, true, false)
+
+	require.NoError(t, recordPollFailure(context.Background(), &mockAdaptor{}, task, task.Status, pollClassTransient, 500, "upstream unavailable"))
+	var first model.Task
+	require.NoError(t, model.DB.Where("id = ?", task.ID).First(&first).Error)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), first.Status, "below the cutoff the task keeps polling")
+	assert.Equal(t, 1, first.PrivateData.PollFailures)
+	assert.Nil(t, terminalLedgerOrNil(t, task))
+
+	require.NoError(t, recordPollFailure(context.Background(), &mockAdaptor{}, task, task.Status, pollClassTransient, 500, "upstream unavailable"))
+	var reloaded model.Task
+	require.NoError(t, model.DB.Where("id = ?", task.ID).First(&reloaded).Error)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), reloaded.Status)
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "refunded once through the ledger")
+	assert.Zero(t, getTaskQuota(t, task.ID))
+	ledger := terminalLedgerOf(t, task)
+	assert.Equal(t, model.BillingStateApplied, ledger.State)
+	receipt := taskReceiptOf(t, &reloaded)
+	assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
+	assert.True(t, receipt.Settlement.Final)
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "a later pass does not refund again")
+}
+
+func terminalLedgerOrNil(t *testing.T, task *model.Task) *model.TaskBillingLedger {
+	t.Helper()
+	ledger, err := model.GetTaskTerminalLedger(task.ID)
+	require.NoError(t, err)
+	return ledger
 }
 
 // 轮询把带标记的任务推到终态：整行写回之后跟踪标记仍在，结算经台账完成（C11、C23）。
@@ -1609,6 +1782,24 @@ func TestUntrackedTask_KeepsLegacySettlementAndDerivedReceipt(t *testing.T) {
 	require.Len(t, after.Entries, 2)
 	assert.Equal(t, task.TaskID+"#submit", after.Entries[0].EntryID)
 	assert.Equal(t, task.TaskID+"#refund", after.Entries[1].EntryID)
+}
+
+// 存量任务的日志加起来对不上 tasks.quota 时，回执如实标注参考金额可能残缺（§9 第 7 条）。
+func TestUntrackedTask_WarnsWhenAddressableLogsDoNotExplainTheQuota(t *testing.T) {
+	resetTaskTerminalSettlement(t)
+	acct := newSettleAccount(t, 638, 10_000, false)
+	task := acct.task(t, "task_legacy_incomplete", model.TaskStatusSuccess, 80, false, false)
+	other := model.NewLogOther()
+	other.SetPublic("is_task", true)
+	other.SetPublic("task_id", task.TaskID)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		UserId: task.UserId, CreatedAt: task.SubmitTime, Type: model.LogTypeConsume,
+		ModelName: "test-model", Quota: 50, RequestId: task.PrivateData.SubmitRequestId, Other: other.JSONString(),
+	}).Error)
+
+	receipt := taskReceiptOf(t, task)
+	assert.Equal(t, ReceiptStateLegacyDerived, receipt.Settlement.State)
+	assert.Contains(t, receipt.Warnings, ReceiptWarnLegacyLogsIncomplete, "submit 50 but the task quota is 80: the settlement log is missing")
 }
 
 // 没到终态的带标记任务：回执 not_terminal，受限子 Key 的在途预占仍是 active（C06）。

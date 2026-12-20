@@ -712,6 +712,8 @@ func TestGetTaskBillingLogs_FallbackIsWindowedAndSkippedWhenAddressed(t *testing
 		t.Cleanup(func() { cleanup(t, []string{task.TaskID}) })
 		inWindow := writeLegacyLog(t, task.UserId, task.TaskID, now-5)
 		writeLegacyLog(t, task.UserId, task.TaskID, now+80*3600)
+		// 有 finish_time 的任务只留分钟级余量：结束一小时后的日志不在回退窗口里。
+		writeLegacyLog(t, task.UserId, task.TaskID, task.FinishTime+3600)
 
 		logs, err := GetTaskBillingLogs(task)
 		require.NoError(t, err)

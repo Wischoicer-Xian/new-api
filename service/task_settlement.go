@@ -253,6 +253,12 @@ func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedge
 		if sendTaskTerminalApplyingToReview(ctx, ledger, plan, task, res.reason, res.detail, attempt, attempt) {
 			return taskTerminalNeedsReview
 		}
+		if res.fundsMoved {
+			// 资金已动，而这一轮在收尾前被超期扫描或人工交回赶下了台，pinned 转人工也匹配不到：
+			// 与 applied 分支同样用固定 key 告警，值班的人按流水对这笔钱。
+			common.SysError(fmt.Sprintf("task_settlement_late_funding: ledger_id=%d task_db_id=%d task_id=%s user_id=%d attempt=%d kind=%s pre_quota=%d final_quota=%d",
+				ledger.ID, ledger.TaskDBID, task.TaskID, task.UserId, attempt, plan.Kind, plan.PreQuota, plan.FinalQuota))
+		}
 		return taskTerminalError
 	}
 }
@@ -928,6 +934,12 @@ func sweepTaskTerminalLedger(ctx context.Context, ledger *model.TaskBillingLedge
 		}
 		return sweepSendToReview(ctx, ledger, task, model.TaskTerminalReasonSubmitUnfinished)
 	}
+	if plan.HasPlan() && !task.TracksSettlement() && !operatorConfirmedFundsUntouched(plan) {
+		// 方案已写入而任务上的跟踪标记没了：旧版本整行写回会抹掉标记，它可能已经把这个任务结算过
+		// （只是 tasks.quota 的回写没落库，看起来仍等于预扣额）。不执行这份方案，转人工按流水核对。
+		// 操作者核对流水后确认「没动过」的结论（funds_untouched 写在方案里）是再次执行的依据。
+		return sweepSendToReview(ctx, ledger, task, model.TaskTerminalReasonRollbackUnverified)
+	}
 	if !plan.HasPlan() {
 		derived, review, reconcileOnly := deriveTaskTerminalPlanFromEvidence(task, ledger.QuotaAmount)
 		if review != "" {
@@ -990,6 +1002,13 @@ func sweepSendToReview(ctx context.Context, ledger *model.TaskBillingLedger, tas
 	logger.LogError(ctx, common.LogText("task terminal settlement ledger %d sent to manual review: %s", ledger.ID, reason))
 	alertTaskTerminalReview(ledger, task, reason, ledger.AttemptCount, taskTerminalAlertQuota(ledger, plan))
 	return sweepOutcomeReview
+}
+
+// operatorConfirmedFundsUntouched reports whether an operator, after reviewing
+// the wallet, confirmed that the current row never moved money.
+func operatorConfirmedFundsUntouched(plan *model.TaskTerminalPlan) bool {
+	return plan != nil && plan.ManualResolution != nil &&
+		plan.ManualResolution.Decision == model.TaskTerminalReviewDecisionFundsUntouched
 }
 
 // deriveTaskTerminalPlanFromEvidence settles a plan-less row from what the

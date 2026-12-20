@@ -127,12 +127,17 @@ func logNamesTask(lg *Log, taskID string) bool {
 	return common.WischoicerMapString(otherMap, "task_id") == taskID
 }
 
-// legacyTaskLogWindowSeconds bounds the fallback lookup: the previous version
-// wrote its settle / refund log right after the task finished, and a task
-// without finish_time (a bulk failure does not set it) is swept by the 72 h
-// timeout pass. The created_at range lets the query use idx_created_at_type
-// instead of scanning the logs table.
+// legacyTaskLogWindowSeconds bounds the fallback lookup of a task without a
+// finish_time (a bulk failure does not set it): it is swept by the 72 h timeout
+// pass, which writes the refund log. A task with a finish_time wrote its logs
+// right after finishing, so a minutes-level slack is enough; the created_at
+// range lets the query use a created_at index instead of scanning the logs
+// table.
 const legacyTaskLogWindowSeconds = 73 * 60 * 60
+
+// legacyTaskLogFinishSlackSeconds bounds the fallback lookup after a task's
+// finish_time.
+const legacyTaskLogFinishSlackSeconds = 10 * 60
 
 // legacyTaskLogSlackSeconds covers the seconds-level skew between the task
 // row's timestamps and the log's created_at.
@@ -142,22 +147,24 @@ const legacyTaskLogSlackSeconds = 60
 // without a request id: other.task_id still names the task. The match is a
 // LIKE on the JSON text inside a created_at window around the task's lifetime
 // (the index serves the range; the LIKE is evaluated only on those rows),
-// followed by an exact check. Task ids made of the characters below need no
-// escape; anything else skips the fallback lookup, and so does a task with no
+// followed by an exact check. "_" is escaped so task_xxx ids do not match
+// one extra character per underscore; task ids with characters that would need
+// escaping beyond that skip the fallback lookup, and so does a task with no
 // submit time to bound the window with.
 func getTaskLogsWithoutRequestID(task *Task) ([]*Log, error) {
-	if task.TaskID == "" || task.SubmitTime <= 0 || strings.ContainsAny(task.TaskID, "%\\'\"") {
+	if task.TaskID == "" || task.SubmitTime <= 0 || strings.ContainsAny(task.TaskID, "%\\'\"!") {
 		return nil, nil
 	}
-	until := task.SubmitTime
-	if task.FinishTime > until {
-		until = task.FinishTime
+	var until int64
+	if task.FinishTime > 0 {
+		until = max(task.FinishTime, task.SubmitTime) + legacyTaskLogFinishSlackSeconds
+	} else {
+		until = task.SubmitTime + legacyTaskLogWindowSeconds
 	}
-	until += legacyTaskLogWindowSeconds
 	since := task.SubmitTime - legacyTaskLogSlackSeconds
-	pattern := `%"task_id":"` + task.TaskID + `"%`
+	pattern := `%"task_id":"` + strings.ReplaceAll(task.TaskID, "_", "!_") + `"%`
 	var rows []*Log
-	err := LOG_DB.Where("type IN ? AND user_id = ? AND created_at >= ? AND created_at <= ? AND (request_id = '' OR request_id IS NULL) AND other LIKE ?",
+	err := LOG_DB.Where("type IN ? AND user_id = ? AND created_at >= ? AND created_at <= ? AND (request_id = '' OR request_id IS NULL) AND other LIKE ? ESCAPE '!'",
 		[]int{LogTypeConsume, LogTypeRefund}, task.UserId, since, until, pattern).
 		Order("created_at ASC").Order("id ASC").Limit(500).Find(&rows).Error
 	if err != nil {

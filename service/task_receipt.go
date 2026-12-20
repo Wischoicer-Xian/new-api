@@ -72,6 +72,7 @@ const (
 	ReceiptWarnSubmitRefundUntracked   = "submit_rejection_refund_untracked"
 	ReceiptWarnSubmitOutcomeUnrecorded = "submit_outcome_unrecorded"
 	ReceiptWarnPlanUnreadable          = "settlement_plan_unreadable"
+	ReceiptWarnLegacyLogsIncomplete    = "legacy_logs_incomplete"
 )
 
 // Receipt error codes, the error.code of a non-200 receipt response.
@@ -251,11 +252,12 @@ func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, st
 		receipt.Hold = hold
 	}
 	if constant.IsImageTaskPlatform(task.Platform) {
-		settlement, code := imagePipelineSettlement(task)
+		settlement, entries, code := imagePipelineReceipt(task, logs, &receipt.Warnings)
 		if code != "" {
 			return nil, code, nil
 		}
 		receipt.Settlement = settlement
+		receipt.Entries = entries
 	} else {
 		ledger, err := model.GetTaskTerminalLedger(task.ID)
 		if err != nil {
@@ -263,15 +265,23 @@ func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, st
 			return nil, ReceiptErrQueryFailed, err
 		}
 		receipt.Settlement = terminalSettlement(task, ledger, logs, now, &receipt.Warnings)
+		var plan *model.TaskTerminalPlan
+		planUnreadable := false
 		if ledger != nil {
-			if _, decodeErr := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot); decodeErr != nil && ledger.State == model.BillingStateApplied {
+			decoded, decodeErr := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+			if decodeErr != nil || decoded == nil {
+				planUnreadable = true
+			} else {
+				plan = decoded
+			}
+			if planUnreadable && ledger.State == model.BillingStateApplied {
 				// applied 的行快照损坏：回执只能报「待人工核对」，它又不在待处理列表里；
 				// 固定 key 告警给出台账 ID，操作者对它提交 funds_handled 重写成可读文档。
 				alertUnreadableSettlementOnce(ledger, task)
 			}
 		}
+		receipt.Entries = buildTaskReceiptEntries(task, ledger, plan, planUnreadable, logs, &receipt.Warnings)
 	}
-	receipt.Entries = buildReceiptEntries(task.TaskID, logs, taskLogStage, &receipt.Warnings)
 	receipt.noteHoldAgainstSettlement()
 	return receipt, "", nil
 }
@@ -463,26 +473,62 @@ func legacyDerivedSettlement(task *model.Task, logs []*model.Log, warnings *[]st
 			settlement.Kind = ReceiptKindRefund
 		}
 	}
-	if task.Status == model.TaskStatusFailure && task.Quota > 0 {
+	if task.Status == model.TaskStatusFailure {
 		if task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff {
-			// 旧系统的任务明确不退款。
+			// 旧系统的任务明确不退款；超时扫描把它的 quota 清 0 之后这条警告仍然成立（§2.10 第 18 条）。
 			*warnings = append(*warnings, ReceiptWarnRefundWaivedLegacy)
-		} else {
+		} else if task.Quota > 0 {
 			*warnings = append(*warnings, ReceiptWarnFailedTaskQuotaRetained)
 		}
+	}
+	if len(logs) > 0 && !legacyLogsExplainQuota(task, logs) {
+		// 任务行的 quota 与日志加起来对不上：旧版本写出的结算 / 退款日志带着随机 request_id，
+		// 回执的回退查找找不到它们（§9 第 7 条）。参考金额可能残缺。
+		*warnings = append(*warnings, ReceiptWarnLegacyLogsIncomplete)
 	}
 	return settlement
 }
 
-// imagePipelineSettlement reads the ledger of the image task processor
-// (pipeline I): its terminal state and its settle / refund ledger rows are
-// written in one transaction, so an applied reserve row on a terminal task is
-// the settlement. Until the task is terminal nothing after the reserve has
-// happened, and the receipt is not final.
-func imagePipelineSettlement(task *model.Task) (ReceiptSettlement, string) {
+// legacyLogsExplainQuota reports whether the addressable logs account for the
+// task's persisted quota: submit + difference settlements - refunds. A task
+// whose logs do not add up is likely missing a settlement log this receipt
+// cannot address.
+func legacyLogsExplainQuota(task *model.Task, logs []*model.Log) bool {
+	submitQuota, settleDelta, refundQuota := 0, 0, 0
+	consumeSeen := false
+	for _, lg := range logs {
+		if lg == nil {
+			continue
+		}
+		switch lg.Type {
+		case model.LogTypeRefund:
+			refundQuota += lg.Quota
+		case model.LogTypeConsume:
+			stage := taskLogStage(lg, !consumeSeen)
+			consumeSeen = true
+			if stage == common.WischoicerStageSubmit {
+				submitQuota += lg.Quota
+			} else {
+				settleDelta += lg.Quota
+			}
+		}
+	}
+	if submitQuota == 0 {
+		return true
+	}
+	return task.Quota == submitQuota+settleDelta-refundQuota
+}
+
+// imagePipelineReceipt reads the ledger of the image task processor (pipeline
+// I): its terminal state and its settle / refund ledger rows are written in one
+// transaction, so an applied reserve row on a terminal task is the settlement.
+// Until the task is terminal nothing after the reserve has happened, and the
+// receipt is not final. Its entries come from the same ledger stages (reserve
+// → #submit, settle → #settle, refund → #refund), so logs only fill log ids.
+func imagePipelineReceipt(task *model.Task, logs []*model.Log, warnings *[]string) (ReceiptSettlement, []ReceiptEntry, string) {
 	ledgers, err := model.GetTaskBillingStageLedgers(task.ID)
 	if err != nil {
-		return ReceiptSettlement{}, ReceiptErrQueryFailed
+		return ReceiptSettlement{}, nil, ReceiptErrQueryFailed
 	}
 	stages := map[model.TaskBillingStage]*model.TaskBillingLedger{}
 	for _, ledger := range ledgers {
@@ -494,19 +540,25 @@ func imagePipelineSettlement(task *model.Task) (ReceiptSettlement, string) {
 	reserve := stages[model.TaskBillingReserve]
 	if reserve == nil || reserve.State != model.BillingStateApplied {
 		if !terminal {
-			return ReceiptSettlement{State: ReceiptStateNotTerminal, Kind: ReceiptKindNone, PreQuota: quotaPtr(task.Quota), AmountSource: ReceiptAmountTask}, ""
+			return ReceiptSettlement{State: ReceiptStateNotTerminal, Kind: ReceiptKindNone, PreQuota: quotaPtr(task.Quota), AmountSource: ReceiptAmountTask}, nil, ""
 		}
 		// 这类任务的计费不走台账，回执无从给出。
-		return ReceiptSettlement{}, ReceiptErrReceiptUnavailable
+		return ReceiptSettlement{}, nil, ReceiptErrReceiptUnavailable
 	}
 	settlement := ReceiptSettlement{
 		Kind: ReceiptKindNone, AmountSource: ReceiptAmountLedger,
 		PreQuota: quotaPtr(reserve.QuotaAmount), FinalQuota: quotaPtr(reserve.QuotaAmount),
 		RefundQuota: quotaPtr(0), SettledAt: reserve.UpdatedAt, RecordID: reserve.ID,
 	}
+	var specs []receiptEntrySpec
+	submitAt := task.SubmitTime
+	if submitAt == 0 {
+		submitAt = reserve.CreatedAt
+	}
+	specs = append(specs, receiptEntrySpec{stage: common.WischoicerStageSubmit, typ: "consume", quota: reserve.QuotaAmount, createdAt: submitAt})
 	if !terminal {
 		settlement.State, settlement.Authoritative = ReceiptStateNotTerminal, true
-		return settlement, ""
+		return settlement, buildStagedReceiptEntries(task.TaskID, specs, logs, taskLogStage, warnings), ""
 	}
 	settlement.State, settlement.Authoritative, settlement.Final = ReceiptStateSettled, true, true
 	settlement.NetChargedQuota = quotaPtr(reserve.QuotaAmount)
@@ -519,6 +571,7 @@ func imagePipelineSettlement(task *model.Task) (ReceiptSettlement, string) {
 		if net == 0 {
 			settlement.Kind, settlement.State = ReceiptKindRefund, ReceiptStateRefunded
 		}
+		specs = append(specs, receiptEntrySpec{stage: common.WischoicerStageRefund, typ: "refund", quota: refund.QuotaAmount, createdAt: refund.UpdatedAt})
 	case stageApplied(stages, model.TaskBillingSettle):
 		settle := stages[model.TaskBillingSettle]
 		net := reserve.QuotaAmount + settle.QuotaAmount
@@ -526,8 +579,11 @@ func imagePipelineSettlement(task *model.Task) (ReceiptSettlement, string) {
 		if settle.QuotaAmount > 0 {
 			settlement.Kind = ReceiptKindCharge
 		}
+		specs = append(specs, receiptEntrySpec{stage: common.WischoicerStageSettle, typ: "consume", quota: settle.QuotaAmount, createdAt: settle.UpdatedAt})
+	default:
+		specs = append(specs, receiptEntrySpec{stage: common.WischoicerStageSettle, typ: "consume", quota: 0, createdAt: settlement.SettledAt})
 	}
-	return settlement, ""
+	return settlement, buildStagedReceiptEntries(task.TaskID, specs, logs, taskLogStage, warnings), ""
 }
 
 func stageApplied(stages map[model.TaskBillingStage]*model.TaskBillingLedger, stage model.TaskBillingStage) bool {
@@ -634,9 +690,30 @@ func BuildRequestReceipt(userID, tokenID int, requestID string) (*TaskReceipt, s
 	if receipt.Hold != nil && receipt.Hold.ReleasedBy == model.TokenQuotaHoldReleasedByReclaim && receipt.Settlement.State == ReceiptStateSettled {
 		receipt.Hold.ReleasedBeforeSettle = true
 	}
-	receipt.Entries = buildReceiptEntries(requestID, logs, requestLogStage, &receipt.Warnings)
+	receipt.Entries = buildStagedReceiptEntries(requestID, nil, logs, requestLogStage, &receipt.Warnings)
+	if hold != nil && !hasReceiptStage(receipt.Entries, "request") {
+		// 日志不可得（读失败、关闭、清理、写失败）时调用方仍要拿到稳定的提供方回执 ID：
+		// 由 hold 给出 #request 条目，log_id 为 null，金额是 hold 记下的预占额。
+		createdAt := hold.ReservedAt
+		if hold.Status == model.TokenQuotaHoldStatusReleased && hold.ReleasedAt > 0 {
+			createdAt = hold.ReleasedAt
+		}
+		receipt.Entries = append([]ReceiptEntry{{
+			EntryID: requestID + "#request", Stage: "request", Type: "consume",
+			Quota: hold.Quota, CreatedAt: createdAt,
+		}}, receipt.Entries...)
+	}
 	receipt.noteHoldAgainstSettlement()
 	return receipt, "", nil
+}
+
+func hasReceiptStage(entries []ReceiptEntry, stage string) bool {
+	for _, entry := range entries {
+		if entry.Stage == stage {
+			return true
+		}
+	}
+	return false
 }
 
 // receiptOwnerCode answers whether a row that records a user id and a token id
@@ -745,12 +822,108 @@ func BuildSubmitReceipt(userID, tokenID int, idempotencyKey string, now int64) (
 // 回执条目
 // ---------------------------------------------------------------------------
 
-// buildReceiptEntries turns usage logs into entries. Entry ids are
-// "{subject id}#{stage}" and stay readable across log cleanup; a stage that
-// has more than one log (which a tracked subject never has) gets an ordinal.
-func buildReceiptEntries(subjectID string, logs []*model.Log, stageOf func(lg *model.Log, firstConsume bool) string, warnings *[]string) []ReceiptEntry {
-	entries := make([]ReceiptEntry, 0, len(logs))
-	stageCount := map[string]int{}
+// receiptEntrySpec is one stage entry derived from the ledger plan or the task
+// row. A matching log only fills in its log_id / request_id / upstream id; the
+// stage, type, quota and timestamp stay stable whether or not the log exists.
+type receiptEntrySpec struct {
+	stage     string
+	typ       string
+	quota     int
+	createdAt int64
+}
+
+// buildTaskReceiptEntries builds a task receipt's entries. A tracked task gets
+// its stage entries from the ledger plan and the task row: #submit always, and
+// the settlement stage once the ledger is applied. Logs attach to their stage
+// by billing_stage; a stage whose log is missing (zero difference, per-call
+// success, consume logs off, log write failed, logs cleaned up, log DB
+// unreachable) keeps its entry with log_id null. A legacy task without a ledger
+// has no stable source and keeps the log-derived entries.
+func buildTaskReceiptEntries(task *model.Task, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, planUnreadable bool, logs []*model.Log, warnings *[]string) []ReceiptEntry {
+	if ledger == nil && !task.TracksSettlement() {
+		return buildStagedReceiptEntries(task.TaskID, nil, logs, taskLogStage, warnings)
+	}
+	hasPlan := plan != nil && !planUnreadable && plan.HasPlan()
+	submitQuota := task.Quota
+	switch {
+	case hasPlan:
+		submitQuota = plan.PreQuota
+	case ledger != nil:
+		submitQuota = ledger.QuotaAmount
+	}
+	submitAt := task.SubmitTime
+	if submitAt == 0 && ledger != nil {
+		submitAt = ledger.CreatedAt
+	}
+	specs := []receiptEntrySpec{{stage: common.WischoicerStageSubmit, typ: "consume", quota: submitQuota, createdAt: submitAt}}
+	if ledger != nil && ledger.State == model.BillingStateApplied && plan != nil && !planUnreadable {
+		if spec, ok := settledEntrySpec(plan, ledger); ok {
+			specs = append(specs, spec)
+		}
+	}
+	return buildStagedReceiptEntries(task.TaskID, specs, logs, taskLogStage, warnings)
+}
+
+// settledEntrySpec is the settlement-stage entry of an applied ledger row: the
+// stage, type and amount come from the plan (or from the net an operator
+// declared on funds_handled), never from whether a log happens to exist. It
+// mirrors receiptPlanAmounts: a refund is #refund; a recalc with delta > 0 is
+// #settle with the difference; a negative delta is #refund with the difference;
+// a zero delta (and kind none) is a zero amount #settle entry.
+func settledEntrySpec(plan *model.TaskTerminalPlan, ledger *model.TaskBillingLedger) (receiptEntrySpec, bool) {
+	if !plan.HasPlan() && plan.AppliedBy != model.TaskTerminalAppliedByManual {
+		return receiptEntrySpec{}, false
+	}
+	preQuota := plan.PreQuota
+	if !plan.HasPlan() {
+		preQuota = ledger.QuotaAmount
+	}
+	settledAt := plan.SettledAt
+	if settledAt == 0 {
+		settledAt = ledger.UpdatedAt
+	}
+	kind, finalQuota, clamped := plan.Kind, plan.FinalQuota, plan.Clamped
+	if plan.AppliedBy == model.TaskTerminalAppliedByManual {
+		kind, finalQuota, clamped = model.TaskTerminalKindRecalc, plan.NetQuota, false
+		if plan.NetQuota == 0 && preQuota > 0 {
+			kind = model.TaskTerminalKindRefund
+		}
+	}
+	switch kind {
+	case model.TaskTerminalKindRefund:
+		return receiptEntrySpec{stage: common.WischoicerStageRefund, typ: "refund", quota: preQuota, createdAt: settledAt}, true
+	case model.TaskTerminalKindRecalc:
+		final := finalQuota
+		if clamped {
+			final = preQuota
+		}
+		if final < preQuota {
+			return receiptEntrySpec{stage: common.WischoicerStageRefund, typ: "refund", quota: preQuota - final, createdAt: settledAt}, true
+		}
+		return receiptEntrySpec{stage: common.WischoicerStageSettle, typ: "consume", quota: final - preQuota, createdAt: settledAt}, true
+	default:
+		// none（以及任何无法归类的 kind，与 receiptPlanAmounts 的默认一致）：零金额 #settle 条目。
+		return receiptEntrySpec{stage: common.WischoicerStageSettle, typ: "consume", quota: 0, createdAt: settledAt}, true
+	}
+}
+
+// buildStagedReceiptEntries lays out the stable stage entries in order and
+// attaches the matching logs to them. Entry ids are "{subject id}#{stage}"; a
+// stage that has more than one log (which a tracked subject never has) gets an
+// ordinal suffix and a warning.
+func buildStagedReceiptEntries(subjectID string, specs []receiptEntrySpec, logs []*model.Log, stageOf func(lg *model.Log, firstConsume bool) string, warnings *[]string) []ReceiptEntry {
+	entries := make([]ReceiptEntry, 0, len(specs)+len(logs))
+	index := make(map[string]int, len(specs))
+	stageCount := make(map[string]int, len(specs))
+	for _, spec := range specs {
+		index[spec.stage] = len(entries)
+		stageCount[spec.stage] = 1
+		entries = append(entries, ReceiptEntry{
+			EntryID: subjectID + "#" + spec.stage, Stage: spec.stage, Type: spec.typ,
+			Quota: spec.quota, CreatedAt: spec.createdAt,
+		})
+	}
+	attached := make(map[string]bool, len(specs))
 	consumeSeen, duplicated := false, false
 	for _, lg := range logs {
 		if lg == nil || lg.Type != model.LogTypeConsume && lg.Type != model.LogTypeRefund {
@@ -759,6 +932,16 @@ func buildReceiptEntries(subjectID string, logs []*model.Log, stageOf func(lg *m
 		stage := stageOf(lg, !consumeSeen)
 		if lg.Type == model.LogTypeConsume {
 			consumeSeen = true
+		}
+		if idx, ok := index[stage]; ok && !attached[stage] {
+			attached[stage] = true
+			entry := &entries[idx]
+			if lg.Id != 0 {
+				entry.LogID = quotaPtr(lg.Id)
+			}
+			entry.RequestID = lg.RequestId
+			entry.UpstreamRequestID = lg.UpstreamRequestId
+			continue
 		}
 		stageCount[stage]++
 		entryID := subjectID + "#" + stage
