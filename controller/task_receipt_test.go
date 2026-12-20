@@ -767,7 +767,7 @@ func TestTaskSubmitReceipt(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, status, "an intent written before the token column belongs to no token")
 		assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body))
 
-		status, body, _ = callSubmit(t, receiptTestOtherUser, receiptTestOtherUserT, "key-foreign", "")
+		status, _, _ = callSubmit(t, receiptTestOtherUser, receiptTestOtherUserT, "key-foreign", "")
 		assert.Equal(t, http.StatusNotFound, status, "another user's intents are invisible")
 
 		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, "key-ambiguous", "")
@@ -778,7 +778,7 @@ func TestTaskSubmitReceipt(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, service.ReceiptErrInvalidRequest, receiptCode(t, status, body))
 
-		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, strings.Repeat("k", 192), "")
+		status, _, _ = callSubmit(t, receiptTestUser, receiptTestToken, strings.Repeat("k", 192), "")
 		assert.Equal(t, http.StatusBadRequest, status)
 
 		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, "key-missing", "?require=settled")
