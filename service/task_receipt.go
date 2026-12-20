@@ -221,7 +221,11 @@ func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, st
 		receipt.Warnings = append(receipt.Warnings, ReceiptWarnLogsUnavailable)
 	}
 	if task.PrivateData.StrictQuotaCap {
-		receipt.Hold = receiptHoldOf(strictTaskHoldID(task))
+		hold, err := receiptHoldOf(strictTaskHoldID(task))
+		if err != nil {
+			return nil, ReceiptErrQueryFailed, err
+		}
+		receipt.Hold = hold
 	}
 	if constant.IsImageTaskPlatform(task.Platform) {
 		settlement, code := imagePipelineSettlement(task, now)
@@ -230,7 +234,12 @@ func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, st
 		}
 		receipt.Settlement = settlement
 	} else {
-		receipt.Settlement = terminalSettlement(task, logs, now, &receipt.Warnings)
+		ledger, err := model.GetTaskTerminalLedger(task.ID)
+		if err != nil {
+			// 台账读不出来是查询失败，不能报成「没有台账行」。
+			return nil, ReceiptErrQueryFailed, err
+		}
+		receipt.Settlement = terminalSettlement(task, ledger, logs, now, &receipt.Warnings)
 	}
 	receipt.Entries = buildReceiptEntries(task.TaskID, logs, taskLogStage, &receipt.Warnings)
 	receipt.noteHoldAgainstSettlement()
@@ -244,10 +253,15 @@ func receiptAttributionOf(attr *common.WischoicerAttribution) *ReceiptAttributio
 	}
 }
 
-func receiptHoldOf(holdID string) *ReceiptHold {
+// receiptHoldOf reads one in-flight reservation for the receipt. A hold that
+// is not there reads as absent; a hold that cannot be read is an error.
+func receiptHoldOf(holdID string) (*ReceiptHold, error) {
 	hold, err := model.FindTokenQuotaHold(holdID)
-	if err != nil || hold == nil {
-		return &ReceiptHold{HoldID: holdID, Status: ReceiptHoldAbsent}
+	if err != nil {
+		return nil, err
+	}
+	if hold == nil {
+		return &ReceiptHold{HoldID: holdID, Status: ReceiptHoldAbsent}, nil
 	}
 	view := &ReceiptHold{HoldID: hold.HoldID, Quota: hold.Quota, Status: ReceiptHoldActive}
 	if hold.Status == model.TokenQuotaHoldStatusReleased {
@@ -255,7 +269,7 @@ func receiptHoldOf(holdID string) *ReceiptHold {
 		// 孤儿回收只发生在结算之前：结算之后 hold 已经释放，没有可回收的。
 		view.ReleasedBeforeSettle = hold.ReleasedBy == model.TokenQuotaHoldReleasedByReclaim
 	}
-	return view
+	return view, nil
 }
 
 // noteHoldAgainstSettlement marks the two hold states a caller could read
@@ -277,10 +291,9 @@ func (r *TaskReceipt) noteHoldAgainstSettlement() {
 // terminal ledger row. A task without the tracking marker and without a row is
 // legacy_derived: the values are read off tasks.quota and the logs and NA does
 // not guarantee them.
-func terminalSettlement(task *model.Task, logs []*model.Log, now int64, warnings *[]string) ReceiptSettlement {
+func terminalSettlement(task *model.Task, ledger *model.TaskBillingLedger, logs []*model.Log, now int64, warnings *[]string) ReceiptSettlement {
 	tracked := task.TracksSettlement()
-	ledger, err := model.GetTaskTerminalLedger(task.ID)
-	if err == nil && ledger != nil {
+	if ledger != nil {
 		tracked = true
 	}
 	terminal := receiptTaskTerminal(task.Status)
@@ -626,7 +639,11 @@ func BuildSubmitReceipt(userID, tokenID int, idempotencyKey string, now int64) (
 		receipt.Settlement.AmountSource = ReceiptAmountUnavailable
 		receipt.Warnings = append(receipt.Warnings, ReceiptWarnSubmitNeedsReview)
 		if intent.PublicTaskID != "" {
-			receipt.Hold = receiptHoldOf(intent.PublicTaskID)
+			hold, err := receiptHoldOf(intent.PublicTaskID)
+			if err != nil {
+				return nil, ReceiptErrQueryFailed, err
+			}
+			receipt.Hold = hold
 			if receipt.Hold.Status != ReceiptHoldAbsent {
 				receipt.Settlement.PreQuota, receipt.Settlement.AmountSource = quotaPtr(receipt.Hold.Quota), ReceiptAmountHold
 			}

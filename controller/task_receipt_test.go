@@ -236,6 +236,39 @@ func quotaValue(quota *int) int {
 	return *quota
 }
 
+// 台账或在途预占读不出来是查询失败（500 receipt_query_failed），不能报成「没有台账行」
+// 或「hold 已不在」：后者是调用方会当成结论的状态。
+func TestTaskReceipt_ReadFailureIsQueryFailed(t *testing.T) {
+	f := setupReceiptTest(t)
+	failing := func(t *testing.T, table string) {
+		t.Helper()
+		callback := "test:receipt_read_failure_" + table
+		require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+			if tx.Statement.Schema != nil && strings.HasSuffix(tx.Statement.Schema.Table, table) {
+				tx.AddError(errors.New("injected " + table + " read failure"))
+			}
+		}))
+		t.Cleanup(func() { _ = f.db.Callback().Query().Remove(callback) })
+	}
+
+	t.Run("the ledger cannot be read", func(t *testing.T) {
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+		failing(t, "task_billing_ledgers")
+		status, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+		assert.Equal(t, http.StatusInternalServerError, status, body)
+		assert.Equal(t, service.ReceiptErrQueryFailed, receiptCode(t, status, body))
+	})
+
+	t.Run("the hold cannot be read", func(t *testing.T) {
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) { task.PrivateData.StrictQuotaCap = true })
+		f.hold(t, task.TaskID, receiptTestToken, 50, model.TokenQuotaHoldSourceTask, model.TokenQuotaHoldStatusActive, "", task.PrivateData.SubmitRequestId)
+		failing(t, "token_quota_holds")
+		status, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+		assert.Equal(t, http.StatusInternalServerError, status, body)
+		assert.Equal(t, service.ReceiptErrQueryFailed, receiptCode(t, status, body))
+	})
+}
+
 // NA-4：归属按令牌。别的用户与不存在统一为 404；同用户别的令牌是 403。
 func TestTaskReceipt_OwnershipIsByToken(t *testing.T) {
 	f := setupReceiptTest(t)
