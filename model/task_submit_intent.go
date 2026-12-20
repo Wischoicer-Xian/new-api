@@ -16,16 +16,20 @@ import (
 // (owner, operation, key) is the idempotency namespace. A replay with the same
 // request hash returns the original intent; a different hash is a conflict.
 type TaskSubmitIntent struct {
-	ID              int64  `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
-	OwnerUserID     int    `json:"owner_user_id" gorm:"uniqueIndex:uk_task_submit_intent,priority:1"`
-	Operation       string `json:"operation" gorm:"type:varchar(64);uniqueIndex:uk_task_submit_intent,priority:2"`
-	IdempotencyKey  string `json:"idempotency_key" gorm:"type:varchar(191);uniqueIndex:uk_task_submit_intent,priority:3"`
+	ID          int64  `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
+	OwnerUserID int    `json:"owner_user_id" gorm:"uniqueIndex:uk_task_submit_intent,priority:1;index:idx_task_submit_intent_receipt,priority:1"`
+	Operation   string `json:"operation" gorm:"type:varchar(64);uniqueIndex:uk_task_submit_intent,priority:2"`
+	// TokenId is the token that submitted the request. The submit receipt
+	// resolves an idempotency key to its owner token through it. Rows written
+	// before the column existed hold 0 and belong to no token.
+	TokenId         int    `json:"token_id" gorm:"index:idx_task_submit_intent_receipt,priority:3"`
+	IdempotencyKey  string `json:"idempotency_key" gorm:"type:varchar(191);uniqueIndex:uk_task_submit_intent,priority:3;index:idx_task_submit_intent_receipt,priority:2"`
 	RequestHash     string `json:"request_hash" gorm:"type:varchar(64)"`
 	State           string `json:"state" gorm:"type:varchar(30);index"`
 	PublicTaskID    string `json:"public_task_id" gorm:"type:varchar(64);index"`
 	UpstreamTaskID  string `json:"upstream_task_id" gorm:"type:varchar(191);index"`
 	FailureCategory string `json:"failure_category" gorm:"type:varchar(64)"`
-	CreatedAt       int64  `json:"created_at" gorm:"index"`
+	CreatedAt       int64  `json:"created_at" gorm:"index;index:idx_task_submit_intent_receipt,priority:4"`
 	UpdatedAt       int64  `json:"updated_at"`
 }
 
@@ -127,4 +131,30 @@ func MarkTaskSubmitIntentOutcome(intentID int64, state, category string) error {
 		"failure_category": category,
 		"updated_at":       common.GetTimestamp(),
 	}).Error
+}
+
+// AttachTaskSubmitIntentHoldRef keeps holdRef on an unknown intent: the public
+// task id pre-allocated for the submission, which is also the strict sub-key
+// hold id. No task row exists for an unknown intent, and the submit receipt
+// reads the hold's status and amount through this reference.
+func AttachTaskSubmitIntentHoldRef(intentID int64, holdRef string) error {
+	if holdRef == "" {
+		return nil
+	}
+	return DB.Model(&TaskSubmitIntent{}).Where("id = ? AND state = ?", intentID, TaskSubmitIntentStateUnknown).
+		Update("public_task_id", holdRef).Error
+}
+
+// TaskSubmitIntentReceiptLookbackSeconds bounds the submit receipt's lookup:
+// an intent older than a week is no longer resolved by its idempotency key.
+const TaskSubmitIntentReceiptLookbackSeconds = 7 * 24 * 60 * 60
+
+// FindTaskSubmitIntentsByIdempotencyKey returns the intents a user created with
+// one idempotency key within the receipt lookback window. The receipt index
+// (owner, key, token, created_at) serves the lookup.
+func FindTaskSubmitIntentsByIdempotencyKey(userID int, idempotencyKey string, since int64) ([]*TaskSubmitIntent, error) {
+	var intents []*TaskSubmitIntent
+	err := DB.Where("owner_user_id = ? AND idempotency_key = ? AND created_at >= ?", userID, idempotencyKey, since).
+		Order("id ASC").Find(&intents).Error
+	return intents, err
 }

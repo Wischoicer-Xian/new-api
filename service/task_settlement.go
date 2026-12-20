@@ -1,0 +1,839 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+
+	"github.com/bytedance/gopkg/util/gopool"
+)
+
+// 任务终态结算的台账推进与兜底扫描（WIS #83 / #88 N2）。
+//
+// 只处理带跟踪标记（model.TaskSettlementVersion）的管线 G 任务；不带标记的任务走原来的
+// 结算路径，行为不变。资金动作一律调用既有的资金函数（RecalculateTaskQuota /
+// RefundTaskQuota / settleStrictTaskTokenQuota），这里只在它们前后推进台账状态：
+//
+//	建行（pending）→ 写入方案（pending，资金一定没动）→ 认领（applying）
+//	  → 执行资金函数 → applied
+//
+// 执行结果按「第一步资金动作是否报错」分流，见 applyTaskTerminalPlan：
+// 确定没动钱的失败回到 pending 退避重试；钱已动而回写未完成的失败直接转 manual_review。
+
+const (
+	// taskTerminalMaxAttempts 是资金动作的总尝试次数（含第一次），用尽转 manual_review。
+	taskTerminalMaxAttempts = 5
+	// taskTerminalApplyingGraceSeconds：applying 超过它仍未结束即判为卡住。
+	taskTerminalApplyingGraceSeconds = 120
+	// taskTerminalSettleGraceSeconds：刚建的行留给轮询协程完成结算，扫描不抢。
+	taskTerminalSettleGraceSeconds   = 30
+	taskTerminalSweepIntervalSeconds = 60
+	taskTerminalSweepLimit           = 200
+	// taskTerminalReviewDigestSeconds：有待处理项时至少隔这么久再提醒一次。
+	taskTerminalReviewDigestSeconds = 900
+	// taskTerminalBulkFailRefundReason 是批量失败退款日志里的原因（该路径的任务没有 fail reason）。
+	taskTerminalBulkFailRefundReason = "Task failed before its result could be polled"
+)
+
+// 结算方案的依据，回执的 settlement.reason 原样带出。
+const (
+	taskTerminalReasonUsageExpression = "usage_expression"
+	taskTerminalReasonExpressionError = "expression_error"
+	taskTerminalReasonAdaptorAdjust   = "adaptor_adjust"
+	taskTerminalReasonTokenRecalc     = "token_recalc"
+	taskTerminalReasonPerCall         = "per_call"
+	taskTerminalReasonNoAdjustment    = "no_adjustment"
+	taskTerminalReasonTaskFailed      = "task_failed"
+	taskTerminalReasonReconciled      = "reconciled_by_scan"
+)
+
+// taskTerminalOutcome classifies one money attempt.
+type taskTerminalOutcome int
+
+const (
+	taskTerminalApplied taskTerminalOutcome = iota
+	// taskTerminalRetryable：第一步资金动作就报错，资金没动，方案可以重放。
+	taskTerminalRetryable
+	// taskTerminalNeedsReview：资金已动而回写未完成，或结果无法核实，不再自动动钱。
+	taskTerminalNeedsReview
+	// taskTerminalSkipped：这次调用没有认领到行，资金由认领者处理。
+	taskTerminalSkipped
+)
+
+// TaskSettlementSweepSummary counts what one sweep pass did.
+type TaskSettlementSweepSummary struct {
+	Due           int `json:"due"`
+	Applied       int `json:"applied"`
+	Deferred      int `json:"deferred"`
+	Reconciled    int `json:"reconciled"`
+	SentToReview  int `json:"sent_to_review"`
+	StaleApplying int `json:"stale_applying"`
+	NotTerminal   int `json:"not_terminal"`
+	// Skipped counts rows that left the pending state while this pass held them:
+	// another worker claimed them.
+	Skipped int `json:"skipped"`
+	Failed  int `json:"failed"`
+}
+
+// ---------------------------------------------------------------------------
+// 终态结算入口（轮询协程 / 超时扫描 / 批量失败）
+// ---------------------------------------------------------------------------
+
+// prepareTrackedTerminalCAS makes sure a tracked task has its terminal ledger
+// row before the task moves to a terminal status. A false return means the row
+// could not be written: the caller must leave the task non-terminal so the next
+// poll retries, instead of leaving a terminal task the sweep cannot find.
+// Tasks without the tracking marker need nothing.
+func prepareTrackedTerminalCAS(ctx context.Context, task *model.Task) bool {
+	if !task.TracksSettlement() {
+		return true
+	}
+	if _, err := model.EnsureTaskTerminalLedger(task.ID, task.Quota); err != nil {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger row failed, retry next poll: %s", task.TaskID, err.Error()))
+		return false
+	}
+	return true
+}
+
+// SettleTrackedTerminalTask settles a tracked task right after its terminal
+// status CAS succeeded. taskResult is the upstream result of this poll.
+func SettleTrackedTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) {
+	plan := decideTrackedTerminalPlan(ctx, adaptor, task, taskResult)
+	settleTrackedTerminalWithPlan(ctx, task, plan, model.TaskTerminalAppliedByPoll)
+}
+
+// SettleTrackedTerminalFailure settles a tracked task that failed without an
+// upstream result to evaluate (timeout sweep, bulk failure): the plan is a full
+// refund of the reserved quota.
+func SettleTrackedTerminalFailure(ctx context.Context, task *model.Task, reason string) {
+	settleTrackedTerminalWithPlan(ctx, task, trackedTerminalRefundPlan(task, reason), model.TaskTerminalAppliedByPoll)
+}
+
+// settleTrackedTerminalWithPlan records the plan and executes it once. A plan
+// already stored on the row is kept: a settlement decision is never rewritten.
+func settleTrackedTerminalWithPlan(ctx context.Context, task *model.Task, plan *model.TaskTerminalPlan, appliedBy string) {
+	ledger, err := model.EnsureTaskTerminalLedger(task.ID, task.Quota)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger row failed: %s", task.TaskID, err.Error()))
+		return
+	}
+	if ledger.State != model.BillingStatePending {
+		logger.LogInfo(ctx, common.LogText("task %s terminal settlement ledger is %s, leave it alone", task.TaskID, ledger.State))
+		return
+	}
+	stored, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d cannot be decoded: %s", task.TaskID, ledger.ID, err.Error()))
+		return
+	}
+	if stored.HasPlan() {
+		plan = stored
+	}
+	written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+	if err != nil || !written {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement plan was not recorded (ledger %d): %v", task.TaskID, ledger.ID, err))
+		return
+	}
+	executeTaskTerminalPlan(ctx, ledger, plan, task, appliedBy)
+}
+
+// executeTaskTerminalPlan claims the row and runs the money step. The claim is
+// a compare-and-set on state=pending, so of two pollers or two master nodes
+// acting on the same row only the one whose update matches executes.
+func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, task *model.Task, appliedBy string) taskTerminalOutcome {
+	now := common.GetTimestamp()
+	claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, now)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d claim failed: %s", task.TaskID, ledger.ID, err.Error()))
+		return taskTerminalNeedsReview
+	}
+	if !claimed {
+		logger.LogInfo(ctx, common.LogText("task %s terminal settlement ledger %d was claimed elsewhere, skip", task.TaskID, ledger.ID))
+		return taskTerminalSkipped
+	}
+	outcome, netQuota, reason, detail := applyTaskTerminalPlan(ctx, task, plan)
+	switch outcome {
+	case taskTerminalApplied:
+		plan.AppliedBy = appliedBy
+		plan.NetQuota = netQuota
+		if err := model.FinishTaskTerminalLedger(ledger.ID, plan, common.GetTimestamp()); err != nil {
+			// The row stays applying; the stale-applying pass turns it into a review.
+			logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d finish failed: %s", task.TaskID, ledger.ID, err.Error()))
+			return taskTerminalNeedsReview
+		}
+		logger.LogInfo(ctx, common.LogText("task %s terminal settlement applied (ledger %d, kind=%s, net=%s, by=%s)",
+			task.TaskID, ledger.ID, plan.Kind, logger.LogQuota(netQuota), appliedBy))
+		return taskTerminalApplied
+	case taskTerminalRetryable:
+		attempts := ledger.AttemptCount + 1
+		if attempts >= taskTerminalMaxAttempts {
+			sendTaskTerminalToReview(ctx, ledger, plan, task, model.TaskTerminalReasonRetriesExhausted, detail)
+			return taskTerminalNeedsReview
+		}
+		next := common.GetTimestamp() + taskTerminalRetryBackoff(attempts)
+		if err := model.DeferTaskTerminalLedger(ledger.ID, detail, next, common.GetTimestamp()); err != nil {
+			logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d deferral failed: %s", task.TaskID, ledger.ID, err.Error()))
+			return taskTerminalNeedsReview
+		}
+		logger.LogWarn(ctx, common.LogText("task %s terminal settlement attempt %d/%d did not move funds, retry at %d (ledger %d): %s",
+			task.TaskID, attempts, taskTerminalMaxAttempts, next, ledger.ID, detail))
+		return taskTerminalRetryable
+	default:
+		sendTaskTerminalToReview(ctx, ledger, plan, task, reason, detail)
+		return taskTerminalNeedsReview
+	}
+}
+
+// taskTerminalRetryBackoff spaces out the retries of a money step that failed
+// before moving funds.
+func taskTerminalRetryBackoff(attempt int) int64 {
+	backoff := int64(30) << (attempt - 1)
+	return min(backoff, 600)
+}
+
+func sendTaskTerminalToReview(ctx context.Context, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, task *model.Task, reason, detail string) {
+	message := reason
+	if detail != "" {
+		message = reason + ": " + detail
+	}
+	sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{model.BillingStateApplying}, plan, common.GetTimestamp())
+	if err != nil || !sent {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d could not be sent to manual review: %v", task.TaskID, ledger.ID, err))
+		return
+	}
+	logger.LogError(ctx, common.LogText("task %s terminal settlement needs manual review (ledger %d): %s", task.TaskID, ledger.ID, message))
+	alertTaskTerminalReview(ledger, task, reason)
+}
+
+// alertTaskTerminalReview raises the review alert. The line starts with a fixed
+// key so log based alerting and the runbook can find it; the amounts are
+// new-api internal quota units.
+func alertTaskTerminalReview(ledger *model.TaskBillingLedger, task *model.Task, reason string) {
+	taskID, userID, quota := "", 0, ledger.QuotaAmount
+	if task != nil {
+		taskID, userID, quota = task.TaskID, task.UserId, task.Quota
+	}
+	common.SysError(fmt.Sprintf("task_settlement_manual_review: ledger_id=%d task_db_id=%d task_id=%s user_id=%d quota=%d reason=%s attempts=%d",
+		ledger.ID, ledger.TaskDBID, taskID, userID, quota, reason, ledger.AttemptCount))
+}
+
+// ---------------------------------------------------------------------------
+// 执行方案：哪些失败点可重试、哪些不可重试（NA-3）
+// ---------------------------------------------------------------------------
+
+// applyTaskTerminalPlan runs the money step of a plan through the existing
+// money functions and classifies the outcome.
+//
+//	none   仅释放受限子 Key 的在途预占。hold 仍 active 说明释放没有发生；hold 的
+//	       释放是单个事务里的 CAS，失败即什么都没改，所以可重试。
+//	recalc RecalculateTaskQuota：返回后 task.Quota 仍不等于目标值，说明第一步
+//	       「资金调整」就报错返回了，资金没动，可重试。资金调整成功后若 tasks.quota
+//	       回写失败或 hold 仍未释放，钱已动，转人工。
+//	refund RefundTaskQuota：返回 false 说明资金退款这一步报错，可重试；返回 true
+//	       后若 tasks.quota 没有清零或 hold 仍未释放，钱已动，转人工。
+//
+// 日志写入失败（C45）与令牌额度增量调整失败（非受限 Key，既有行为只记日志）
+// 不改变资金结果，不参与分流。
+func applyTaskTerminalPlan(ctx context.Context, task *model.Task, plan *model.TaskTerminalPlan) (taskTerminalOutcome, int, string, string) {
+	switch plan.Kind {
+	case model.TaskTerminalKindNone:
+		if task.Status == model.TaskStatusSuccess {
+			settleStrictTaskTokenQuota(task, task.Quota)
+		}
+		active, err := strictTaskHoldStillActive(task)
+		switch {
+		case err != nil:
+			return taskTerminalNeedsReview, 0, model.TaskTerminalReasonHoldReleaseIncomplete, "read strict token quota hold: " + err.Error()
+		case active:
+			return taskTerminalRetryable, 0, "", "strict token quota hold is still active after the release"
+		}
+		return taskTerminalApplied, task.Quota, "", ""
+	case model.TaskTerminalKindRecalc:
+		applyTaskTerminalRecalcFacts(task, plan)
+		expected := plan.FinalQuota
+		if task.PrivateData.StrictQuotaCap && expected > plan.PreQuota {
+			expected = plan.PreQuota
+		}
+		RecalculateTaskQuota(ctx, task, plan.FinalQuota, taskTerminalRecalcReason(plan), plan.Clamp)
+		if task.Quota != expected {
+			return taskTerminalRetryable, 0, "", "funding adjustment did not complete"
+		}
+		outcome, reason, detail := verifyTaskTerminalWriteback(task, expected)
+		return outcome, expected, reason, detail
+	case model.TaskTerminalKindRefund:
+		if !RefundTaskQuota(ctx, task, plan.RefundReason) {
+			return taskTerminalRetryable, 0, "", "funding refund did not complete"
+		}
+		outcome, reason, detail := verifyTaskTerminalWriteback(task, 0)
+		return outcome, 0, reason, detail
+	}
+	return taskTerminalNeedsReview, 0, model.TaskTerminalReasonWritebackIncomplete, "unknown settlement plan kind " + plan.Kind
+}
+
+func taskTerminalRecalcReason(plan *model.TaskTerminalPlan) *common.Message {
+	if plan.ReasonMessage != nil {
+		return plan.ReasonMessage
+	}
+	return common.NewMessage(plan.Reason)
+}
+
+// verifyTaskTerminalWriteback runs after a money function returned with its
+// funding step done. It checks what the function only logs on failure: the
+// persisted task quota and the strict sub-key hold.
+// verifyTaskTerminalWriteback returns the review reason together with the
+// outcome: a quota write-back that did not land and a hold that stayed in
+// flight are different findings for the operator.
+func verifyTaskTerminalWriteback(task *model.Task, expectedQuota int) (taskTerminalOutcome, string, string) {
+	persisted, err := model.GetTaskQuotaForSettlement(task.ID)
+	if err != nil {
+		return taskTerminalNeedsReview, model.TaskTerminalReasonWritebackIncomplete, "read back task quota: " + err.Error()
+	}
+	if persisted != expectedQuota {
+		return taskTerminalNeedsReview, model.TaskTerminalReasonWritebackIncomplete, fmt.Sprintf("task quota write-back incomplete: persisted %d, expected %d", persisted, expectedQuota)
+	}
+	if task.PrivateData.StrictQuotaCap {
+		active, err := strictTaskHoldStillActive(task)
+		if err != nil {
+			return taskTerminalNeedsReview, model.TaskTerminalReasonHoldReleaseIncomplete, "read strict token quota hold: " + err.Error()
+		}
+		if active {
+			return taskTerminalNeedsReview, model.TaskTerminalReasonHoldReleaseIncomplete, "strict token quota hold is still active after the funding step"
+		}
+	}
+	return taskTerminalApplied, "", ""
+}
+
+// strictTaskHoldStillActive reports whether the task's strict sub-key hold is
+// still in flight. A hold that was never created, or was already released by
+// settlement, refund or the orphan reclaim, is not active.
+func strictTaskHoldStillActive(task *model.Task) (bool, error) {
+	if !task.PrivateData.StrictQuotaCap {
+		return false, nil
+	}
+	hold, err := model.FindTokenQuotaHold(strictTaskHoldID(task))
+	if err != nil || hold == nil {
+		return false, err
+	}
+	return hold.Status == model.TokenQuotaHoldStatusActive, nil
+}
+
+// applyTaskTerminalRecalcFacts restores the completion usage facts the poller
+// merged into the billing snapshot, so a plan executed by the sweep writes the
+// same log as one executed by the poller.
+func applyTaskTerminalRecalcFacts(task *model.Task, plan *model.TaskTerminalPlan) {
+	bc := task.PrivateData.BillingContext
+	if bc == nil || bc.TieredSnapshot == nil || plan.TieredUsageFacts == nil {
+		return
+	}
+	bc.TieredSnapshot.UsageFacts = plan.TieredUsageFacts
+	bc.TieredSnapshot.EstimatedTier = plan.MatchedTier
+}
+
+// ---------------------------------------------------------------------------
+// 算出方案：与 settleTaskBillingOnComplete 同一套分支，只决策不动钱
+// ---------------------------------------------------------------------------
+
+func newTrackedTerminalPlan(task *model.Task) *model.TaskTerminalPlan {
+	return &model.TaskTerminalPlan{
+		Schema:     "wis.task_terminal_settlement/1",
+		Phase:      model.TaskTerminalPhaseTerminal,
+		PreQuota:   task.Quota,
+		FinalQuota: task.Quota,
+	}
+}
+
+func trackedTerminalRefundPlan(task *model.Task, reason string) *model.TaskTerminalPlan {
+	plan := newTrackedTerminalPlan(task)
+	plan.Kind = model.TaskTerminalKindRefund
+	plan.Reason = taskTerminalReasonTaskFailed
+	plan.RefundReason = reason
+	plan.FinalQuota = 0
+	return plan
+}
+
+func trackedTerminalRecalcPlan(task *model.Task, actualQuota int, reason string, message *common.Message, clamp *common.QuotaClamp, usageFacts map[string]any, matchedTier string) *model.TaskTerminalPlan {
+	plan := newTrackedTerminalPlan(task)
+	plan.Kind = model.TaskTerminalKindRecalc
+	plan.Reason = reason
+	plan.FinalQuota = actualQuota
+	plan.ReasonMessage = message
+	plan.Clamp = clamp
+	plan.TieredUsageFacts = usageFacts
+	plan.MatchedTier = matchedTier
+	if task.PrivateData.StrictQuotaCap && actualQuota > task.Quota {
+		plan.Clamped = true
+	}
+	return plan
+}
+
+// decideTrackedTerminalPlan decides how a task that just reached a terminal
+// status is settled. It follows the branches of settleTaskBillingOnComplete in
+// the same order and with the same conditions; the money step is left to the
+// plan's execution. TestTrackedTerminalSettlement_MatchesUntrackedOutcome pins
+// the two against each other.
+func decideTrackedTerminalPlan(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) *model.TaskTerminalPlan {
+	bc := task.PrivateData.BillingContext
+	if bc != nil && bc.TieredSnapshot != nil {
+		// 用量表达式结算只适用于成功任务；失败任务全额退款。
+		if task.Status == model.TaskStatusFailure {
+			return trackedTerminalRefundPlan(task, task.FailReason)
+		}
+		result, usageFacts, err := EvaluateTaskCompletionUsage(bc.TieredSnapshot, taskResult.UsageFacts)
+		if err != nil {
+			// 表达式求值失败保留预扣额度，按现行口径视为已结清。
+			logger.LogWarn(ctx, common.LogText("task %s expression settlement failed, keeping the pre-consumed quota: %v", task.TaskID, err))
+			plan := newTrackedTerminalPlan(task)
+			plan.Kind, plan.Reason = model.TaskTerminalKindNone, taskTerminalReasonExpressionError
+			return plan
+		}
+		if result.Clamp != nil {
+			logger.LogWarn(ctx, common.LogText("task %s expression settlement quota was clamped: %+v", task.TaskID, result.Clamp))
+		}
+		bc.TieredSnapshot.UsageFacts = usageFacts
+		bc.TieredSnapshot.EstimatedTier = result.MatchedTier
+		return trackedTerminalRecalcPlan(task, result.ActualQuotaAfterGroup, taskTerminalReasonUsageExpression,
+			common.NewMessage("Settled by the task usage expression"), result.Clamp, usageFacts, result.MatchedTier)
+	}
+	if bc != nil && bc.PerCallBilling {
+		// 按次计费的成功任务保持预扣；失败任务全额退款。
+		logger.LogInfo(ctx, common.LogText("task %s is billed per request, skipping difference settlement", task.TaskID))
+		if task.Status == model.TaskStatusFailure {
+			return trackedTerminalRefundPlan(task, task.FailReason)
+		}
+		plan := newTrackedTerminalPlan(task)
+		plan.Kind, plan.Reason = model.TaskTerminalKindNone, taskTerminalReasonPerCall
+		return plan
+	}
+	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
+		return trackedTerminalRecalcPlan(task, actualQuota, taskTerminalReasonAdaptorAdjust,
+			common.NewMessage("Adjusted by the channel adaptor"), nil, nil, "")
+	}
+	tokens := taskResult.TotalTokens
+	if tokens == 0 && taskResult.CompletionTokens > 0 {
+		tokens = taskResult.CompletionTokens
+	}
+	if tokens > 0 {
+		if actualQuota, clamp, reason, ok := computeTaskTokenRecalcQuota(task, tokens); ok && actualQuota >= 0 {
+			return trackedTerminalRecalcPlan(task, actualQuota, taskTerminalReasonTokenRecalc, reason, clamp, nil, "")
+		}
+	}
+	if task.Status == model.TaskStatusFailure {
+		return trackedTerminalRefundPlan(task, task.FailReason)
+	}
+	plan := newTrackedTerminalPlan(task)
+	plan.Kind, plan.Reason = model.TaskTerminalKindNone, taskTerminalReasonNoAdjustment
+	return plan
+}
+
+// computeTaskTokenRecalcQuota is the quota computation of
+// RecalculateTaskQuotaByTokens without the money step.
+func computeTaskTokenRecalcQuota(task *model.Task, totalTokens int) (int, *common.QuotaClamp, *common.Message, bool) {
+	modelName := taskModelName(task)
+	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
+	// 只有配置了倍率（非固定价格）时才按 token 重新计费。
+	if !hasRatioSetting || modelRatio <= 0 {
+		return 0, nil, nil, false
+	}
+	group := task.Group
+	if group == "" {
+		user, err := model.GetUserById(task.UserId, false)
+		if err == nil {
+			group = user.Group
+		}
+	}
+	if group == "" {
+		return 0, nil, nil, false
+	}
+	groupRatio := ratio_setting.GetGroupRatio(group)
+	userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
+	finalGroupRatio := groupRatio
+	if hasUserGroupRatio {
+		finalGroupRatio = userGroupRatio
+	}
+	otherMultiplier := 1.0
+	if priceData := taskBillingContextPriceData(task.PrivateData.BillingContext); priceData != nil {
+		otherMultiplier = priceData.OtherRatioMultiplier()
+	}
+	actualQuota, clamp := common.QuotaFromFloatChecked(float64(totalTokens) * modelRatio * finalGroupRatio * otherMultiplier)
+	reason := common.NewMessage(fmt.Sprintf("token重算：tokens=%d, modelRatio=%.2f, groupRatio=%.2f, otherMultiplier=%.4f", totalTokens, modelRatio, finalGroupRatio, otherMultiplier))
+	return actualQuota, clamp, reason, true
+}
+
+// CompleteSubmitStageSettlement closes the terminal ledger row of a task that
+// was stored already terminal. Such a task is settled inside its submit request
+// by the request's BillingSession; the row only records how that ended. A
+// failed settlement cannot be replayed after the request is gone (the task row
+// already holds the final quota), so it goes to manual review at once.
+func CompleteSubmitStageSettlement(task *model.Task, preQuota int, settleErr error) {
+	if !task.TracksSettlement() || task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
+		return
+	}
+	ledger, err := model.GetTaskTerminalLedger(task.ID)
+	if err != nil || ledger == nil {
+		common.SysError(common.LogText("task %s terminal settlement ledger row is missing after submit: %v", task.TaskID, err))
+		return
+	}
+	plan := &model.TaskTerminalPlan{
+		Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseSubmit,
+		PreQuota: max(preQuota, 0), FinalQuota: task.Quota,
+	}
+	if task.Status == model.TaskStatusFailure {
+		plan.Kind, plan.Reason, plan.FinalQuota = model.TaskTerminalKindRefund, taskTerminalReasonTaskFailed, 0
+	} else {
+		plan.Kind, plan.Reason = model.TaskTerminalKindRecalc, "settled_at_submit"
+	}
+	now := common.GetTimestamp()
+	if settleErr != nil {
+		sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonSubmitSettlementFailed, []string{model.BillingStatePending}, plan, now)
+		if err != nil || !sent {
+			common.SysError(common.LogText("task %s terminal settlement ledger %d review transition failed: %v", task.TaskID, ledger.ID, err))
+			return
+		}
+		logger.LogError(nil, common.LogText("task %s terminal settlement needs manual review (ledger %d): submit settlement failed: %s", task.TaskID, ledger.ID, settleErr.Error()))
+		alertTaskTerminalReview(ledger, task, model.TaskTerminalReasonSubmitSettlementFailed)
+		return
+	}
+	plan.AppliedBy = model.TaskTerminalAppliedBySubmit
+	plan.NetQuota = task.Quota
+	if ok, err := model.MarkTaskTerminalLedgerApplied(ledger.ID, plan, []string{model.BillingStatePending}, now); err != nil || !ok {
+		// 行停在 pending：兜底扫描超过宽限期后转人工，不会把它当成已结清。
+		common.SysError(common.LogText("task %s terminal settlement ledger %d could not be closed after submit: %v", task.TaskID, ledger.ID, err))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 批量失败（C24）：任务 ID 为空、渠道信息读取失败
+// ---------------------------------------------------------------------------
+
+// failTasksByBulkUpdate fails tasks with one unconditional bulk update, which
+// has no per-task status CAS. A tracked task gets its terminal ledger row
+// before the bulk update and is then settled through the same ledger path as
+// any terminal task, so its reserved quota is refunded exactly once; a task
+// whose row cannot be written is left untouched for the next poll. It returns
+// the tasks the update failed.
+func failTasksByBulkUpdate(ctx context.Context, tasks []*model.Task, params map[string]any) ([]*model.Task, error) {
+	failedIDs := make([]int64, 0, len(tasks))
+	failed := make([]*model.Task, 0, len(tasks))
+	settle := make([]*model.Task, 0, len(tasks))
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		if task.TracksSettlement() {
+			ledger, err := model.EnsureTaskTerminalLedger(task.ID, task.Quota)
+			if err != nil {
+				logger.LogError(ctx, common.LogText("task %s terminal settlement ledger row failed, retry next poll: %s", task.TaskID, err.Error()))
+				continue
+			}
+			if ledger.State == model.BillingStatePending {
+				settle = append(settle, task)
+			}
+		}
+		failedIDs = append(failedIDs, task.ID)
+		failed = append(failed, task)
+	}
+	if err := model.TaskBulkUpdateByID(failedIDs, params); err != nil {
+		return nil, err
+	}
+	for _, task := range settle {
+		task.Status = model.TaskStatusFailure
+		task.Progress = "100%"
+		reason := task.FailReason
+		if strings.TrimSpace(reason) == "" {
+			reason = taskTerminalBulkFailRefundReason
+		}
+		SettleTrackedTerminalFailure(ctx, task, reason)
+	}
+	return failed, nil
+}
+
+// ---------------------------------------------------------------------------
+// 兜底扫描
+// ---------------------------------------------------------------------------
+
+var taskTerminalSweepGuard atomic.Bool
+
+var taskTerminalReviewDigest struct {
+	count int64
+	at    int64
+}
+
+// StartTaskSettlementSweep starts the terminal settlement sweep on the master
+// node: one pass every 60 seconds, guarded against re-entry, at most 200 rows
+// per pass.
+func StartTaskSettlementSweep() {
+	if !common.IsMasterNode {
+		return
+	}
+	gopool.Go(func() {
+		common.SysLog(common.LogText("task terminal settlement sweep task started"))
+		ticker := time.NewTicker(time.Duration(taskTerminalSweepIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if !taskTerminalSweepGuard.CompareAndSwap(false, true) {
+				continue
+			}
+			summary, err := RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp())
+			if err != nil {
+				common.SysError(common.LogText("task terminal settlement sweep failed: %s", err.Error()))
+			}
+			if summary.Due > 0 || summary.StaleApplying > 0 {
+				common.SysLog(common.LogText("task terminal settlement sweep: due=%d applied=%d deferred=%d reconciled=%d sent_to_review=%d stale_applying=%d not_terminal=%d failed=%d",
+					summary.Due, summary.Applied, summary.Deferred, summary.Reconciled, summary.SentToReview, summary.StaleApplying, summary.NotTerminal, summary.Failed))
+			}
+			taskTerminalSweepGuard.Store(false)
+		}
+	})
+}
+
+// RunTaskSettlementSweepOnce performs one sweep pass at the given time.
+func RunTaskSettlementSweepOnce(ctx context.Context, now int64) (TaskSettlementSweepSummary, error) {
+	summary := TaskSettlementSweepSummary{}
+	stale, err := model.ListStaleApplyingTaskTerminalLedgers(now, taskTerminalApplyingGraceSeconds, taskTerminalSweepLimit)
+	if err != nil {
+		return summary, err
+	}
+	for _, ledger := range stale {
+		summary.StaleApplying++
+		// applying 超过宽限期：资金可能已动，不动钱，只转人工并告警。
+		sent, err := model.SendStuckTaskTerminalLedgerToReview(ledger, model.TaskTerminalReasonApplyingStuck, now)
+		if err != nil {
+			summary.Failed++
+			logger.LogError(ctx, common.LogText("task terminal settlement ledger %d stuck review failed: %s", ledger.ID, err.Error()))
+			continue
+		}
+		if sent {
+			summary.SentToReview++
+			alertTaskTerminalReview(ledger, nil, model.TaskTerminalReasonApplyingStuck)
+		}
+	}
+	if err := alertPendingTaskTerminalReviews(now); err != nil {
+		logger.LogWarn(ctx, common.LogText("task terminal settlement review count failed: %s", err.Error()))
+	}
+
+	due, err := model.ListDueTaskTerminalLedgers(now, taskTerminalSweepLimit)
+	if err != nil {
+		return summary, err
+	}
+	for _, ledger := range due {
+		if now-ledger.CreatedAt < taskTerminalSettleGraceSeconds {
+			// 刚建的行：轮询协程多半正在结算，留给它。
+			continue
+		}
+		summary.Due++
+		switch sweepTaskTerminalLedger(ctx, ledger, now) {
+		case sweepOutcomeApplied:
+			summary.Applied++
+		case sweepOutcomeDeferred:
+			summary.Deferred++
+		case sweepOutcomeReconciled:
+			summary.Reconciled++
+		case sweepOutcomeNotTerminal:
+			summary.NotTerminal++
+		case sweepOutcomeSkipped:
+			summary.Skipped++
+		case sweepOutcomeReview:
+			summary.SentToReview++
+		default:
+			summary.Failed++
+		}
+	}
+	return summary, nil
+}
+
+// sweepOutcome is the result of handling one due row.
+type sweepOutcome int
+
+const (
+	sweepOutcomeError sweepOutcome = iota
+	sweepOutcomeApplied
+	sweepOutcomeDeferred
+	sweepOutcomeReconciled
+	sweepOutcomeNotTerminal
+	sweepOutcomeReview
+	sweepOutcomeSkipped
+)
+
+func sweepOutcomeOf(outcome taskTerminalOutcome) sweepOutcome {
+	switch outcome {
+	case taskTerminalApplied:
+		return sweepOutcomeApplied
+	case taskTerminalRetryable:
+		return sweepOutcomeDeferred
+	case taskTerminalSkipped:
+		return sweepOutcomeSkipped
+	default:
+		return sweepOutcomeReview
+	}
+}
+
+// sweepTaskTerminalLedger handles one due pending row. It never moves money on
+// the strength of the ledger row alone: a row without a plan is settled from
+// the evidence table below.
+//
+//	方案已写入                → 执行方案（资金一定没动过）
+//	无方案，提交即终态         → 扫描无法执行；超过宽限期转人工
+//	无方案，FAILURE，quota=0   → 只记账（已退或从未预扣）
+//	无方案，FAILURE，有退款证据 → 只记账
+//	无方案，FAILURE，quota>0   → 带跟踪标记：全额退款；标记已丢（回滚窗口）：转人工
+//	无方案，SUCCESS，按次      → 只记账并幂等释放 hold
+//	无方案，SUCCESS，可能差额   → 轮询结果已丢，转人工
+func sweepTaskTerminalLedger(ctx context.Context, ledger *model.TaskBillingLedger, now int64) sweepOutcome {
+	task, err := model.GetTaskForSettlement(ledger.TaskDBID)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("task terminal settlement ledger %d load task failed: %s", ledger.ID, err.Error()))
+		return sweepOutcomeError
+	}
+	if task == nil {
+		return sweepSendToReview(ctx, ledger, nil, model.TaskTerminalReasonTaskMissing)
+	}
+	if task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
+		// 进程死在「建行」与「终态 CAS」之间：任务还没到终态，下一轮轮询会复用这一行。
+		return sweepOutcomeNotTerminal
+	}
+	plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	if err != nil {
+		return sweepSendToReview(ctx, ledger, task, model.TaskTerminalReasonPlanUnreadable)
+	}
+	if plan.Phase == model.TaskTerminalPhaseSubmit {
+		if now-ledger.CreatedAt < taskTerminalApplyingGraceSeconds {
+			return sweepOutcomeSkipped
+		}
+		return sweepSendToReview(ctx, ledger, task, model.TaskTerminalReasonSubmitUnfinished)
+	}
+	if !plan.HasPlan() {
+		derived, review, reconcileOnly := deriveTaskTerminalPlanFromEvidence(task)
+		if review != "" {
+			return sweepSendToReview(ctx, ledger, task, review)
+		}
+		plan = derived
+		if reconcileOnly {
+			plan.AppliedBy = model.TaskTerminalAppliedByReconcile
+			ok, err := model.MarkTaskTerminalLedgerApplied(ledger.ID, plan, []string{model.BillingStatePending}, now)
+			if err != nil {
+				logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d reconcile failed: %s", task.TaskID, ledger.ID, err.Error()))
+				return sweepOutcomeError
+			}
+			if !ok {
+				// 行已不在 pending：另一个执行者读到的是退款之前的任务行，正在处理它。
+				return sweepOutcomeSkipped
+			}
+			logger.LogInfo(ctx, common.LogText("task %s terminal settlement reconciled by the sweep without moving money (ledger %d, net=%s)",
+				task.TaskID, ledger.ID, logger.LogQuota(plan.NetQuota)))
+			return sweepOutcomeReconciled
+		}
+	}
+	written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement plan was not recorded by the sweep (ledger %d): %s", task.TaskID, ledger.ID, err.Error()))
+		return sweepOutcomeError
+	}
+	if !written {
+		// 行已不在 pending：轮询协程或另一个 master 节点先认领了它。
+		return sweepOutcomeSkipped
+	}
+	return sweepOutcomeOf(executeTaskTerminalPlan(ctx, ledger, plan, task, model.TaskTerminalAppliedByScan))
+}
+
+func sweepSendToReview(ctx context.Context, ledger *model.TaskBillingLedger, task *model.Task, reason string) sweepOutcome {
+	// Keep the row's own document: a plan already stored there stays replayable
+	// once an operator returns the row to pending.
+	plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	if err != nil || plan.Schema == "" {
+		plan = &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal}
+	}
+	if task != nil && !plan.HasPlan() {
+		plan.PreQuota, plan.FinalQuota = task.Quota, task.Quota
+	}
+	sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{model.BillingStatePending}, plan, common.GetTimestamp())
+	if err != nil || !sent {
+		logger.LogError(ctx, common.LogText("task terminal settlement ledger %d review transition failed: %v", ledger.ID, err))
+		return sweepOutcomeError
+	}
+	logger.LogError(ctx, common.LogText("task terminal settlement ledger %d sent to manual review: %s", ledger.ID, reason))
+	alertTaskTerminalReview(ledger, task, reason)
+	return sweepOutcomeReview
+}
+
+// deriveTaskTerminalPlanFromEvidence settles a plan-less row from what the
+// task row, the hold and the logs prove. refundEvidence reports a full refund
+// that already took place without the ledger (rollback window: the previous
+// version settled the task).
+func deriveTaskTerminalPlanFromEvidence(task *model.Task) (plan *model.TaskTerminalPlan, review string, reconcileOnly bool) {
+	if task.Status == model.TaskStatusFailure {
+		if task.Quota == 0 || taskHasFullRefundEvidence(task) {
+			// 只记账：退过了，或本来就没有预扣。
+			plan := trackedTerminalRefundPlan(task, task.FailReason)
+			plan.Reason = taskTerminalReasonReconciled
+			plan.NetQuota = 0
+			return plan, "", true
+		}
+		if !task.TracksSettlement() {
+			// 标记已丢（旧版本整行写回会抹掉它）：旧版本可能已经动过钱，不凭台账停在这里就退款。
+			return nil, model.TaskTerminalReasonRollbackUnverified, false
+		}
+		plan := trackedTerminalRefundPlan(task, task.FailReason)
+		plan.Reason = taskTerminalReasonReconciled
+		return plan, "", false
+	}
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
+		plan := newTrackedTerminalPlan(task)
+		plan.Kind, plan.Reason = model.TaskTerminalKindNone, taskTerminalReasonReconciled
+		return plan, "", false
+	}
+	return nil, model.TaskTerminalReasonUsageResultLost, false
+}
+
+// taskHasFullRefundEvidence reports whether the task's reserved quota is known
+// to have been refunded in full: the strict sub-key hold was released by a
+// refund, or a full refund log exists. A refund log that carries actual_quota is
+// a difference refund, not a full one, and is not evidence.
+func taskHasFullRefundEvidence(task *model.Task) bool {
+	if task.PrivateData.StrictQuotaCap {
+		hold, err := model.FindTokenQuotaHold(strictTaskHoldID(task))
+		if err == nil && hold != nil && hold.Status == model.TokenQuotaHoldStatusReleased && hold.ReleasedBy == model.TokenQuotaHoldReleasedByRefund {
+			return true
+		}
+	}
+	logs, err := model.GetTaskBillingLogs(task)
+	if err != nil {
+		return false
+	}
+	for _, lg := range logs {
+		if lg == nil || lg.Type != model.LogTypeRefund {
+			continue
+		}
+		otherMap, _ := common.StrToMap(lg.Other)
+		if _, isDifference := otherMap["actual_quota"]; !isDifference {
+			return true
+		}
+	}
+	return false
+}
+
+// alertPendingTaskTerminalReviews re-raises the alert while review items are
+// waiting: whenever the count changes, and at least every 15 minutes.
+func alertPendingTaskTerminalReviews(now int64) error {
+	count, err := model.CountTaskTerminalLedgersInState(model.BillingStateManualReview)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		taskTerminalReviewDigest.count, taskTerminalReviewDigest.at = 0, 0
+		return nil
+	}
+	if count == taskTerminalReviewDigest.count && now-taskTerminalReviewDigest.at < taskTerminalReviewDigestSeconds {
+		return nil
+	}
+	taskTerminalReviewDigest.count, taskTerminalReviewDigest.at = count, now
+	common.SysError(fmt.Sprintf("task_settlement_review_pending: count=%d", count))
+	return nil
+}

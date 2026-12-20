@@ -248,7 +248,7 @@ func TestServeTaskPluginProtocolDisconnectDuringTerminalSettlementStopsOnlyObser
 	previousMemoryCache := common.MemoryCacheEnabled
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Task{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Task{}, &model.TaskBillingLedger{}))
 	model.DB = database
 	common.MemoryCacheEnabled = false
 	t.Cleanup(func() {
@@ -2173,7 +2173,9 @@ func TestServeTaskPluginImageProtocolDisconnectDuringSubmissionKeepsDurableSettl
 		require.FailNow(t, "detached submission did not finish")
 	}
 
-	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
+	// The task row and its terminal settlement ledger row are stored in one
+	// transaction, so the second insert is the ledger row (WIS #83 / #88).
+	assert.Equal(t, []string{"reserve", "insert", "insert", "settle"}, events)
 	assert.Zero(t, billing.refunds)
 	var persisted model.Task
 	require.NoError(t, database.Where("task_id = ?", "task_image_disconnect").First(&persisted).Error)

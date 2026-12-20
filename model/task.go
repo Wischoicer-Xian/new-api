@@ -163,6 +163,20 @@ type TaskPrivateData struct {
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
+	// SettlementVersion marks a task whose terminal settlement is tracked in the
+	// task_billing_ledger (stage=terminal). It is written once at submit; tasks
+	// without it predate the ledger and keep the untracked settlement path.
+	SettlementVersion int `json:"settlement_version,omitempty"`
+}
+
+// TaskSettlementVersion is the settlement tracking marker written to
+// TaskPrivateData at submit. Only tasks carrying it get a terminal ledger row.
+const TaskSettlementVersion = 1
+
+// TracksSettlement reports whether the task's terminal settlement is recorded
+// in the billing ledger.
+func (t *Task) TracksSettlement() bool {
+	return t != nil && t.PrivateData.SettlementVersion >= TaskSettlementVersion
 }
 
 // TaskRequestPlugins is what the report of a task needs from its
@@ -297,7 +311,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.PublicTaskID == "" && !p.StrictQuotaCap &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.RequestPlugins == nil && p.SettlementVersion == 0 {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -638,6 +652,11 @@ func (Task *Task) InsertWithIntent(ctx context.Context, intent *TaskSubmitIntent
 func (Task *Task) InsertWithArtifact(ctx context.Context, intent *TaskSubmitIntent, blob *TaskArtifactBlob, omitColumns ...string) error {
 	create := func(tx *gorm.DB) error {
 		if err := tx.Omit(omitColumns...).Create(Task).Error; err != nil {
+			return err
+		}
+		// A task stored already terminal has no terminal CAS, so its settlement
+		// ledger row must be durable in the same transaction as the task row.
+		if err := recordSubmitStageTerminalLedgerTx(tx, Task); err != nil {
 			return err
 		}
 		if blob != nil {
