@@ -231,8 +231,10 @@ func (l *textQuoteBodyLimiter) Read(p []byte) (int, error) {
 	n, err := l.r.Read(p)
 	for i := 0; i < n; {
 		if l.inString {
-			if !l.decodingKey && !l.inText {
-				// 普通字符串里只有引号与反斜杠会改变状态。
+			if !l.decodingKey && !l.inText && !l.escaped && l.unicodeLeft == 0 {
+				// 普通字符串里只有引号与反斜杠会改变状态。刚读过反斜杠、或 \u 转义还差十六进制位时
+				// 不跳过字节，逐字节传给 stepString 推进转义状态，免得把转义序列的其余字节跳过、
+				// 让后面的收尾引号被当成被转义的引号。
 				j := bytes.IndexAny(p[i:n], "\"\\")
 				if j < 0 {
 					break

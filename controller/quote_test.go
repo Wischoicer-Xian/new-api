@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -460,6 +461,7 @@ func TestQuotePreConsume_TextQuotePerRequestPriceChecksSubKeyBalance(t *testing.
 	assert.Equal(t, "", res.Data.FundingSource, "子 Key 不够时不去看钱包")
 	assert.Equal(t, 0, res.Data.CurrentQuota)
 	assert.Equal(t, "text", res.Data.QuoteKind, "预判额度不足时其余文本字段照常返回")
+	assertLateTextQuoteShape(t, recorder.Body.Bytes(), "per_request", "request")
 }
 
 // 受限子 Key 连输入加一个输出 token 都付不起：真实预扣在这里拒绝，报价报 insufficient_token_quota。
@@ -478,6 +480,44 @@ func TestQuotePreConsume_TextQuoteStrictSubKeyBelowInputCostIsInsufficient(t *te
 	assert.Equal(t, 0, res.Data.RequiredQuota)
 	assert.Equal(t, "", res.Data.FundingSource)
 	assert.Contains(t, res.Data.Message, "子 Key")
+	assertEarlyTextQuoteShape(t, recorder.Body.Bytes())
+
+	// 定价失败（模型没配计费规则）同样在定价完成前返回，只有 quote_kind。
+	recorder = postQuote(t, `{"user_id":1001,"text":{"model":"quote-text-unpriced","prompt_tokens":600},"token_strict_quota_cap":true,"sub_key_token_id":2001}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	res = decodeQuoteResponse(t, recorder)
+	assert.False(t, res.Data.CanStart)
+	assert.Equal(t, "model_price_not_configured", res.Data.Reason)
+	assert.Equal(t, "text", res.Data.QuoteKind)
+	assertEarlyTextQuoteShape(t, recorder.Body.Bytes())
+}
+
+// assertEarlyTextQuoteShape：定价没完成就返回的文本报价只有 quote_kind，5 个定价字段缺省（契约文档 §3.3）。
+func assertEarlyTextQuoteShape(t *testing.T, body []byte) {
+	t.Helper()
+	var raw struct {
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(body, &raw))
+	assert.Equal(t, "text", raw.Data["quote_kind"])
+	for _, field := range []string{"prompt_tokens", "pricing_mode", "includes_output_tokens", "default_max_tokens", "max_tokens_source"} {
+		assert.NotContains(t, raw.Data, field, "定价完成前不输出 %s", field)
+	}
+}
+
+// assertLateTextQuoteShape：定价完成后的文本报价（含余额不足的 insufficient_token_quota）一定带齐 5 个字段。
+func assertLateTextQuoteShape(t *testing.T, body []byte, pricingMode, maxTokensSource string) {
+	t.Helper()
+	var raw struct {
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(body, &raw))
+	assert.Equal(t, "text", raw.Data["quote_kind"])
+	for _, field := range []string{"prompt_tokens", "pricing_mode", "includes_output_tokens", "default_max_tokens", "max_tokens_source"} {
+		assert.Contains(t, raw.Data, field, "定价完成后必须输出 %s", field)
+	}
+	assert.Equal(t, pricingMode, raw.Data["pricing_mode"])
+	assert.Equal(t, maxTokensSource, raw.Data["max_tokens_source"])
 }
 
 // 免费模型不做受限收紧：真实预扣整段跳过，报价不注入输出上限，预扣额为 0。
@@ -629,13 +669,14 @@ func TestQuotePreConsume_TextQuoteLimitFollowsJsonSemantics(t *testing.T) {
 	tail := `,"pad":"` + pad + `"}`
 	const head = `{"user_id":1001,`
 	// bounded 是允许从请求体读进来的最大字节数；为 -1 表示不超限，要读完整个请求。
-	cases := []struct {
+	type limitCase struct {
 		name      string
 		body      string
 		want      int
 		bounded   int64
 		textQuote bool
-	}{
+	}
+	cases := []limitCase{
 		{"普通键超限后接 8 MiB 字段", head + `"text":` + over + tail, http.StatusRequestEntityTooLarge, int64(len(head)+len(`"text":`)) + limit + 1, true},
 		{"转义键 te\\u0078t 超限后接 8 MiB 字段", head + `"te\u0078t":` + over + tail, http.StatusRequestEntityTooLarge, int64(len(head)+len(`"te\u0078t":`)) + limit + 1, true},
 		{"四个字符全部转义的键超限后接 8 MiB 字段", head + `"\u0074\u0065\u0078\u0074":` + over + tail, http.StatusRequestEntityTooLarge, int64(len(head)+len(`"\u0074\u0065\u0078\u0074":`)) + limit + 1, true},
@@ -645,6 +686,20 @@ func TestQuotePreConsume_TextQuoteLimitFollowsJsonSemantics(t *testing.T) {
 		{"形似的未知键 te\\nxt 带 8 MiB 字段，没有 text", head + `"te\nxt":"` + pad + `","model":"` + quoteTextModel + `"}`, http.StatusOK, -1, false},
 		{"嵌套的 text 带 8 MiB 字段", head + `"x":{"text":"` + pad + `"},"text":` + quoteTextWithPadding(4) + `}`, http.StatusOK, -1, true},
 	}
+	// text 之前的非 text 字符串含常规 JSON 转义：扫描器按字符串语义走完转义，仍认得出顶层 text，
+	// 超限时只读到边界附近（Go json.Marshal 把 < > & 写成 \u003c 这类转义，带换行的 header 也常见）。
+	for _, esc := range []string{`\n`, `\t`, `\r`, `\b`, `\f`, `\u003c`, `\/`, `\"`, `\\`, `\ud83d\ude00`} {
+		prefix := head + `"headers":{"X-Note":"a` + esc + `b"},"text":`
+		cases = append(cases, limitCase{"text 之前的 headers 值含 " + esc + " 转义，超限后接 8 MiB 字段", prefix + over + tail, http.StatusRequestEntityTooLarge, int64(len(prefix)) + limit + 1, true})
+	}
+	// 顶层字符串值也在 text 之前带转义；超限的长转义串跨过 32 KiB 块边界。
+	topPrefix := head + `"prompt":"a\nb","text":`
+	cases = append(cases, limitCase{"text 之前的顶层字符串含 \\n 转义，超限后接 8 MiB 字段", topPrefix + over + tail, http.StatusRequestEntityTooLarge, int64(len(topPrefix)) + limit + 1, true})
+	longEscapedPrefix := head + `"headers":{"X-Note":"` + strings.Repeat(`a\u003c`, 8<<10) + `"},"text":`
+	cases = append(cases, limitCase{"text 之前的转义字符串跨 32 KiB 块边界，超限后接 8 MiB 字段", longEscapedPrefix + over + tail, http.StatusRequestEntityTooLarge, int64(len(longEscapedPrefix)) + limit + 1, true})
+	// 不超限且 text 之前含转义串：照常识别为文本报价并读完整个请求。
+	okBody := head + `"headers":{"X-Note":"line1\nline2","X-Tag":"a\u003c\/\"\\b"},"text":` + quoteTextWithPadding(4) + `}`
+	cases = append(cases, limitCase{"text 之前含转义字符串、不超限，仍按文本报价", okBody, http.StatusOK, -1, true})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder, counting := postQuoteCounting(t, tc.body)
@@ -736,28 +791,106 @@ func TestQuotePreConsume_TextQuoteSwitchFieldsAcceptNull(t *testing.T) {
 	assert.Equal(t, 640/2, res.Data.RequiredQuota, "默认不受限，预扣不含输出")
 }
 
+// tiered 表达式的 includes_output_tokens 按真实计价维度判定：受限子 Key 以 C = 输出上限、
+// Len = prompt + 输出上限 求值，引用 c 或 len（含档位条件与未命中的分支）的表达式预扣额会随输出上限变化；
+// 只看 p 的表达式不会，没有输出维度的按次叶子（不引用 c 与 len）也不会。
+func TestQuotePreConsume_TextQuoteTieredIncludesOutputTokensByUsedVars(t *testing.T) {
+	db := setupQuoteControllerTest(t)
+	seedQuoteUser(t, db, quoteTextUserID, int(quoteTextWallet))
+	seedQuoteSubKey(t, db, quoteTextSubKeyID, quoteTextUserID, 10_000_000, true)
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	const (
+		lenModel       = "quote-text-tiered-len"
+		pModel         = "quote-text-tiered-p"
+		cModel         = "quote-text-tiered-c"
+		fixedLenModel  = "quote-text-tiered-fixed-len"
+		fixedOnlyModel = "quote-text-tiered-fixed-only"
+	)
+	// 表达式写进 JSON 配置，内部双引号按 JSON 转义。
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"` + lenModel + `":"tiered_expr","` + pModel + `":"tiered_expr","` + cModel + `":"tiered_expr","` + fixedLenModel + `":"tiered_expr","` + fixedOnlyModel + `":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"` + lenModel + `":"len <= 1000 ? tier(\"short\", p * 2) : tier(\"long\", p * 4)",` +
+			`"` + pModel + `":"tier(\"base\", p * 2)",` +
+			`"` + cModel + `":"tier(\"base\", p * 2 + c * 10)",` +
+			`"` + fixedLenModel + `":"len <= 1000 ? tier(\"short\", fixed(0.01)) : tier(\"long\", fixed(0.02))",` +
+			`"` + fixedOnlyModel + `":"tier(\"request\", fixed(0.01))"}`,
+	}))
+
+	// prompt_tokens 600、分组倍率 1、QuotaPerUnit 500000：p * 2 每 token 1 个内部额度，c * 10 每 token 5 个，
+	// fixed(0.01) 每次 5000 个。
+	cases := []struct {
+		name      string
+		model     string
+		maxTokens int
+		strict    bool
+		required  int
+		includes  bool
+	}{
+		{"len 档位 short：max_tokens 100 落在 short", lenModel, 100, true, 600, true},
+		{"len 档位 long：max_tokens 500 推过档位", lenModel, 500, true, 1200, true},
+		{"非受限：表达式以 C=0 求值，不计输出", lenModel, 500, false, 600, false},
+		{"只看 p、max_tokens 100", pModel, 100, true, 600, false},
+		{"只看 p、max_tokens 500：预扣不随输出上限变化", pModel, 500, true, 600, false},
+		{"引用 c：max_tokens 100", cModel, 100, true, 1100, true},
+		{"按 len 分档的按次价：max_tokens 100 落在 short", fixedLenModel, 100, true, 5000, true},
+		{"按 len 分档的按次价：max_tokens 500 推过档位", fixedLenModel, 500, true, 10000, true},
+		{"按次价叶子、不引用 c 与 len：不计输出", fixedOnlyModel, 100, true, 5000, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			requestTail := ""
+			if tc.strict {
+				requestTail = quoteTextStrictTail
+			}
+			text := `{"model":"` + tc.model + `","prompt_tokens":600,"max_tokens":` + fmt.Sprint(tc.maxTokens) + `}`
+			body := `{"user_id":1001,"text":` + text + requestTail + `}`
+
+			recorder := postQuote(t, body)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			res := decodeQuoteResponse(t, recorder)
+			assert.Equal(t, "ok", res.Data.Reason, res.Data.Message)
+			assert.Equal(t, "tiered_expr", res.Data.PricingMode)
+			assert.Equal(t, tc.required, res.Data.RequiredQuota)
+			require.NotNil(t, res.Data.IncludesOutputTokens)
+			assert.Equal(t, tc.includes, *res.Data.IncludesOutputTokens)
+		})
+	}
+}
+
 // 金额为 0 的付费请求不是免费：真实预扣照样建计费会话并做准入，钱包要正余额、订阅至少预占 1。
-// 只有真实预扣认定的免费模型（FreeModel）才整段跳过准入。
+// 只有真实预扣认定的免费模型（FreeModel）才整段跳过准入。订阅出资的预扣额按 subConsume = max(预扣额, 1) 报。
 func TestQuotePreConsume_TextQuoteZeroAmountPaidModelStillChecksFunding(t *testing.T) {
 	text := `{"model":"` + quoteTextModel + `","messages":[{"role":"user","content":"hello"}]`
 	cases := []struct {
-		name         string
-		wallet       int
-		textTail     string
-		requestTail  string
-		subKeyRemain int
-		subscription int64 // 订阅剩余；小于 0 表示没有订阅
-		wantReason   string
-		wantCanStart bool
-		wantFunding  string
+		name          string
+		wallet        int
+		textTail      string
+		requestTail   string
+		subKeyRemain  int
+		subscription  int64 // 订阅剩余；小于 0 表示没有订阅
+		allowOverflow bool  // 订阅耗尽后是否允许回退钱包
+		wantReason    string
+		wantCanStart  bool
+		wantFunding   string
+		wantRequired  int
 	}{
-		{"非受限、钱包为 0", 0, `}`, ``, 0, -1, "insufficient_user_quota", false, "wallet"},
-		{"非受限、钱包有余额", 5, `}`, ``, 0, -1, "ok", true, "wallet"},
-		{"显式零输出、钱包为 0", 0, `,"max_tokens":0}`, quoteTextStrictTail, 100, -1, "insufficient_user_quota", false, "wallet"},
-		{"显式零输出、钱包有余额", 5, `,"max_tokens":0}`, quoteTextStrictTail, 100, -1, "ok", true, "wallet"},
-		{"订阅剩余为 0，付不起至少要预占的 1", 0, `,"max_tokens":0}`, ``, 0, 0, "insufficient_user_quota", false, "subscription"},
-		{"订阅够但子 Key 余额为 0，走订阅时令牌也要预占 1", 0, `,"max_tokens":0}`, quoteTextStrictTail, 0, 100, "insufficient_token_quota", false, ""},
-		{"订阅与子 Key 都够", 0, `,"max_tokens":0}`, quoteTextStrictTail, 100, 100, "ok", true, "subscription"},
+		{"非受限、钱包为 0", 0, `}`, ``, 0, -1, false, "insufficient_user_quota", false, "wallet", 0},
+		{"非受限、钱包有余额", 5, `}`, ``, 0, -1, false, "ok", true, "wallet", 0},
+		{"显式零输出、钱包为 0", 0, `,"max_tokens":0}`, quoteTextStrictTail, 100, -1, false, "insufficient_user_quota", false, "wallet", 0},
+		{"显式零输出、钱包有余额", 5, `,"max_tokens":0}`, quoteTextStrictTail, 100, -1, false, "ok", true, "wallet", 0},
+		{"订阅剩余为 0，付不起至少要预占的 1", 0, `,"max_tokens":0}`, ``, 0, 0, false, "insufficient_user_quota", false, "subscription", 1},
+		{"订阅够但子 Key 余额为 0，走订阅时令牌也要预占 1", 0, `,"max_tokens":0}`, quoteTextStrictTail, 0, 100, false, "insufficient_token_quota", false, "", 1},
+		{"订阅与子 Key 都够", 0, `,"max_tokens":0}`, quoteTextStrictTail, 100, 100, false, "ok", true, "subscription", 1},
+		// 订阅耗尽、允许钱包溢出：真实路径先试订阅，令牌按至少 1 先预扣；令牌不够报令牌，令牌够才回退钱包。
+		{"订阅耗尽、允许钱包溢出、钱包为 0、子 Key 余额为 0：先报令牌", 0, `,"max_tokens":0}`, quoteTextStrictTail, 0, 0, true, "insufficient_token_quota", false, "", 1},
+		{"订阅耗尽、允许钱包溢出、钱包为 0、子 Key 够：回退钱包不够", 0, `,"max_tokens":0}`, quoteTextStrictTail, 100, 0, true, "insufficient_user_quota", false, "wallet", 0},
+		{"订阅耗尽、允许钱包溢出、钱包有余额、子 Key 够：回退钱包放行，预扣额为 0", 5, `,"max_tokens":0}`, quoteTextStrictTail, 100, 0, true, "ok", true, "wallet", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -768,8 +901,7 @@ func TestQuotePreConsume_TextQuoteZeroAmountPaidModelStillChecksFunding(t *testi
 			withQuoteCountToken(t, false)
 			seedQuoteSubKey(t, db, quoteTextSubKeyID, quoteTextUserID, tc.subKeyRemain, true)
 			if tc.subscription >= 0 {
-				// 不允许钱包溢出的订阅：订阅付不起就是付不起，不回退钱包。
-				require.NoError(t, db.Create(&model.UserSubscription{Id: 3001, UserId: quoteTextUserID, AmountTotal: 100, AmountUsed: 100 - tc.subscription, Status: "active", StartTime: 1, EndTime: 4102444800, AllowWalletOverflow: false}).Error)
+				require.NoError(t, db.Create(&model.UserSubscription{Id: 3001, UserId: quoteTextUserID, AmountTotal: 100, AmountUsed: 100 - tc.subscription, Status: "active", StartTime: 1, EndTime: 4102444800, AllowWalletOverflow: tc.allowOverflow}).Error)
 			}
 
 			// textTail 里带着 text 对象的收尾括号，后面只再补外层对象的那个。
@@ -781,6 +913,7 @@ func TestQuotePreConsume_TextQuoteZeroAmountPaidModelStillChecksFunding(t *testi
 			assert.Equal(t, tc.wantReason, res.Data.Reason, res.Data.Message)
 			assert.Equal(t, tc.wantCanStart, res.Data.CanStart)
 			assert.Equal(t, tc.wantFunding, res.Data.FundingSource)
+			assert.Equal(t, tc.wantRequired, res.Data.RequiredQuota, "订阅出资的预扣额按 subConsume = max(预扣额, 1)")
 			if tc.wantReason == "ok" && tc.wantFunding == "wallet" {
 				assert.Equal(t, "额度充足，可以调用", res.Data.Message, "金额为 0 的付费请求不说自己免费")
 			}
@@ -1040,6 +1173,23 @@ func TestTextQuoteBodyLimiterCountsOnlyTopLevelTextValue(t *testing.T) {
 		{name: "键与冒号之间有空白", body: `{"Text" : "0123456789A"}`, value: 12, exceeded: true},
 		{name: "text 是最后一个成员", body: `{"a":1,"text":"0123456789A"}`, value: 12, exceeded: true},
 		{name: "第二个 text 重新计数", body: `{"text":"0123456","text":"012345678"}`, value: 11, exceeded: true},
+		// text 之前的非 text 字符串（顶层值、嵌套值、嵌套键、顶层转义键）含常规 JSON 转义：
+		// 快速跳过路径不能把转义序列的其余字节跳过去，否则扫描器失步、认不出顶层 text。
+		{name: "text 之前的字符串值含 \\n 转义", body: `{"x":"a\nb","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\t 转义", body: `{"x":"a\tb","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\r 转义", body: `{"x":"a\rb","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\b 转义", body: `{"x":"a\bb","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\f 转义", body: `{"x":"a\fb","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\u003c 转义", body: `{"x":"a\u003cb","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\/ 转义", body: `{"x":"a\/b","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\\" 转义", body: `{"x":"a\"b","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含 \\\\ 转义", body: `{"x":"a\\b","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的字符串值含代理对转义", body: `{"x":"\ud83d\ude00","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的顶层字符串值含转义", body: `{"prompt":"a\nb\u003c","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的嵌套键与嵌套值含转义", body: `{"a":{"k\n1":"v\t2","w\u003c":"x\/y"},"text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的顶层键含转义", body: `{"a\nb":"x","text":"0123456789A"}`, exceeded: true},
+		{name: "text 之前的转义字符串、值在上限内", body: `{"x":"a\nb\u003c\/\"\\","text":"0123456"}`, value: 9},
+		{name: "text 之后的转义字符串不影响计数", body: `{"text":"0123456789A","z":"a\nb"}`, exceeded: true},
 	}
 	chunks := []chunk{{name: "整段读"}, {name: "每次读 1 字节", size: 1, bounded: true}, {name: "每次读 3 字节", size: 3, bounded: true}, {name: "每次读 7 字节", size: 7, bounded: true}}
 

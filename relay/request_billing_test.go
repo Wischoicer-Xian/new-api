@@ -176,13 +176,16 @@ func TestPrepareRequestBillingStrictCapTieredModelStaysWithinBalance(t *testing.
 func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{}))
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{},
+		&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
 	previousRedis, previousBatch := common.RedisEnabled, common.BatchUpdateEnabled
 	common.RedisEnabled, common.BatchUpdateEnabled = false, false
 	previousCountToken := constant.CountToken
 	t.Cleanup(func() {
 		common.RedisEnabled, common.BatchUpdateEnabled = previousRedis, previousBatch
 		constant.CountToken = previousCountToken
+		require.NoError(t, model.PurgeSubscriptionPlanCache())
 	})
 	// 列别名（commonGroupCol 等）正常由 model.InitDB 初始化；报价读用户分组与设置要用到。
 	model.InitCol()
@@ -211,12 +214,14 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 	})
 
 	// 三种计价：比率（输入 2、输出 2×3=6 个内部额度每 token）、按次（0.05 美元 = 25000）、
-	// tiered 表达式（输入 1、输出 5 个内部额度每 token）。
+	// tiered 表达式（输入 1、输出 5 个内部额度每 token）；另一个 tiered 表达式按 len 分档，
+	// 输出上限会改变档位与预扣额。
 	// 表达式写进 JSON 配置，内部双引号按 JSON 转义。
 	const tieredExpr = `tier(\"default\", p * 2 + c * 10)`
+	const tieredLenExpr = `len <= 1000 ? tier(\"short\", p * 2) : tier(\"long\", p * 4)`
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"billing_setting.billing_mode": `{"parity-tiered":"tiered_expr"}`,
-		"billing_setting.billing_expr": `{"parity-tiered":"` + tieredExpr + `"}`,
+		"billing_setting.billing_mode": `{"parity-tiered":"tiered_expr","parity-tiered-len":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"parity-tiered":"` + tieredExpr + `","parity-tiered-len":"` + tieredLenExpr + `"}`,
 	}))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"parity-call":0.05}`))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"parity-ratio":2,"parity-gpt":2,"parity-claude":2,"parity-free":0}`))
@@ -236,6 +241,9 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 	fixed := func(quota int) func(int) int {
 		return func(int) int { return quota }
 	}
+	fixedSub := func(remain int64) func(int) int64 {
+		return func(int) int64 { return remain }
+	}
 	rich, tightened := fixed(1_000_000), over(2001)
 	cases := []struct {
 		name       string
@@ -250,6 +258,13 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 		tokenGroup string
 		freeModel  bool
 		refused    refusal
+		// preference 是用户计费偏好，空表示 wallet_only。subscription 非 nil 时给用户种一张活跃订阅，
+		// 剩余额度按它算；allowOverflow 是订阅耗尽后是否允许回退钱包。
+		preference    string
+		subscription  func(inputBase int) int64
+		allowOverflow bool
+		// walletEmpty 强制保留 0 钱包：默认 0 钱包只留给 refused 为 walletRefused 的用例，其余补成大额。
+		walletEmpty bool
 	}{
 		{name: "ratio/unstrict/with max_tokens", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: rich},
 		{name: "ratio/unstrict/without max_tokens", model: "parity-ratio", countToken: true, remain: rich},
@@ -284,6 +299,29 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 		{name: "tiered/strict/max_tokens tightened", model: "parity-tiered", countToken: false, maxTokens: `,"max_tokens":100000`, strict: true, remain: fixed(7500)},
 		{name: "tiered/strict/default max_tokens tightened", model: "parity-tiered", countToken: false, strict: true, remain: fixed(7500)},
 		{name: "tiered/strict/token estimation on", model: "parity-tiered", countToken: true, maxTokens: `,"max_tokens":100000`, strict: true, remain: over(5000)},
+		// tiered 按 len 分档：输出上限把 Len = prompt + 输出上限 推过档位，预扣额随之上台阶；
+		// 两路的金额与 includes_output_tokens 都要一致。
+		{name: "tiered len/strict/max_tokens in short tier", model: "parity-tiered-len", countToken: true, maxTokens: `,"max_tokens":100`, strict: true, remain: rich},
+		{name: "tiered len/strict/max_tokens crosses tier", model: "parity-tiered-len", countToken: true, maxTokens: `,"max_tokens":500`, strict: true, remain: rich},
+		// 订阅出资：预扣额以真实路径为准。订阅预扣至少 1（subConsume = max(预扣额, 1)），
+		// 金额为 0 的请求真实预扣也是 1，报价的 required_quota 同样是 1。
+		{name: "subscription_first/positive amount/covered", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: rich, preference: "subscription_first", subscription: fixedSub(1_000_000)},
+		{name: "subscription_first/zero amount/covered", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, preference: "subscription_first", subscription: fixedSub(1_000_000)},
+		{name: "subscription_only/positive amount/covered", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: rich, preference: "subscription_only", subscription: fixedSub(1_000_000)},
+		{name: "wallet_first/zero amount/wallet positive", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, wallet: 5, preference: "wallet_first", subscription: fixedSub(1_000_000)},
+		{name: "wallet_first/zero amount/wallet empty, subscription covered", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, preference: "wallet_first", subscription: fixedSub(1_000_000), walletEmpty: true},
+		{name: "subscription_only/subscription empty/token sufficient", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, preference: "subscription_only", subscription: fixedSub(0), refused: walletRefused},
+		{name: "subscription_first/zero amount/subscription empty", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, preference: "subscription_first", subscription: fixedSub(0), refused: walletRefused},
+		// 订阅尝试先预扣令牌，至少 1（金额为 0 也是）；令牌不够时真实路径报令牌，不报订阅额度。
+		{name: "subscription_first/zero amount/subscription empty/token cannot afford 1", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: fixed(0), preference: "subscription_first", subscription: fixedSub(0), refused: tokenRefused, walletEmpty: true},
+		{name: "subscription_first/subscription exhausted/overflow not allowed/token insufficient", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: fixed(0), preference: "subscription_first", subscription: fixedSub(0), refused: tokenRefused},
+		// 订阅耗尽且允许钱包溢出：真实路径先试订阅（令牌按 max(预扣额,1) 预扣），令牌不够先报令牌；
+		// 令牌够了才回退钱包，钱包不够报钱包额度。报价的先后与结果与之对齐。
+		{name: "subscription_first/subscription exhausted/overflow/wallet empty/token insufficient", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: fixed(0), preference: "subscription_first", subscription: fixedSub(0), allowOverflow: true, refused: tokenRefused, walletEmpty: true},
+		{name: "subscription_first/subscription exhausted/overflow/wallet empty/token sufficient", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: rich, preference: "subscription_first", subscription: fixedSub(0), allowOverflow: true, refused: walletRefused},
+		{name: "subscription_first/subscription exhausted/overflow/wallet positive/zero amount/token cannot afford 1", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: fixed(0), wallet: 5, preference: "subscription_first", subscription: fixedSub(0), allowOverflow: true, refused: tokenRefused},
+		{name: "subscription_first/subscription exhausted/overflow/wallet positive/zero amount/token sufficient", model: "parity-ratio", countToken: false, maxTokens: `,"max_tokens":512`, remain: over(1000), wallet: 5, preference: "subscription_first", subscription: fixedSub(0), allowOverflow: true},
+		{name: "subscription_first/subscription exhausted/overflow/wallet insufficient/token insufficient", model: "parity-ratio", countToken: true, maxTokens: `,"max_tokens":512`, remain: fixed(0), wallet: 5, preference: "subscription_first", subscription: fixedSub(0), allowOverflow: true, refused: tokenRefused},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -305,8 +343,12 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 			}
 			remain := tc.remain(inputBase)
 			wallet := tc.wallet
-			if wallet == 0 && tc.refused != walletRefused {
+			if wallet == 0 && !tc.walletEmpty && tc.refused != walletRefused {
 				wallet = 100_000_000
+			}
+			pref := tc.preference
+			if pref == "" {
+				pref = "wallet_only"
 			}
 			quotaSetting.EnableFreeModelPreConsume = !tc.freeModel
 			usingGroup := "default"
@@ -316,11 +358,27 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 			require.NoError(t, database.Create(&model.User{
 				Id: userID, Username: fmt.Sprintf("parity-user-%d", userID), Role: common.RoleCommonUser,
 				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: wallet, AffCode: fmt.Sprintf("AFF%d", userID),
+				Setting: `{"billing_preference":"` + pref + `"}`,
 			}).Error)
 			require.NoError(t, database.Create(&model.Token{
 				Id: tokenID, UserId: userID, Key: fmt.Sprintf("parity-key-%d", tokenID), Status: common.TokenStatusEnabled,
 				ExpiredTime: -1, RemainQuota: remain, StrictQuotaCap: tc.strict, Group: tc.tokenGroup,
 			}).Error)
+			if tc.subscription != nil {
+				const subTotal int64 = 1_000_000
+				planID, subID := 7500+i, 7600+i
+				subRemain := tc.subscription(inputBase)
+				now := model.GetDBTimestamp()
+				require.NoError(t, database.Create(&model.SubscriptionPlan{
+					Id: planID, Title: fmt.Sprintf("parity-plan-%d", planID), DurationUnit: model.SubscriptionDurationDay,
+					DurationValue: 1, TotalAmount: subTotal, QuotaResetPeriod: model.SubscriptionResetNever,
+					AllowWalletOverflow: common.GetPointer(tc.allowOverflow), Enabled: true,
+				}).Error)
+				require.NoError(t, database.Create(&model.UserSubscription{
+					Id: subID, UserId: userID, PlanId: planID, AmountTotal: subTotal, AmountUsed: subTotal - subRemain,
+					StartTime: now - 60, EndTime: now + 3600, Status: "active", AllowWalletOverflow: tc.allowOverflow,
+				}).Error)
+			}
 
 			// 照鉴权与分发中间件写入的上下文键（middleware/auth.go SetupContextForToken、distributor）。
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -335,7 +393,7 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 			c.Set(string(constant.ContextKeyTokenUnlimited), false)
 			c.Set(string(constant.ContextKeyTokenStrictQuotaCap), tc.strict)
 			c.Set("token_quota", remain)
-			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: pref})
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
 
 			request, err := helper.GetAndValidateRequest(c, types.RelayFormatOpenAI)
@@ -381,8 +439,13 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 			assert.Equal(t, "text", quote.QuoteKind)
 			assert.Equal(t, info.GetStrictPromptTokens(), *quote.PromptTokens, "prompt token 数与真实估算一致")
 			assert.Equal(t, info.FinalPreConsumedQuota, quote.RequiredQuota, "预扣额与真实预扣一致")
+			assert.Equal(t, info.BillingSource, quote.FundingSource, "资金来源与真实预扣一致")
 			assert.Equal(t, remain-info.FinalPreConsumedQuota, remainQuota(), "子 Key 实扣等于报价")
-			assert.Equal(t, wallet-info.FinalPreConsumedQuota, userQuota(), "钱包实扣等于报价")
+			wantWallet := wallet
+			if info.BillingSource == service.BillingSourceWallet {
+				wantWallet = wallet - info.FinalPreConsumedQuota
+			}
+			assert.Equal(t, wantWallet, userQuota(), "钱包实扣等于报价")
 			if tc.strict {
 				effective := *quote.DefaultMaxTokens
 				if quote.MaxTokensSource == "request" {
@@ -395,7 +458,7 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 				} else {
 					assert.Equal(t, info.StrictMaxOutputTokens, effective, "受限子 Key 生效的输出上限与真实预扣一致")
 				}
-				assert.Equal(t, tc.model == "parity-tiered", quote.PricingMode == "tiered_expr", "报价报告的计价方式")
+				assert.Equal(t, strings.HasPrefix(tc.model, "parity-tiered"), quote.PricingMode == "tiered_expr", "报价报告的计价方式")
 				assert.Equal(t, tc.model == "parity-call", quote.PricingMode == "per_request", "报价报告的计价方式")
 				// 按次价、显式 0 与免费模型不计输出上限，其余受限用例都计。
 				wantOutput := tc.model != "parity-call" && tc.maxTokens != `,"max_tokens":0` && !tc.freeModel

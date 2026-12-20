@@ -114,7 +114,7 @@
 | Redis 开启、缓存未命中 | 照真实读取路径用数据库快照初始化缓存后再读；批量更新模式下先把已入队、还没落库的增量补进快照 |
 | Redis 开启但读不到（Redis 出错，或元数据变更的围栏期内缓存不写入） | 回 500 `internal_error`，不拿可能已经落后的数据库余额去猜 |
 
-**金额为 0 的付费请求不是免费。** 真实预扣照样建计费会话并做准入：钱包要有正余额，走订阅时订阅至少预占 1（令牌也先预占 1）。报价照常判定，`can_start` 与真实预扣一致。只有真实预扣认定的免费模型（`quota_setting.enable_free_model_pre_consume` 关闭，且模型或分组价格为 0）才整段跳过准入，回「免费模型，可直接调用」。
+**金额为 0 的付费请求不是免费。** 真实预扣照样建计费会话并做准入：钱包要有正余额，走订阅时订阅至少预占 1（令牌也先预占 1）。报价照常判定，`can_start` 与真实预扣一致。订阅出资时真实路径的预扣额是 `subConsume = max(预扣额, 1)`，金额为 0 的请求也预扣 1，报价的 `required_quota` 同样是 1；钱包出资时 `required_quota` 是预扣额本身（金额为 0 时是 0）。只有真实预扣认定的免费模型（`quota_setting.enable_free_model_pre_consume` 关闭，且模型或分组价格为 0）才整段跳过准入，回「免费模型，可直接调用」。
 
 ### 3.3 响应
 
@@ -139,15 +139,15 @@
 }
 ```
 
-前 8 个字段与图片报价相同。后 5 个字段只在文本报价里出现，一定输出（包括 0 和 false）：
+前 8 个字段与图片报价相同。`quote_kind` 在文本报价里一定输出。后 5 个字段（`prompt_tokens`、`pricing_mode`、`includes_output_tokens`、`default_max_tokens`、`max_tokens_source`）在定价完成后输出（包括 0 和 false）：`ok`、`insufficient_user_quota` 与余额不足的 `insufficient_token_quota` 都带齐。还没算出计价方式就返回的文本报价只有 `quote_kind`，不带这 5 个字段：`insufficient_token_quota` 里连输入加一个输出 token 都付不起的路径、`model_price_not_configured`，以及 500 `internal_error`（读用户、读子 Key、估算缺省输出上限等技术失败）。定价完成后才发生的资金判定技术失败（500 `internal_error`）照常带这 5 个字段。
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
 | `quote_kind` | `text` | 便于调用方确认走了新口径 |
 | `prompt_tokens` | 整数 | 参与报价的 prompt token 数，写法 A 是 new-api 的估算结果，写法 B 是调用方给的数 |
 | `pricing_mode` | `per_request` / `ratio` / `tiered_expr` | 模型的计价方式 |
-| `includes_output_tokens` | 布尔 | 预扣额是否计入输出上限。受限子 Key 且计价带输出维度时为 `true` |
-| `default_max_tokens` | 整数 | 这次请求 new-api 会注入的输出上限，不注入为 0 |
+| `includes_output_tokens` | 布尔 | 预扣额是否随输出上限变化。受限子 Key 且计价受输出影响时为 `true`：比率计价且不是按次价、模型倍率大于 0；tiered 表达式以 `C = 输出上限`、`Len = prompt + 输出上限` 求值，引用了 `c` 或 `len`（含档位条件与未命中的分支）时为 `true`，只看 `p` 或按次价叶子（不引用 `c` 与 `len`）时为 `false`。非受限、显式 0、免费模型都是 `false` |
+| `default_max_tokens` | 整数 | 请求没有带输出上限时 new-api 会注入的值（按当时的子 Key 余额与模型默认输出上限算出来，与请求是否带了 `max_tokens` 无关）；不注入（非受限、免费模型、显式 0）时为 0 |
 | `max_tokens_source` | `request` / `model_setting` / `affordable_bound` / `fallback` | 生效的输出上限从哪来，见下 |
 
 `max_tokens_source`：
@@ -166,8 +166,8 @@
 
 | 取值 | HTTP | 含义 | `required_quota` |
 |---|---|---|---|
-| `ok` | 200 | 额度够。金额为 0 的付费请求要求钱包正余额或订阅至少 1；真实路径认定的免费模型也是 `ok` | 预扣额 |
-| `insufficient_user_quota` | 200 | 钱包或订阅不够 | 预扣额 |
+| `ok` | 200 | 额度够。金额为 0 的付费请求要求钱包正余额或订阅至少 1；真实路径认定的免费模型也是 `ok` | 真实路径的预扣额：订阅出资至少 1，钱包出资是预扣额本身 |
+| `insufficient_user_quota` | 200 | 钱包或订阅不够 | 需预扣额，订阅出资至少 1 |
 | `insufficient_token_quota` | 200 | 传了 `sub_key_token_id`，子 Key 余额不够 | 大于 0 表示余额不够这个数（走订阅时至少是 1）；0 表示连输入加一个输出 token 都付不起 |
 | `model_price_not_configured` | 200 | 模型未配计费规则，或计价失败，fail-closed | 0 |
 | `internal_error` | 500 | 读用户、读子 Key 等技术失败；开着 Redis 却读不到子 Key 的权威余额 | 0 |
@@ -176,10 +176,9 @@
 
 钱包和子 Key 都不够时报哪一个，照真实路径的先后：
 
-- 钱包出钱：真实路径先查钱包余额，不够就不预扣令牌。报价同样报 `insufficient_user_quota`。
-- 订阅出钱：真实路径先预扣令牌（至少 1），不够就不预占订阅。报价报 `insufficient_token_quota`。
-
-预扣额为 0 且钱包出钱时，真实路径不碰令牌，子 Key 余额是负的也照常放行，报价一致。
+- 做过订阅尝试的请求（`subscription_only`、有活跃订阅时的 `subscription_first`，以及钱包不够时回退订阅的 `wallet_first`）先预扣令牌，金额至少 1（金额为 0 的请求也是 1）。令牌不够先报 `insufficient_token_quota`，令牌够才看订阅与钱包。
+- 只走钱包的分支（`wallet_only`，或没有活跃订阅时的 `subscription_first`）先查钱包余额，不够就不预扣令牌，报 `insufficient_user_quota`；够了才预扣令牌，预扣额为 0 时不碰令牌，子 Key 余额是负的也照常放行。
+- 订阅耗尽但允许钱包溢出（`allow_wallet_overflow`）时，真实路径先试订阅（令牌按至少 1 预扣过），再回退钱包。令牌不够仍报 `insufficient_token_quota`；令牌够时钱包不够报 `insufficient_user_quota`，钱包够就按钱包出资报价，`required_quota` 是预扣额本身（金额为 0 时是 0）。
 
 ## 4. 请求体上限
 
@@ -198,6 +197,7 @@
 
 - 顶层键按解码规则还原，转义与 `\uXXXX` 都算，键名不分大小写，与解码器一致。`"te\u0078t"` 与 `"text"` 同样触发上限，`"te\nxt"` 这类形似的未知键不触发。
 - 值到哪里为止按形状定：字符串到收尾引号，对象与数组到让深度回去的收尾括号，数字与字面量到分隔符或空白。值前后的空白不计入。
+- 字符串里的转义按 JSON 语义完整走过：`\"`、`\\`、`\n`、`\t`、`\uXXXX` 与代理对。`text` 之前的非 `text` 字符串（键或值）带转义，不影响顶层 `text` 的识别，也不影响超限时停在哪里。
 - 读到顶层 `text` 成员后只放行 512 KiB，超出立刻回 413。只读到超限的那个字节为止，不预读它后面的内容；单次底层读取不超过 32 KiB。
 
 解码之后还有一次精确校验（`len(text) > 512 KiB` 同样回 413），以它为准。
@@ -258,11 +258,13 @@
 | `TestQuotePreConsume_TextQuoteCountsPromptTokensItselfAndSkipsOutput` | 同上 | prompt token 由 new-api 数；非受限不含输出 |
 | `TestQuotePreConsume_TextQuoteSelectsTokenizerByModel` | 同上 | 分词器按模型选，与真实预扣一致 |
 | `TestQuotePreConsume_TextQuoteStrictSubKeyPricesOutputWithinBalance` 等四条 | 同上 | 受限收紧与注入的四种来源（C33）、按次计价、回退写法、估算开关关闭 |
-| `TestQuotePreConsume_TextQuoteZeroAmountPaidModelStillChecksFunding` | 同上 | 金额为 0 的付费请求照样判资金；只有真实路径认定的免费模型才放行 |
+| `TestQuotePreConsume_TextQuoteStrictSubKeyBelowInputCostIsInsufficient` | 同上 | 受限子 Key 付不起输入加一个输出 token；定价未完成就返回的文本报价只有 `quote_kind`，5 个定价字段缺省（与 `model_price_not_configured` 一起） |
+| `TestQuotePreConsume_TextQuoteTieredIncludesOutputTokensByUsedVars` | 同上 | tiered 的 `includes_output_tokens` 按表达式引用的变量判定：`len` 分档、`c`、按次叶子、只看 `p`、非受限 |
+| `TestQuotePreConsume_TextQuoteZeroAmountPaidModelStillChecksFunding` | 同上 | 金额为 0 的付费请求照样判资金；只有真实路径认定的免费模型才放行；订阅出资的预扣额至少 1；订阅溢出回退钱包时令牌与钱包的先后 |
 | `TestQuotePreConsume_TextQuoteSubKeyBalanceFollowsAuthoritativeCache` 等四条 | 同上 | 子 Key 余额以鉴权与预占使用的权威来源为准：批量更新未落库、冷缓存水合、未落库增量、Redis 不可用时技术失败、令牌分组与 `auto` |
 | `TestQuotePreConsume_TextQuoteHasNoSideEffects` | 同上 | 报价不产生资金与额度副作用（C54） |
-| `TestQuotePreConsume_TextQuoteLimitFollowsJsonSemantics` 等两条 | 同上 | 512 KiB 上限按 JSON 语义扫描，转义键、值后空白、形似键、大尾字段，每个用例断言实际读取的字节数 |
+| `TestQuotePreConsume_TextQuoteLimitFollowsJsonSemantics` 等两条 | 同上 | 512 KiB 上限按 JSON 语义扫描：转义键、值后空白、形似键、大尾字段，以及 `text` 之前含 `\n`、`\t`、`\u003c`、`\/`、`\"`、`\\` 等转义的非 `text` 字符串（含跨 32 KiB 块边界），每个用例断言实际读取的字节数 |
 | `TestQuotePreConsume_TextQuoteInvalidInputReturnsBadRequest`、`TestQuotePreConsume_TextQuoteSwitchFieldsAcceptNull` | 同上 | 非法入参与开关字段类型错误回 400；开关字段写 `null` 取默认值 |
-| `TestTextQuoteBodyLimiter*` 等三条 | 同上 | 扫描器只数顶层 `text` 的值、按块读取、读到上限多一个字节就停 |
-| `TestPrepareRequestBillingMatchesTextQuote` | `relay/request_billing_test.go` | 防漂移：真实预扣与报价的预扣额、prompt token、输出上限、放行与拒绝逐项相等；钱包与子 Key 同时不够时报同一个码 |
+| `TestTextQuoteBodyLimiter*` 等三条 | 同上 | 扫描器只数顶层 `text` 的值、按块读取、读到上限多一个字节就停；`text` 之前的非 `text` 字符串带各类转义时照常推进状态 |
+| `TestPrepareRequestBillingMatchesTextQuote` | `relay/request_billing_test.go` | 防漂移：真实预扣与报价的预扣额、资金来源、prompt token、输出上限、放行与拒绝逐项相等；钱包与子 Key 同时不够时报同一个码；订阅出资（含金额为 0 至少预扣 1）与订阅溢出回退钱包的先后；tiered `len` 分档 |
 | `TestPrepareRequestBillingMatchesTextQuoteWhenTokenBalanceIsNotFlushed` | 同上 | 批量更新未落库时，报价与真实预扣的放行和拒绝一致 |
