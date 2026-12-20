@@ -178,6 +178,7 @@ stateDiagram-v2
 | 批量失败（上游任务 ID 为空、渠道信息读取失败） | 批量更新之前 | 原先既不退款也不记日志；现在建行并走同一条收尾 |
 | 提交即终态 | 与任务行同一事务 | 没有终态 CAS；提交请求结算完置 `applied`，结算失败直接转人工。回执的预扣额取补扣之后、结算之前的预占额 |
 CAS 赢家：算出方案 → 写入台账（仍是 `pending`）→ 置 `applying` → 调用既有资金函数 → 置 `applied`。
+执行前核对 `tasks.quota` 仍等于方案记下的预扣额；不相等说明有别的路径动过这笔钱，不执行，转人工（`plan_quota_mismatch`）。
 资金动作只经 `RecalculateTaskQuota` / `RefundTaskQuota` / `settleStrictTaskTokenQuota`，它们的内部实现没有改动。
 
 ### 4.4 失败分流
@@ -256,6 +257,7 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行。只查台账�
 | `retries_exhausted` | 没动钱（每次都倒在第一步） | 钱包 / 订阅 / hold 为什么连续报错；修复后可回到扫描 |
 | `funds_moved_writeback_incomplete`、`hold_release_incomplete` | 钱已动，回写没完成 | 对照用户额度流水与该任务的日志，确认实际结果，必要时人工补齐 |
 | `applying_stuck`、`submit_settlement_unfinished`、`usage_result_lost`、`rollback_window_unverified`、`plan_unreadable`、`task_missing` | 不确定 | 对照用户额度流水、hold 记录、任务日志判断资金动没动、动了多少 |
+| `plan_quota_mismatch` | 不确定 | 执行方案前发现 `tasks.quota` 与方案记下的预扣额不一致：有别的路径动过这笔钱。确认实际结果 |
 
 ### 7.3 处置
 

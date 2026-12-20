@@ -302,14 +302,19 @@ func TestTrackedTerminalSettlement_MatchesUntrackedOutcome(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios)) })
 
 	cases := []struct {
-		name    string
-		status  model.TaskStatus
-		strict  bool
-		perCall bool
-		tiered  *billingexpr.BillingSnapshot
-		adjust  int
-		tokens  int
-		usage   map[string]any
+		name       string
+		status     model.TaskStatus
+		strict     bool
+		perCall    bool
+		tiered     *billingexpr.BillingSnapshot
+		adjust     int
+		tokens     int
+		completion int
+		usage      map[string]any
+		// model 为空时用夹具默认的 test-model（配了倍率）；否则两条路径都换用这个没有倍率的模型。
+		model       string
+		userGroup   bool               // 任务行不记分组，倍率取用户所在分组
+		otherRatios map[string]float64 // 计费上下文带其它倍率（时长、折扣）
 	}{
 		{name: "tiered success recomputes", status: model.TaskStatusSuccess, tiered: tieredSnapshotOf(settleTieredExpression, map[string]any{"seconds": float64(5), "clips": float64(2)}), usage: map[string]any{"seconds": float64(8)}},
 		{name: "tiered expression error keeps the reserve", status: model.TaskStatusSuccess, tiered: tieredSnapshotOf(`tier("broken",`, nil)},
@@ -319,6 +324,9 @@ func TestTrackedTerminalSettlement_MatchesUntrackedOutcome(t *testing.T) {
 		{name: "strict adaptor adjustment below the reserve", status: model.TaskStatusSuccess, strict: true, adjust: 30},
 		{name: "adaptor adjustment above the reserve", status: model.TaskStatusSuccess, adjust: 80},
 		{name: "token recalculation", status: model.TaskStatusSuccess, tokens: 80},
+		{name: "token recalculation from completion tokens alone", status: model.TaskStatusSuccess, completion: 80},
+		{name: "token recalculation is skipped when the model has no ratio", status: model.TaskStatusSuccess, tokens: 80, model: "unpriced-model"},
+		{name: "token recalculation with the user's group and other ratios", status: model.TaskStatusSuccess, tokens: 80, userGroup: true, otherRatios: map[string]float64{"seconds": 2}},
 		{name: "no adjustment", status: model.TaskStatusSuccess},
 		{name: "failure refunds", status: model.TaskStatusFailure},
 		{name: "failure with adaptor adjustment", status: model.TaskStatusFailure, adjust: 20},
@@ -337,9 +345,16 @@ func TestTrackedTerminalSettlement_MatchesUntrackedOutcome(t *testing.T) {
 				task.Status, task.FailReason = tc.status, "upstream failed"
 				task.PrivateData.BillingContext.PerCallBilling = tc.perCall
 				task.PrivateData.BillingContext.TieredSnapshot = tc.tiered
+				if tc.model != "" {
+					task.Properties.OriginModelName, task.PrivateData.BillingContext.OriginModelName = tc.model, tc.model
+				}
+				if tc.userGroup {
+					task.Group = ""
+				}
+				task.PrivateData.BillingContext.OtherRatios = tc.otherRatios
 				return acct, task
 			}
-			result := &relaycommon.TaskInfo{Status: string(tc.status), UsageFacts: tc.usage, TotalTokens: tc.tokens}
+			result := &relaycommon.TaskInfo{Status: string(tc.status), UsageFacts: tc.usage, TotalTokens: tc.tokens, CompletionTokens: tc.completion}
 			adaptor := &mockAdaptor{adjustReturn: tc.adjust}
 
 			legacyAcct, legacyTask := build(false, 100+i)
@@ -596,6 +611,30 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.True(t, taskReceiptOf(t, task).Settlement.Final)
 	})
 
+	t.Run("per call hold cannot be read back", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 410, 10_000, true)
+		task := acct.task(t, "task_hold_unreadable", model.TaskStatusSuccess, 80, true, true)
+		task.PrivateData.BillingContext.PerCallBilling = true
+		require.NoError(t, model.DB.Save(task).Error)
+		acct.hold(t, task, common.GetTimestamp())
+		// 读 hold 报错：释放是否发生无从核实。不重试，转人工。
+		var failing int32 = 1
+		require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register("test:task_terminal_hold_read_failure", func(tx *gorm.DB) {
+			if atomic.LoadInt32(&failing) == 1 && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "token_quota_holds" {
+				tx.AddError(errors.New("injected hold read failure"))
+			}
+		}))
+		t.Cleanup(func() { _ = model.DB.Callback().Query().Remove("test:task_terminal_hold_read_failure") })
+
+		SettleTrackedTerminalTask(context.Background(), &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+		atomic.StoreInt32(&failing, 0)
+
+		assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+		assert.Equal(t, model.TaskTerminalReasonHoldReleaseIncomplete, taskReceiptOf(t, task).Settlement.Reason)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "a per call success moves no funds")
+	})
+
 	t.Run("a deferred plan is executed by the next sweep exactly once", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		failure := injectTableWriteFailure(t, "update", "users", "quota")
@@ -723,6 +762,15 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		fresh := taskReceiptOf(t, task)
 		assert.Equal(t, ReceiptStatePending, fresh.Settlement.State)
 		assert.False(t, fresh.Settlement.Final)
+
+		// 超过宽限期：不等扫描动手，回执就已经把它读成待人工核对。
+		past := common.GetTimestamp() - taskTerminalApplyingGraceSeconds - 1
+		require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("updated_at", past).Error)
+		stuck := taskReceiptOf(t, task)
+		assert.Equal(t, ReceiptStateManualReview, stuck.Settlement.State)
+		assert.True(t, stuck.Settlement.NeedsReview)
+		assert.Equal(t, model.TaskTerminalReasonApplyingStuck, stuck.Settlement.Reason)
+		assert.False(t, stuck.Settlement.Final)
 	})
 
 	t.Run("F10 rollback window books a refunded task without moving money", func(t *testing.T) {
@@ -878,6 +926,102 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
 	})
 
+	t.Run("a fresh submit stage row is skipped until the grace period passes", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 513, 10_000, false)
+		task := acct.task(t, "task_submit_fresh", model.TaskStatusFailure, 0, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 0)
+		require.NoError(t, err)
+		plan := newTrackedTerminalPlan(task)
+		plan.Phase = model.TaskTerminalPhaseSubmit
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+		require.NoError(t, err)
+		require.True(t, written)
+		// 过了「留给轮询协程」的 30 秒，还没到提交阶段的 120 秒宽限期。
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Skipped, "the submit request may still be settling it")
+		assert.Equal(t, model.BillingStatePending, terminalLedgerOf(t, task).State)
+		assert.Equal(t, ReceiptStatePending, taskReceiptOf(t, task).Settlement.State)
+		assert.Equal(t, ledger.ID, terminalLedgerOf(t, task).ID)
+	})
+
+	t.Run("a plan that cannot be decoded goes to review without touching money", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 514, 10_000, false)
+		task := acct.task(t, "task_plan_unreadable", model.TaskStatusFailure, quota, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, quota)
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", []byte("{not json")).Error)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		assert.Equal(t, model.TaskTerminalReasonPlanUnreadable, taskReceiptOf(t, task).Settlement.Reason)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+	})
+
+	t.Run("F10 rollback window trusts a full refund log even when the task quota was not cleared", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 515, 10_000, false)
+		// 旧版本退了钱，但 tasks.quota 的回写没有落库：额度看起来还留着。不能再退一次。
+		task := acct.task(t, "task_f10_refund_log", model.TaskStatusFailure, quota, false, false)
+		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
+		require.NoError(t, err)
+		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+			UserId: acct.userID, LogType: model.LogTypeRefund, ModelName: "test-model", Quota: quota,
+			Other: func() *model.LogOther {
+				other := model.NewLogOther()
+				other.SetPublic("task_id", task.TaskID)
+				return other
+			}(),
+			RequestId: task.PrivateData.SubmitRequestId, BillingStage: common.WischoicerStageRefund,
+		})
+		start := common.GetTimestamp()
+		ageLedger(t, terminalLedgerOf(t, task).ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Reconciled, "booked, not refunded again")
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		receipt := taskReceiptOf(t, task)
+		assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Equal(t, quota, quotaValue(receipt.Settlement.RefundQuota))
+	})
+
+	t.Run("a difference refund log is not evidence of a full refund", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 516, 10_000, false)
+		// 失败任务只退过差额：预扣还在，标记已丢。既不能当作已退，也不能凭台账就再退。
+		task := acct.task(t, "task_f10_difference", model.TaskStatusFailure, quota, false, false)
+		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
+		require.NoError(t, err)
+		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+			UserId: acct.userID, LogType: model.LogTypeRefund, ModelName: "test-model", Quota: 10,
+			Other: func() *model.LogOther {
+				other := model.NewLogOther()
+				other.SetPublic("task_id", task.TaskID)
+				other.SetPublic("actual_quota", quota)
+				return other
+			}(),
+			RequestId: task.PrivateData.SubmitRequestId, BillingStage: common.WischoicerStageRefund,
+		})
+		start := common.GetTimestamp()
+		ageLedger(t, terminalLedgerOf(t, task).ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		assert.Equal(t, model.TaskTerminalReasonRollbackUnverified, taskReceiptOf(t, task).Settlement.Reason)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+	})
+
 	t.Run("a row younger than the settle grace is left to its poller", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		acct := newSettleAccount(t, 512, 10_000, false)
@@ -891,7 +1035,8 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 	})
 }
 
-// 两个 master 节点同时扫到同一行：认领是 state=pending 上的 CAS，只有一个赢，资金只动一次。
+// 两个 master 节点同时拿到同一行：写入方案与认领都是 state=pending 上的 CAS，
+// 只有一个赢并动钱，其余读到行已离开 pending 后跳过（不报错、不重复动钱）。
 func TestTaskSettlementSweep_TwoMastersMoveMoneyOnce(t *testing.T) {
 	resetTaskTerminalSettlement(t)
 	acct := newSettleAccount(t, 520, 10_000, false)
@@ -901,31 +1046,41 @@ func TestTaskSettlementSweep_TwoMastersMoveMoneyOnce(t *testing.T) {
 	start := common.GetTimestamp()
 	ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
 
+	// 每个 master 手里是同一行、同一个时刻：同时处理，不靠时序碰运气。
 	const masters = 8
-	// 每个 master 报告自己结算、转人工或出错的行数之和。
-	results := make(chan int, masters)
+	outcomes := make(chan sweepOutcome, masters)
 	started := make(chan struct{})
 	var wg sync.WaitGroup
 	for range masters {
 		wg.Go(func() {
 			<-started
-			summary, err := RunTaskSettlementSweepOnce(context.Background(), start)
-			assert.NoError(t, err)
-			results <- summary.Applied + summary.SentToReview + summary.Reconciled + summary.Failed
+			outcomes <- sweepTaskTerminalLedger(context.Background(), ledger, start)
 		})
 	}
 	close(started)
 	wg.Wait()
-	close(results)
-	settled := 0
-	for count := range results {
-		settled += count
+	close(outcomes)
+
+	applied := 0
+	for outcome := range outcomes {
+		switch outcome {
+		case sweepOutcomeApplied:
+			applied++
+		case sweepOutcomeSkipped:
+		default:
+			t.Errorf("a master that lost the row must skip it, got outcome %d", outcome)
+		}
 	}
 
-	assert.Equal(t, 1, settled, "exactly one master settled the row")
+	assert.Equal(t, 1, applied, "exactly one master settled the row")
 	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
 	assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, task).State)
 	assert.Equal(t, int64(1), countLogs(t), "one refund log")
+	// 整轮扫描（先列出、后处理）再跑一次也不会再动钱。
+	again, err := RunTaskSettlementSweepOnce(context.Background(), start+60)
+	require.NoError(t, err)
+	assert.Zero(t, again.Applied+again.SentToReview)
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
 }
 
 // F4 / F5：对同一任务并发到达终态两次，只有一个赢家动钱，台账只有一行。
@@ -1060,6 +1215,8 @@ func TestFailTasksByBulkUpdate_SettlesTrackedTasksAndLeavesLegacyTasks(t *testin
 	resetTaskTerminalSettlement(t)
 	acct := newSettleAccount(t, 540, 10_000, false)
 	tracked := acct.task(t, "task_bulk_tracked", model.TaskStatusInProgress, 50, true, false)
+	// 批量失败的任务还没有拿到过轮询结果，没有 fail reason。
+	tracked.FailReason = ""
 	legacy := acct.task(t, "task_bulk_legacy", model.TaskStatusInProgress, 50, false, false)
 	failed, err := failTasksByBulkUpdate(context.Background(), []*model.Task{tracked, legacy},
 		map[string]any{"fail_reason": "channel unavailable", "status": "FAILURE", "progress": "100%"})
@@ -1072,7 +1229,9 @@ func TestFailTasksByBulkUpdate_SettlesTrackedTasksAndLeavesLegacyTasks(t *testin
 	receipt := taskReceiptOf(t, tracked)
 	assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
 	assert.True(t, receipt.Settlement.Final)
-	assert.Equal(t, int64(1), countLogs(t), "one refund log for the tracked task")
+	refundLogs := taskBillingLogs(t, tracked)
+	require.Len(t, refundLogs, 1)
+	assert.Equal(t, taskTerminalBulkFailRefundReason, logOtherMap(refundLogs[0])["reason"], "the refund log says why")
 	// 存量任务：保持现状（不退款、无日志），回执如实显示未结清。
 	var reloaded model.Task
 	require.NoError(t, model.DB.Where("id = ?", legacy.ID).First(&reloaded).Error)
@@ -1401,4 +1560,69 @@ func TestTaskSettlementSweep_ReviewDigestAlert(t *testing.T) {
 	assert.Equal(t, 1, bytes.Count(alerts.Bytes(), []byte("task_settlement_review_pending:")), "no repeat inside the digest interval")
 	require.NoError(t, alertPendingTaskTerminalReviews(start+taskTerminalReviewDigestSeconds))
 	assert.Equal(t, 2, bytes.Count(alerts.Bytes(), []byte("task_settlement_review_pending:")), "repeat after the digest interval")
+}
+
+// 方案一经写入就以它为准。执行前任务行上的额度已经和方案记下的预扣额不同，说明有别的路径
+// 动过这笔钱：不凭方案动钱，转人工核对。
+func TestTrackedTerminalSettlement_PlanIsNotExecutedWhenTheTaskQuotaChanged(t *testing.T) {
+	resetTaskTerminalSettlement(t)
+	alerts := captureSysErrors(t)
+	failure := injectTableWriteFailure(t, "update", "users", "quota")
+	acct := newSettleAccount(t, 581, 10_000, false)
+	task := acct.task(t, "task_plan_quota_changed", model.TaskStatusFailure, 50, true, false)
+	SettleTrackedTerminalFailure(context.Background(), task, "upstream failed")
+	ledger := terminalLedgerOf(t, task)
+	require.Equal(t, model.BillingStatePending, ledger.State)
+
+	// 第一次资金步骤报错之后，任务行上的额度被别的路径改了（人工，或回滚窗口里的旧版本）。
+	// 再次到达的终态回调沿用台账里的方案，不改写它；执行前发现额度对不上，转人工。
+	failure.disable()
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).Update("quota", 70).Error)
+	var reloaded model.Task
+	require.NoError(t, model.DB.Omit("data").First(&reloaded, task.ID).Error)
+	SettleTrackedTerminalFailure(context.Background(), &reloaded, "a different reason")
+
+	assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+	start := common.GetTimestamp()
+	ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1, start-1)
+
+	summary, err := RunTaskSettlementSweepOnce(context.Background(), start)
+	require.NoError(t, err)
+	assert.Zero(t, summary.SentToReview, "the row is already in review")
+	assert.Zero(t, summary.Applied)
+	assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+	assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "no money moves on the strength of a plan that no longer describes the task")
+	receipt := taskReceiptOf(t, &reloaded)
+	assert.Equal(t, model.TaskTerminalReasonPlanQuotaMismatch, receipt.Settlement.Reason)
+	assert.False(t, receipt.Settlement.Final)
+	assert.Contains(t, alerts.String(), "task_settlement_manual_review:")
+	assert.Zero(t, countLogs(t))
+}
+
+// 钱已经动完，台账却没能置 applied：行停在 applying，宽限期之后转人工，扫描不会再动一次钱。
+func TestTrackedTerminalSettlement_LedgerFinishFailureIsNotReplayed(t *testing.T) {
+	resetTaskTerminalSettlement(t)
+	alerts := captureSysErrors(t)
+	// 只让「置 applied」这一次更新失败：它恰好写 state、billing_snapshot、last_error、updated_at 四列。
+	failure := injectTableWriteFailure(t, "update", "task_billing_ledgers", "state", "billing_snapshot", "last_error", "updated_at")
+	acct := newSettleAccount(t, 582, 10_000, false)
+	task := acct.task(t, "task_ledger_finish", model.TaskStatusFailure, 50, true, false)
+	SettleTrackedTerminalFailure(context.Background(), task, "upstream failed")
+
+	assert.Equal(t, int32(1), atomic.LoadInt32(&failure.hits), "the finish was attempted")
+	assert.Equal(t, model.BillingStateApplying, terminalLedgerOf(t, task).State)
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the refund happened once")
+	fresh := taskReceiptOf(t, task)
+	assert.Equal(t, ReceiptStatePending, fresh.Settlement.State, "inside the grace period the row only reads as not final")
+	assert.False(t, fresh.Settlement.Final)
+
+	failure.disable()
+	stuck, err := RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp()+taskTerminalApplyingGraceSeconds+1)
+	require.NoError(t, err)
+	assert.Equal(t, 1, stuck.StaleApplying)
+	assert.Equal(t, 1, stuck.SentToReview)
+	assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the sweep never repeats the refund")
+	assert.Equal(t, model.TaskTerminalReasonApplyingStuck, taskReceiptOf(t, task).Settlement.Reason)
+	assert.Contains(t, alerts.String(), "task_settlement_manual_review:")
 }

@@ -149,6 +149,13 @@ func settleTrackedTerminalWithPlan(ctx context.Context, task *model.Task, plan *
 // a compare-and-set on state=pending, so of two pollers or two master nodes
 // acting on the same row only the one whose update matches executes.
 func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, task *model.Task, appliedBy string) taskTerminalOutcome {
+	if task.Quota != plan.PreQuota {
+		// 方案是按写入时的预扣额算的。任务行上的额度已经不同，说明有别的路径动过这笔钱：
+		// 不凭方案动钱，转人工核对。
+		sendTaskTerminalToReview(ctx, ledger, plan, task, model.TaskTerminalReasonPlanQuotaMismatch,
+			fmt.Sprintf("task quota is %d, the plan was decided for %d", task.Quota, plan.PreQuota), model.BillingStatePending)
+		return taskTerminalNeedsReview
+	}
 	now := common.GetTimestamp()
 	claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, now)
 	if err != nil {
@@ -175,7 +182,7 @@ func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedge
 	case taskTerminalRetryable:
 		attempts := ledger.AttemptCount + 1
 		if attempts >= taskTerminalMaxAttempts {
-			sendTaskTerminalToReview(ctx, ledger, plan, task, model.TaskTerminalReasonRetriesExhausted, detail)
+			sendTaskTerminalToReview(ctx, ledger, plan, task, model.TaskTerminalReasonRetriesExhausted, detail, model.BillingStateApplying)
 			return taskTerminalNeedsReview
 		}
 		next := common.GetTimestamp() + taskTerminalRetryBackoff(attempts)
@@ -187,7 +194,7 @@ func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedge
 			task.TaskID, attempts, taskTerminalMaxAttempts, next, ledger.ID, detail))
 		return taskTerminalRetryable
 	default:
-		sendTaskTerminalToReview(ctx, ledger, plan, task, reason, detail)
+		sendTaskTerminalToReview(ctx, ledger, plan, task, reason, detail, model.BillingStateApplying)
 		return taskTerminalNeedsReview
 	}
 }
@@ -199,12 +206,12 @@ func taskTerminalRetryBackoff(attempt int) int64 {
 	return min(backoff, 600)
 }
 
-func sendTaskTerminalToReview(ctx context.Context, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, task *model.Task, reason, detail string) {
+func sendTaskTerminalToReview(ctx context.Context, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, task *model.Task, reason, detail, fromState string) {
 	message := reason
 	if detail != "" {
 		message = reason + ": " + detail
 	}
-	sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{model.BillingStateApplying}, plan, common.GetTimestamp())
+	sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{fromState}, plan, common.GetTimestamp())
 	if err != nil || !sent {
 		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d could not be sent to manual review: %v", task.TaskID, ledger.ID, err))
 		return

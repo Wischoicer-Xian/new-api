@@ -54,6 +54,7 @@ const (
 	TaskTerminalReasonSubmitUnfinished       = "submit_settlement_unfinished"
 	TaskTerminalReasonTaskMissing            = "task_missing"
 	TaskTerminalReasonPlanUnreadable         = "plan_unreadable"
+	TaskTerminalReasonPlanQuotaMismatch      = "plan_quota_mismatch"
 )
 
 // AppliedBy records which path completed the plan.
