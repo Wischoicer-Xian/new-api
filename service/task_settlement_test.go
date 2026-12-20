@@ -2307,7 +2307,7 @@ func TestTrackedTerminalSettlement_FundingMarkerGuardsReplay(t *testing.T) {
 			if atomic.AddInt32(&marks, 1) != 2 {
 				return
 			}
-			tx.AddError(errors.New("injected funding mark failure"))
+			_ = tx.AddError(errors.New("injected funding mark failure"))
 		}))
 		t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
 		SettleTrackedTerminalFailure(ctx, task, "upstream failed")
@@ -2361,7 +2361,7 @@ func TestTrackedTerminalSettlement_LateFundingAfterSupersedeIsAlerted(t *testing
 		// 1) 超期扫描：applying（attempt 1）→ manual_review。
 		if err := tx.Exec("UPDATE task_billing_ledgers SET state = ?, last_error = ?, next_run_at = 0, updated_at = ? WHERE id = ? AND state = ? AND attempt_count = 1",
 			model.BillingStateManualReview, model.TaskTerminalReasonApplyingStuck, now, ledger.ID, model.BillingStateApplying).Error; err != nil {
-			tx.AddError(err)
+			_ = tx.AddError(err)
 			return
 		}
 		// 2) 操作者没对照到这笔（它还没落）就 funds_handled 收口。
@@ -2369,12 +2369,12 @@ func TestTrackedTerminalSettlement_LateFundingAfterSupersedeIsAlerted(t *testing
 		closure.AppliedBy, closure.NetQuota, closure.ReviewReason = model.TaskTerminalAppliedByManual, 50, ""
 		snapshot, err := closure.JSON()
 		if err != nil {
-			tx.AddError(err)
+			_ = tx.AddError(err)
 			return
 		}
 		if err := tx.Exec("UPDATE task_billing_ledgers SET state = ?, billing_snapshot = ?, last_error = '', next_run_at = 0, updated_at = ? WHERE id = ? AND state = ?",
 			model.BillingStateApplied, json.RawMessage(snapshot), now, ledger.ID, model.BillingStateManualReview).Error; err != nil {
-			tx.AddError(err)
+			_ = tx.AddError(err)
 		}
 	}))
 	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })

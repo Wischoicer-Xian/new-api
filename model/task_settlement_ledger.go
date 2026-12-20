@@ -579,7 +579,8 @@ func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, netQuota i
 	switch decision {
 	case TaskTerminalReviewDecisionFundsHandled:
 		// 待处理的行；applied 却快照损坏的行不在待处理列表里，只能这样收口。
-		if ledger.State != BillingStateManualReview && !(ledger.State == BillingStateApplied && unreadable) {
+		resolvable := ledger.State == BillingStateManualReview || ledger.State == BillingStateApplied && unreadable
+		if !resolvable {
 			return false, nil
 		}
 		plan.AppliedBy = TaskTerminalAppliedByManual
