@@ -346,6 +346,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	other := taskBillingOther(task)
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("reason", reason)
+	// refund 日志带上提交时的请求 ID：按 logs.request_id 索引能查到一个任务的全部日志。
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
 		UserId:       task.UserId,
 		LogType:      model.LogTypeRefund,
@@ -356,6 +357,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		TokenId:      task.PrivateData.TokenId,
 		Group:        task.Group,
 		Other:        other,
+		RequestId:    task.PrivateData.SubmitRequestId,
 		BillingStage: common.WischoicerStageRefund,
 	})
 
@@ -444,6 +446,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	for _, clamp := range clamps {
 		attachQuotaSaturationToOther(other, clamp)
 	}
+	// settle / refund 日志带上提交时的请求 ID：按 logs.request_id 索引能查到一个任务的全部日志。
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
 		UserId:       task.UserId,
 		LogType:      logType,
@@ -455,6 +458,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		Group:        task.Group,
 		Other:        other,
 		NodeName:     task.PrivateData.NodeName,
+		RequestId:    task.PrivateData.SubmitRequestId,
 		BillingStage: billingStage,
 	})
 }

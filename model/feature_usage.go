@@ -39,6 +39,9 @@ type featureUsageRow struct {
 	// SnapRequestID / SnapUpstreamID 为 settle/refund 日志从 submit 快照复用的链路 ID。
 	SnapRequestID  string
 	SnapUpstreamID string
+	// TaskID is other.task_id, the new-api public task id every async submit /
+	// settle / refund log carries. Empty for request-stage logs.
+	TaskID string
 }
 
 // featureUsageCostRMB 按 RFC 口径 quota / 500000（= common.QuotaPerUnit）换算 RMB。
@@ -100,6 +103,7 @@ func loadSelfAttributedLogs(userId int, startTimestamp, endTimestamp int64) ([]f
 			ProviderTaskID: common.WischoicerMapString(otherMap, "provider_task_id"),
 			SnapRequestID:  common.WischoicerMapString(w, "request_id"),
 			SnapUpstreamID: common.WischoicerMapString(w, "upstream_request_id"),
+			TaskID:         common.WischoicerMapString(otherMap, "task_id"),
 		})
 	}
 	return rows, nil
@@ -400,6 +404,11 @@ type FeatureUsageDetailItem struct {
 	RequestID         *string `json:"-"`
 	UpstreamRequestID *string `json:"-"`
 	ProviderTaskID    *string `json:"provider_task_id"`
+	// LogID and TaskID let the reader deduplicate by provider receipt id
+	// (WIS #83 / #88). LogID is the usage log row id; TaskID is the new-api
+	// public task id (other.task_id), null for request-stage logs.
+	LogID  int64   `json:"log_id"`
+	TaskID *string `json:"task_id"`
 }
 
 // FeatureUsageDetailsResult details 接口响应 data。
@@ -496,6 +505,8 @@ func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filt
 			RequestID:         requestID,
 			UpstreamRequestID: upstreamID,
 			ProviderTaskID:    strPtrOrNil(r.ProviderTaskID),
+			LogID:             int64(r.Log.Id),
+			TaskID:            strPtrOrNil(r.TaskID),
 		})
 	}
 	// WIS-515: rewrite real model_name → system alias for hidden system token rows

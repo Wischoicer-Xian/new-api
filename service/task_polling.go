@@ -158,6 +158,9 @@ func sweepTimedOutTasks(ctx context.Context) {
 			task.FailReason = reason
 		}
 
+		if !prepareTrackedTerminalCAS(ctx, task) {
+			continue
+		}
 		won, err := task.UpdateWithStatus(oldStatus)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("sweepTimedOutTasks CAS update error for task %s: %v", task.TaskID, err))
@@ -168,7 +171,9 @@ func sweepTimedOutTasks(ctx context.Context) {
 			continue
 		}
 		timedOutCount++
-		if !isLegacy && task.Quota != 0 {
+		if task.TracksSettlement() {
+			SettleTrackedTerminalFailure(ctx, task, reason)
+		} else if !isLegacy && task.Quota != 0 {
 			RefundTaskQuota(ctx, task, reason)
 		}
 		reportFinalTask(task)
@@ -265,15 +270,15 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 		}
 		if len(nullTaskIds) > 0 {
 			summary.NullTasksFailed += len(nullTaskIds)
-			err := model.TaskBulkUpdateByID(nullTaskIds, map[string]any{
+			failed, err := failTasksByBulkUpdate(ctx, nullTasks, map[string]any{
 				"status":   "FAILURE",
 				"progress": "100%",
 			})
 			if err != nil {
 				logger.LogError(ctx, common.LogText("Fix null task_id task error: %v", err))
 			} else {
-				logger.LogInfo(ctx, common.LogText("Fix null task_id task success: %v", nullTaskIds))
-				reportFailedTasks(nullTasks, "")
+				logger.LogInfo(ctx, common.LogText("Fix null task_id task success: %v", taskDBIDs(failed)))
+				reportFailedTasks(failed, "")
 			}
 		}
 		if len(taskChannelM) == 0 {
@@ -334,14 +339,8 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	ch, err := model.CacheGetChannel(channelId)
 	if err != nil {
 		common.SysLog(common.LogText("CacheGetChannel: %v", err))
-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
-		var failedIDs []int64
-		for _, upstreamID := range taskIds {
-			if t, ok := taskM[upstreamID]; ok {
-				failedIDs = append(failedIDs, t.ID)
-			}
-		}
-		err = model.TaskBulkUpdateByID(failedIDs, map[string]any{
+		// Bulk fail by DB primary key (taskIds are upstream IDs, not task_id column values)
+		failed, err := failTasksByBulkUpdate(ctx, bulkFailedTasks(taskIds, taskM), map[string]any{
 			"fail_reason": "Failed to get the channel information. Please contact the administrator",
 			"status":      "FAILURE",
 			"progress":    "100%",
@@ -349,7 +348,7 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 		if err != nil {
 			common.SysLog(common.LogText("UpdateSunoTask error: %v", err))
 		} else {
-			reportFailedTasks(bulkFailedTasks(taskIds, taskM), "Failed to get the channel information. Please contact the administrator")
+			reportFailedTasks(failed, "Failed to get the channel information. Please contact the administrator")
 		}
 		return err
 	}
@@ -555,6 +554,9 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 
 		isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
 		terminalTransition := isDone && snap.Status != task.Status
+		if terminalTransition && !prepareTrackedTerminalCAS(ctx, task) {
+			continue
+		}
 		won, updateErr := task.UpdateWithStatus(snap.Status)
 		if updateErr != nil {
 			common.SysLog(common.LogText("UpdateSunoTask task error: %s", updateErr.Error()))
@@ -612,14 +614,8 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 	}
 	cacheGetChannel, err := model.CacheGetChannel(channelId)
 	if err != nil {
-		// Collect DB primary key IDs for bulk update (taskIds are upstream IDs, not task_id column values)
-		var failedIDs []int64
-		for _, upstreamID := range taskIds {
-			if t, ok := taskM[upstreamID]; ok {
-				failedIDs = append(failedIDs, t.ID)
-			}
-		}
-		errUpdate := model.TaskBulkUpdateByID(failedIDs, map[string]any{
+		// Bulk fail by DB primary key (taskIds are upstream IDs, not task_id column values)
+		failed, errUpdate := failTasksByBulkUpdate(ctx, bulkFailedTasks(taskIds, taskM), map[string]any{
 			"fail_reason": "Failed to get the channel information. Please contact the administrator",
 			"status":      "FAILURE",
 			"progress":    "100%",
@@ -627,7 +623,7 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 		if errUpdate != nil {
 			common.SysLog(common.LogText("UpdateVideoTask error: %v", errUpdate))
 		} else {
-			reportFailedTasks(bulkFailedTasks(taskIds, taskM), "Failed to get the channel information. Please contact the administrator")
+			reportFailedTasks(failed, "Failed to get the channel information. Please contact the administrator")
 		}
 		return fmt.Errorf("CacheGetChannel failed: %w", err)
 	}
@@ -839,6 +835,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 
 	isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
 	if isDone && snap.Status != task.Status {
+		if !prepareTrackedTerminalCAS(ctx, task) {
+			logger.LogError(ctx, common.LogText("Task %s terminal settlement ledger row is not ready, retry next poll", task.TaskID))
+			return nil
+		}
 		won, err := task.UpdateWithStatus(snap.Status)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))
@@ -866,6 +866,12 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 // finalizeTerminalTask 终态统一收尾（状态 CAS 赢家调用，恰好一次）：采样 + 结算 + 失败兜底退款。
 func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) {
 	perfmetrics.RecordTaskResult(task, taskResult)
+	if task.TracksSettlement() {
+		// 带跟踪标记的任务经结算台账收尾（WIS #83 / #88 N2）；下面的路径留给存量任务，保持不变。
+		SettleTrackedTerminalTask(ctx, adaptor, task, taskResult)
+		reportFinalTask(task)
+		return
+	}
 	billingSettled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
 	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {
 		RefundTaskQuota(ctx, task, task.FailReason)
@@ -1010,6 +1016,17 @@ func bulkFailedTasks(upstreamIDs []string, tasks map[string]*model.Task) []*mode
 		failed = append(failed, tasks[upstreamID])
 	}
 	return failed
+}
+
+// taskDBIDs lists the DB primary keys of the tasks a bulk update failed.
+func taskDBIDs(tasks []*model.Task) []int64 {
+	ids := make([]int64, 0, len(tasks))
+	for _, task := range tasks {
+		if task != nil {
+			ids = append(ids, task.ID)
+		}
+	}
+	return ids
 }
 
 func redactVideoResponseBody(body []byte) []byte {
@@ -1203,6 +1220,9 @@ func failTaskFromPoll(ctx context.Context, adaptor TaskPollingAdaptor, task *mod
 		task.FinishTime = now
 	}
 	task.FailReason = reason
+	if !prepareTrackedTerminalCAS(ctx, task) {
+		return fmt.Errorf("task %s terminal settlement ledger row is not ready", task.TaskID)
+	}
 	won, err := task.UpdateWithStatus(fromStatus)
 	if err != nil {
 		return err

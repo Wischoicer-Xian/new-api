@@ -163,6 +163,20 @@ type TaskPrivateData struct {
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
+	// SettlementVersion marks a task whose terminal settlement is tracked in the
+	// task_billing_ledger (stage=terminal). It is written once at submit; tasks
+	// without it predate the ledger and keep the untracked settlement path.
+	SettlementVersion int `json:"settlement_version,omitempty"`
+}
+
+// TaskSettlementVersion is the settlement tracking marker written to
+// TaskPrivateData at submit. Only tasks carrying it get a terminal ledger row.
+const TaskSettlementVersion = 1
+
+// TracksSettlement reports whether the task's terminal settlement is recorded
+// in the billing ledger.
+func (t *Task) TracksSettlement() bool {
+	return t != nil && t.PrivateData.SettlementVersion >= TaskSettlementVersion
 }
 
 // TaskRequestPlugins is what the report of a task needs from its
@@ -297,7 +311,8 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.PublicTaskID == "" && !p.StrictQuotaCap &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.RequestPlugins == nil && p.SettlementVersion == 0 &&
+		p.SubmitRequestId == "" && p.SubmitUpstreamRequestId == "" && p.Wischoicer == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -640,6 +655,11 @@ func (Task *Task) InsertWithArtifact(ctx context.Context, intent *TaskSubmitInte
 		if err := tx.Omit(omitColumns...).Create(Task).Error; err != nil {
 			return err
 		}
+		// A task stored already terminal has no terminal CAS, so its settlement
+		// ledger row must be durable in the same transaction as the task row.
+		if err := recordSubmitStageTerminalLedgerTx(tx, Task); err != nil {
+			return err
+		}
 		if blob != nil {
 			if blob.TaskID != Task.TaskID {
 				return fmt.Errorf("artifact task id mismatch")
@@ -762,6 +782,43 @@ func TaskBulkUpdateByID(ids []int64, params map[string]any) error {
 	return DB.Model(&Task{}).
 		Where("id in (?)", ids).
 		Updates(params).Error
+}
+
+// TaskStatusesByID returns the current status of the given tasks (rows that
+// are gone are absent from the map).
+func TaskStatusesByID(ids []int64) (map[int64]TaskStatus, error) {
+	statuses := make(map[int64]TaskStatus, len(ids))
+	if len(ids) == 0 {
+		return statuses, nil
+	}
+	var rows []struct {
+		ID     int64
+		Status TaskStatus
+	}
+	if err := DB.Model(&Task{}).Select("id", "status").Where("id IN ?", ids).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		statuses[row.ID] = row.Status
+	}
+	return statuses, nil
+}
+
+// TaskBulkFailIfNotTerminal updates the given tasks only while they have not
+// reached a terminal state. Unlike TaskBulkUpdateByID it carries a guard: a
+// task that a poller moved to SUCCESS concurrently is never overwritten with
+// FAILURE. It returns how many rows it changed.
+func TaskBulkFailIfNotTerminal(ids []int64, params map[string]any) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := DB.Model(&Task{}).
+		Where("id in (?) AND status NOT IN ?", ids, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
+		Updates(params)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
 }
 
 type TaskQuotaUsage struct {

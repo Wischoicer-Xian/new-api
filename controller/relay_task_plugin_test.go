@@ -764,6 +764,9 @@ func taskSubmissionRelayInfo(billing relaycommon.BillingSettler) *relaycommon.Re
 // runs leave a record.
 func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.DatabaseType) {
 	t.Helper()
+	// A task stored already terminal records its settlement ledger row in the
+	// same transaction as the task row, so every task fixture needs the table.
+	models = append(models, &model.TaskBillingLedger{})
 	dialect := common.DatabaseType(os.Getenv("TEST_TASK_DB_DIALECT"))
 	var driver gorm.Dialector
 	switch dialect {

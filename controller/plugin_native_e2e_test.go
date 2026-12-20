@@ -105,6 +105,9 @@ func openNativeRouteTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{}))
 	require.NoError(t, database.AutoMigrate(&model.ChannelRevision{}))
 	require.NoError(t, database.AutoMigrate(&model.TaskArtifactBlob{}))
+	// A task stored already terminal records its settlement ledger row in the
+	// same transaction as the task row.
+	require.NoError(t, database.AutoMigrate(&model.TaskBillingLedger{}))
 	return database
 }
 

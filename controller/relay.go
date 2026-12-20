@@ -621,6 +621,8 @@ func reserveTaskSubmitIntent(c *gin.Context, relayInfo *relaycommon.RelayInfo) (
 	intent := &model.TaskSubmitIntent{
 		OwnerUserID: relayInfo.UserId, Operation: namespace,
 		IdempotencyKey: key, RequestHash: hex.EncodeToString(digest.Sum(nil)),
+		// 提交回执按令牌校验归属：记下提交它的令牌。
+		TokenId: relayInfo.TokenId,
 	}
 	created, stored, err := model.CreateOrGetTaskSubmitIntent(intent)
 	if errors.Is(err, model.ErrTaskSubmitIntentPending) {
@@ -702,6 +704,10 @@ func executeTaskSubmissionWith(
 			markTaskSubmitIntentOutcome(submitIntent, unknown, stage)
 			if unknown {
 				// 资金侧保留预扣等人工核对，受限子 Key 的在途预占按同一笔预扣结算，两侧口径一致。
+				// 提交回执凭预生成的公开任务 ID（即 hold ID）读到这笔在途预占的状态与金额。
+				if err := model.AttachTaskSubmitIntentHoldRef(submitIntent.ID, relayInfo.StrictQuotaHoldID); err != nil {
+					common.SysError(common.LogText("task submit intent %d hold reference failed: %s", submitIntent.ID, err.Error()))
+				}
 				service.SettleStrictQuotaHoldForUnknownSubmit(relayInfo)
 				return
 			}
@@ -893,6 +899,12 @@ func executeTaskSubmissionWith(
 			diagnostics.reserve("reserve_complete", result.Quota)
 		}
 	}
+	// 提交即终态的任务没有终态 CAS，它的结算在这一次请求里完成。回执的预扣额取补扣之后、
+	// 结算之前的预占额：成功时等于任务行记的额度，失败时是这一次结算要退回的额度。
+	submitPreQuota := 0
+	if relayInfo.Billing != nil {
+		submitPreQuota = relayInfo.Billing.GetPreConsumedQuota()
+	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
 		diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -910,6 +922,8 @@ func executeTaskSubmissionWith(
 	task.PrivateData.TokenId = relayInfo.TokenId
 	// 受限子 Key 的策略位在提交时快照进任务：终态结算不再回读令牌行。
 	task.PrivateData.StrictQuotaCap = relayInfo.TokenStrictQuotaCap
+	// 终态结算跟踪标记：带标记的任务经结算台账收尾，回执由台账给出权威结论（WIS #83 / #88 N2）。
+	task.PrivateData.SettlementVersion = model.TaskSettlementVersion
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
 		ModelPrice:      relayInfo.PriceData.ModelPrice,
@@ -1007,7 +1021,12 @@ func executeTaskSubmissionWith(
 	// 收敛到提交额，不释放 hold。已经把厂商的事件流转发给客户端的提交也一样——任务行还要靠轮询
 	// 走到终态，hold 提前释放会让终态的差额退不回子 Key。只有立即终态的提交在这一次结算里走完。
 	relayInfo.RetainStrictQuotaHold = !immediateTerminal
-	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+	settleErr := service.SettleBilling(c, relayInfo, result.Quota)
+	if immediateTerminal {
+		// 提交即终态：结算已经由上面的 BillingSession 完成，台账行只记下它的结果。
+		service.CompleteSubmitStageSettlement(task, submitPreQuota, settleErr)
+	}
+	if settleErr != nil {
 		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)

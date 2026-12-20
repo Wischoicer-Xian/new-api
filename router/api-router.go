@@ -28,7 +28,7 @@ func SetApiRouter(router *gin.Engine) {
 	fees.GET("/balance", controller.ManagedBalance)
 	fees.GET("/summary", controller.GetFeatureUsageSummary)
 	fees.GET("/tasks", controller.GetFeatureUsageTasks)
-	fees.GET("/details", controller.GetFeatureUsageDetails)
+	fees.GET("/details", controller.GetManagedFeatureUsageDetails)
 	fees.GET("/analytics", controller.GetFeatureUsageAnalytics)
 	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
 	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
@@ -438,6 +438,14 @@ func SetApiRouter(router *gin.Engine) {
 			systemInfoRoute.GET("/sync", controller.GetNodeSync)
 			systemInfoRoute.DELETE("/stale-instances", controller.DeleteStaleSystemInstances)
 			systemInfoRoute.DELETE("/instances/:node_name", controller.DeleteStaleSystemInstance)
+		}
+
+		// WIS #83 / #88：终态结算转人工的处置入口（root）。只记录人工结论，不自动动钱。
+		taskSettlementReviewRoute := apiRouter.Group("/task-settlement-reviews")
+		taskSettlementReviewRoute.Use(middleware.RootAuth())
+		{
+			taskSettlementReviewRoute.GET("", controller.ListTaskSettlementReviews)
+			taskSettlementReviewRoute.POST("/:id/resolutions", controller.ResolveTaskSettlementReview)
 		}
 
 		dataRoute := apiRouter.Group("/data")
