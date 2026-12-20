@@ -97,6 +97,7 @@ type Meta struct {
 	FetchMode            string                      `json:"fetchMode"`
 	AllowedHosts         []string                    `json:"allowedHosts"`
 	Upstreams            []string                    `json:"upstreams,omitempty"`
+	EarlyNativeError     bool                        `json:"earlyNativeError,omitempty"`
 	Routes               []Route                     `json:"routes"`
 	Protocols            []ProtocolClaim             `json:"protocols"`
 	UsageSchema          map[string]UsageFieldSchema `json:"usageSchema,omitempty"`
@@ -671,6 +672,21 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 			}
 		}
 	}
+	requiresError := ""
+	if meta.EarlyNativeError {
+		requiresError = "earlyNativeError"
+	} else if slices.ContainsFunc(meta.Routes, func(r Route) bool { return r.UpstreamError == RouteUpstreamErrorStructured }) {
+		requiresError = "upstreamError"
+	}
+	if requiresError != "" {
+		has, hasErr := engine.HasCallablePath(context.Background(), "native", "error")
+		if hasErr != nil {
+			return nil, hasErr
+		}
+		if !has {
+			return nil, fmt.Errorf("plugin %s meta %s requires native.error", meta.Key, requiresError)
+		}
+	}
 	for _, claim := range meta.Protocols {
 		protocol := claim.Name
 		definition, _ := HostProtocol(protocol)
@@ -801,7 +817,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 }
 
 // A provider without a task part may declare routes only for reads.
-var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "channelTypes", "upstreams"}
+var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "channelTypes", "upstreams", "earlyNativeError"}
 
 // ProviderHooks are the optional credential, relay and channel exports of a
 // plugin.
@@ -972,7 +988,7 @@ func (e *UnknownMetaFieldError) Error() string {
 // v1.schema.json.
 var metaFields = []string{
 	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
-	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
+	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams", "earlyNativeError",
 	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "relay", "configSchema", "optional",
 	"scope", "samples", "channelConfig", "keyHint",
 }
@@ -1093,6 +1109,11 @@ func decodeMeta(value any) (Meta, error) {
 	meta.Upstreams, err = strictStringSlice(object, "upstreams")
 	if err != nil {
 		return Meta{}, err
+	}
+	if value, exists := object["earlyNativeError"]; exists {
+		if meta.EarlyNativeError, ok = value.(bool); !ok {
+			return Meta{}, fmt.Errorf("plugin meta earlyNativeError must be a boolean")
+		}
 	}
 	meta.Routes, err = decodeRoutes(object["routes"])
 	if err != nil {
@@ -1924,7 +1945,7 @@ func decodeRoutes(value any) ([]Route, error) {
 		for key := range object {
 			switch key {
 			case "method", "path", "type", "render":
-			case "action", "decode", "taskIdParam", "models", "retainResult":
+			case "action", "decode", "taskIdParam", "models", "retainResult", "missing", "upstreamError":
 				if read {
 					return nil, fmt.Errorf("read route %d must not declare %s", index, key)
 				}
@@ -1984,6 +2005,20 @@ func decodeRoutes(value any) ([]Route, error) {
 				return nil, fmt.Errorf("plugin meta route %d retainResult must be a boolean", index)
 			}
 			route.RetainResult = &retain
+		}
+		if value, exists := object["missing"]; exists {
+			text, ok := value.(string)
+			if !ok || text != RouteMissingCollect {
+				return nil, fmt.Errorf("plugin meta route %d missing must be %q", index, RouteMissingCollect)
+			}
+			route.Missing = text
+		}
+		if value, exists := object["upstreamError"]; exists {
+			text, ok := value.(string)
+			if !ok || text != RouteUpstreamErrorStructured {
+				return nil, fmt.Errorf("plugin meta route %d upstreamError must be %q", index, RouteUpstreamErrorStructured)
+			}
+			route.UpstreamError = text
 		}
 		routes = append(routes, route)
 	}

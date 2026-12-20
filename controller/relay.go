@@ -1130,6 +1130,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "request_completed"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
+	case taskErr.ProviderRejected:
+		stop.Reason = "provider_rejected"
 	case c.GetBool(pluginruntime.ContextKeySubmitAttempted):
 		// The submit request already reached the transport. The provider may
 		// have accepted billable work whose reply never arrived, so this

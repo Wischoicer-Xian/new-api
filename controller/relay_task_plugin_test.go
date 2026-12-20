@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -737,7 +739,10 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
+	if dialect == common.DatabaseTypeSQLite {
+		// SQLite :memory: databases are private to each connection.
+		sqlDB.SetMaxOpenConns(1)
+	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(models...))
 	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(models...)) })
@@ -785,8 +790,21 @@ func TestTaskIntentAndBlobDatabase(t *testing.T) {
 	require.Len(t, blob.Content, len(content))
 }
 
-func TestImmediateTaskSettlementDatabase(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{})
+func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, dialect := openTaskDialectDatabase(
+		t,
+		&model.User{},
+		&model.Channel{},
+		&model.Task{},
+		&model.Log{},
+		&model.Token{},
+		&model.SubscriptionPlan{},
+		&model.UserSubscription{},
+		&model.SubscriptionPreConsumeRecord{},
+		&model.TaskSubmitIntent{},
+		&model.WischoicerRechargeCredit{},
+	)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
@@ -797,8 +815,14 @@ func TestImmediateTaskSettlementDatabase(t *testing.T) {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
 		common.SetDatabaseTypes(oldMain, oldLog)
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+		_ = model.PurgeSubscriptionPlanCache()
 	})
 
+	return db
+}
+
+func TestImmediateTaskSettlementDatabase(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
 	const expression = `u("units") == 7 ? tier("missing", u("missing") * 1.0) : u("units") == 8 ? tier("invalid", -1.0) : u("units") > 3 ? tier("bulk", u("units") * 0.01) : tier("small", u("units") * 0.01)`
 	withTieredBillingConfig(t, map[string]string{"document-model": "tiered_expr"}, map[string]string{"document-model": expression})
 	const source = `
@@ -1007,6 +1031,113 @@ export function buildQueryRequest(){throw new Error("rejected submissions must n
 	}
 }
 
+// TestStructuredProviderRejectionRefunds locks the fork rule that a
+// structured native submit route still treats a provider 4xx as a definitive
+// refusal: project the upstream error, refund the reservation, leave the intent
+// retryable, and never replay the submission on another plugin.
+func TestStructuredProviderRejectionRefunds(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
+	previousRetries, previousDisable, previousLog := common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled
+	common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = 1, false, false
+	t.Cleanup(func() {
+		common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = previousRetries, previousDisable, previousLog
+	})
+	service.InitHttpClient()
+	withTieredBillingConfig(t, map[string]string{"document-model": "tiered_expr"}, map[string]string{"document-model": `tier("fixed",0.01)`})
+	const source = `
+export const meta={apiVersion:1,key:"reject-alpha",name:"Reject test",version:"1.0.0",author:{name:"Test"},models:["document-model"],fetchMode:"per_task",
+routes:[{method:"POST",path:"/plugin/submit",type:"submit",decode:"create",render:"show",upstreamError:"structured"}]};
+export const native={
+  create(ctx){return {kind:"submit",model:ctx.body.value.model,requestBody:ctx.body.value};},
+  show(ctx,task){return {id:task.task_id};},
+  error(ctx,e){return {by:meta.key,upstream:e.upstream || null,message:e.message};}
+};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/"+meta.key,body:ctx.requestBody};}
+export function parseSubmitResponse(ctx,resp){return {taskId:resp.body.id,taskData:resp.body};}
+export function buildQueryRequest(){return {};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`
+	registry := pluginruntime.NewRegistry()
+	_, err := registry.Register(source, pluginruntime.Options{})
+	require.NoError(t, err)
+	gen := registry.Generation()
+	candidates := gen.LookupDeclaredRoutes("POST", "/plugin/submit")
+	require.Len(t, candidates, 1)
+
+	initial := int(20 * common.QuotaPerUnit)
+	user := model.User{Username: "structured_reject_user", AffCode: "structured_reject_aff", Quota: initial}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "structured-reject-token", RemainQuota: initial}
+	require.NoError(t, db.Create(&token).Error)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "9")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":123,"message":"provider-private"}`))
+	}))
+	defer server.Close()
+
+	channel := model.Channel{Name: candidates[0].Plugin.Meta.Key, Type: constant.ChannelTypeTaskPlugin, Key: "test", BaseURL: &server.URL}
+	channel.SetSetting(relaykitdto.ChannelSettings{TaskPluginKey: candidates[0].Plugin.Meta.Key})
+	require.NoError(t, db.Create(&channel).Error)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("POST", "/plugin/submit", strings.NewReader(`{"model":"document-model"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("Idempotency-Key", "structured-reject-key")
+	c.Set("group", "default")
+	c.Set("username", user.Username)
+	c.Set("id", user.Id)
+	c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{Generation: gen, Plugin: candidates[0].Plugin, Route: candidates[0].Route, Candidates: candidates})
+	middleware.PrepareTaskPluginRoute()(c)
+	require.False(t, c.IsAborted(), rec.Body.String())
+	require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channel, "document-model"))
+
+	events := make([]string, 0, 4)
+	billing := &taskSubmissionTestBilling{events: &events}
+	info := taskSubmissionRelayInfo(billing)
+	info.RequestId = "structured-reject-req"
+	info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+	info.UserGroup, info.OriginModelName = "default", "document-model"
+	info.UserSetting.BillingPreference = "wallet_only"
+	info.PublicTaskID, info.LockedChannel = model.GenerateTaskID(), &channel
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(ctx *gin.Context, ri *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return relay.RelayTaskSubmit(ctx, ri)
+	})
+	require.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, http.StatusUnauthorized, taskErr.StatusCode)
+	assert.True(t, taskErr.ProviderRejected)
+	require.NotNil(t, taskErr.Upstream)
+	assert.Equal(t, http.StatusUnauthorized, taskErr.Upstream.Status)
+	assert.Equal(t, "9", taskErr.Upstream.RetryAfter)
+	assert.Equal(t, int32(1), calls.Load(), "a structured 4xx must not retry another plugin")
+	assert.Equal(t, 1, billing.refunds, "a structured 4xx must refund the reservation")
+	assert.Contains(t, events, "refund")
+
+	var tasks int64
+	require.NoError(t, db.Model(&model.Task{}).Where("user_id = ?", user.Id).Count(&tasks).Error)
+	assert.Zero(t, tasks)
+	respondTaskSubmissionError(c, taskErr)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.Eventually(t, func() bool {
+		var updated model.User
+		var updatedToken model.Token
+		if db.First(&updated, user.Id).Error != nil || db.First(&updatedToken, token.Id).Error != nil {
+			return false
+		}
+		return updated.Quota == initial && updated.UsedQuota == 0 && updatedToken.RemainQuota == initial && updatedToken.UsedQuota == 0
+	}, 3*time.Second, 10*time.Millisecond)
+
+	var intent model.TaskSubmitIntent
+	require.NoError(t, db.Where("idempotency_key = ?", "structured-reject-key").First(&intent).Error)
+	assert.Equal(t, model.TaskSubmitIntentStateRejected, intent.State)
+}
+
 // TestTLSHandshakeFailureLeavesIntentRetryable locks the WIS-964 fix for the
 // cross-border link: a TLS handshake that never completes means the request
 // was never written to the wire, so the provider cannot have accepted billable
@@ -1115,6 +1246,29 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
 	require.NoError(t, err)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func TestStructuredSubmitPreservesRetryPolicy(t *testing.T) {
+	c := taskSubmissionTestContext()
+	c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{
+		Route: pluginruntime.Route{Type: pluginruntime.RouteTypeSubmit, UpstreamError: pluginruntime.RouteUpstreamErrorStructured},
+	})
+	for _, tc := range []struct {
+		status           int
+		providerRejected bool
+		want             string
+	}{
+		{400, true, "stop"}, {401, true, "stop"}, {403, true, "stop"}, {408, true, "stop"}, {429, true, "stop"},
+		{503, false, "retry"}, {504, false, "stop"}, {524, false, "stop"},
+	} {
+		taskErr := &dto.TaskError{
+			StatusCode:       tc.status,
+			ProviderRejected: tc.providerRejected,
+			Upstream:         &dto.TaskUpstreamError{Status: tc.status},
+		}
+		assert.Equal(t, tc.want, decideTaskRetry(c, taskErr, 1).Action, tc.status)
+		assert.Equal(t, "stop", decideTaskRetry(c, taskErr, 0).Action, tc.status)
+	}
 }
 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
