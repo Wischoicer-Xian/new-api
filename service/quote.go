@@ -366,19 +366,17 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 	}
 
 	// 与 relay.PrepareRequestBilling 的 meta 构造一致：token 估算开关打开时由请求 DTO 自己汇总文本，
-	// 关闭时只带输出上限（此时估算结果恒为 0，真实路径同理）。
-	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
-	if constant.CountToken {
-		meta = chatReq.GetTokenCountMeta()
-	} else {
-		meta.MaxTokens = int(max(lo.FromPtr(chatReq.MaxTokens), lo.FromPtr(chatReq.MaxCompletionTokens)))
-	}
+	// 关闭时只带输出上限（此时估算结果恒为 0，真实路径同理）。输出上限与是否带媒体先由 DTO 汇总一次。
+	meta := chatReq.GetTokenCountMeta()
 	if len(meta.Files) > 0 {
 		res.Reason = QuoteReasonInvalidRequest
 		res.Message = "text 只支持纯文本消息，不能带图片、音频或文件"
 		return res
 	}
 	requested := meta.MaxTokens
+	if !constant.CountToken {
+		meta = &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer, MaxTokens: requested}
+	}
 
 	headers := in.Headers
 	if headers == nil {

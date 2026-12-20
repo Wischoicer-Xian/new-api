@@ -67,8 +67,7 @@ func QuotePreConsume(c *gin.Context) {
 	}
 	bindErr := c.ShouldBindJSON(&req)
 	if limiter != nil && limiter.exceeded {
-		respondTextQuoteError(c, http.StatusRequestEntityTooLarge, quoteCodeRequestBodyTooLarge,
-			fmt.Sprintf("request body too large: text must not exceed %d bytes", service.TextQuoteMaxBytes))
+		respondTextQuoteTooLarge(c)
 		return
 	}
 	if bindErr != nil {
@@ -95,8 +94,7 @@ func QuotePreConsume(c *gin.Context) {
 		return
 	}
 	if len(text) > service.TextQuoteMaxBytes {
-		respondTextQuoteError(c, http.StatusRequestEntityTooLarge, quoteCodeRequestBodyTooLarge,
-			fmt.Sprintf("request body too large: text must not exceed %d bytes", service.TextQuoteMaxBytes))
+		respondTextQuoteTooLarge(c)
 		return
 	}
 
@@ -115,6 +113,12 @@ func QuotePreConsume(c *gin.Context) {
 	default:
 		c.JSON(http.StatusOK, gin.H{"data": result})
 	}
+}
+
+// respondTextQuoteTooLarge 在 text 成员超过上限时回应。流式扫描与解码后的精确校验共用它。
+func respondTextQuoteTooLarge(c *gin.Context) {
+	respondTextQuoteError(c, http.StatusRequestEntityTooLarge, quoteCodeRequestBodyTooLarge,
+		fmt.Sprintf("request body too large: text must not exceed %d bytes", service.TextQuoteMaxBytes))
 }
 
 func respondTextQuoteError(c *gin.Context, status int, code, message string) {

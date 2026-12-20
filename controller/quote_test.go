@@ -529,6 +529,11 @@ func TestQuotePreConsume_TextQuoteWithoutTokenEstimationChargesOutputOnly(t *tes
 	assert.Equal(t, 0, *res.Data.PromptTokens)
 	assert.Equal(t, 512, res.Data.RequiredQuota)
 	assert.Equal(t, "ok", res.Data.Reason, res.Data.Message)
+
+	// 开关关闭时同样不接受媒体分段：真实路径此时也不去读它们。
+	recorder = postQuote(t, `{"user_id":1001,"text":{"model":"`+quoteTextModel+`","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}}`)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "invalid_request", decodeQuoteResponse(t, recorder).Code)
 }
 
 // 报价只读（C54）：不预占、不写日志、不扣费，钱包、子 Key、订阅与在途预占前后恒等。
