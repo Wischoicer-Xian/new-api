@@ -515,6 +515,50 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 	}
 }
 
+// A task-plugin image submission persists the projected snapshot, not the raw
+// upstream reply, even when the plugin still returns the whole response body.
+func TestExecuteTaskSubmissionProjectsImageTaskData(t *testing.T) {
+	events := make([]string, 0, 3)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
+	c := taskSubmissionTestContext()
+	c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{
+		Plugin: &pluginruntime.LoadedPlugin{Meta: pluginruntime.Meta{Key: "wis-apinebula-connect", Version: "2.2.0", APIVersion: 1}},
+	})
+	info := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events})
+	info.Action = "generate"
+	upstream := []byte(`{
+		"task_id":"upstream-private","id":"upstream-private","object":"image.task","status":"queued",
+		"prompt":"private prompt echo","extra":"raw-upstream-field",
+		"images":["data:image/png;base64,aGVsbG8=","https://cdn.example/inline.png"],
+		"detail":{"response_format":"url","data":[
+			{"download_url":"https://cdn.example/1.png","b64_json":"aGVsbG8="},
+			{"download_url":"data:image/png;base64,aGVsbG8="}
+		]}
+	}`)
+
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return &relay.TaskSubmitResult{
+			UpstreamTaskID: "upstream-private",
+			Platform:       constant.TaskPlatform("wis-apinebula-connect"),
+			TaskData:       upstream,
+		}, nil
+	})
+
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	want := `{"images":["https://cdn.example/inline.png"],"detail":{"data":[{"download_url":"https://cdn.example/1.png"}]}}`
+	assert.JSONEq(t, want, string(outcome.Task.Data))
+	var stored model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+	assert.JSONEq(t, want, string(stored.Data))
+	for _, forbidden := range []string{"private prompt echo", "data:image", "aGVsbG8", "raw-upstream-field", "upstream-private"} {
+		assert.NotContains(t, string(stored.Data), forbidden)
+	}
+}
+
 func TestExecuteTaskSubmissionRefundsCancellationBeforeDurableBarrier(t *testing.T) {
 	events := make([]string, 0, 2)
 	setupTaskSubmissionDatabase(t, true, &events)
