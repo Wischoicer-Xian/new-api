@@ -178,6 +178,8 @@ stateDiagram-v2
 `applied` / 退避回 `pending` / 转 `manual_review` 的每次推进都以 `state` 与认领时的 `attempt_count` 为条件：
 行被超期扫描转进人工核对、又经人工交回并被新 worker 重新认领之后，老 worker 晚到的 finish / defer / 转人工都匹配不到这一行，
 不会覆盖新认领的状态。`funds_untouched` 交回 `pending` 不重置 `attempt_count`，新的重试预算从交回时的计数起算（记在方案的 `retry_base`）。
+执行者认领成功后按 ID 回读 `attempt_count` 作为自己的 attempt，不用列出行时的副本——副本可能已经落后一次「认领 → 延后」。
+回读失败就不动钱：行停在 `applying`，由超期扫描转人工。
 
 **方案里的 `funding_step`**：记录这份方案的资金步骤已知做过什么。`moved` = 资金函数已返回成功（或资金函数已返回但回写/释放核实失败）；
 `not_moved` = 第一步资金动作报错、重试用尽，或人工确认没动过；空 = 不确定（例如 worker 死在步骤中间）。

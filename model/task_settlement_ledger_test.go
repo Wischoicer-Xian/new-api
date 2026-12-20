@@ -38,7 +38,7 @@ func receiptIndexColumns(t *testing.T) []string {
 	t.Helper()
 	rows, err := DB.Raw("PRAGMA index_info('idx_task_submit_intent_receipt')").Rows()
 	require.NoError(t, err)
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var names []string
 	for rows.Next() {
 		var seqno, cid int
@@ -518,7 +518,7 @@ func TestInsertWithArtifact_StoresSubmitStageLedgerWithTheTask(t *testing.T) {
 	const callback = "test:fail_terminal_ledger_create"
 	require.NoError(t, DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
 		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "task_billing_ledgers" {
-			tx.AddError(errors.New("injected ledger create failure"))
+			_ = tx.AddError(errors.New("injected ledger create failure"))
 		}
 	}))
 	t.Cleanup(func() { _ = DB.Callback().Create().Remove(callback) })

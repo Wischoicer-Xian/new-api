@@ -175,7 +175,15 @@ func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedge
 		logger.LogInfo(ctx, common.LogText("task %s terminal settlement ledger %d was claimed elsewhere, skip", task.TaskID, ledger.ID))
 		return taskTerminalSkipped
 	}
-	attempt := ledger.AttemptCount + 1
+	// 栅栏令牌以库里的 attempt_count 为准，不用调用方手里那一份：列出到认领之间，别的执行者
+	// 可能已经认领并延后过这一行，那份副本的计数已经旧了。读不到就不动钱——行停在 applying，
+	// 由超期扫描转人工，好过凭推算的 attempt 在动钱之后结束不了这一行。
+	claimedRow, err := model.GetTaskTerminalLedgerByID(ledger.ID)
+	if err != nil || claimedRow == nil || claimedRow.State != model.BillingStateApplying {
+		logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d cannot be read back after the claim: %v", task.TaskID, ledger.ID, err))
+		return taskTerminalSkipped
+	}
+	attempt := claimedRow.AttemptCount
 	localAttempt := attempt - plan.RetryBase
 	res := applyTaskTerminalPlan(ctx, task, plan)
 	switch res.outcome {
@@ -614,7 +622,7 @@ func CompleteSubmitStageSettlement(task *model.Task, preQuota int, settleErr err
 			common.SysError(common.LogText("task %s terminal settlement ledger %d review transition failed: %v", task.TaskID, ledger.ID, err))
 			return
 		}
-		logger.LogError(nil, common.LogText("task %s terminal settlement needs manual review (ledger %d): submit settlement failed: %s", task.TaskID, ledger.ID, settleErr.Error()))
+		logger.LogError(context.Background(), common.LogText("task %s terminal settlement needs manual review (ledger %d): submit settlement failed: %s", task.TaskID, ledger.ID, settleErr.Error()))
 		alertTaskTerminalReview(ledger, task, model.TaskTerminalReasonSubmitSettlementFailed, ledger.AttemptCount, taskTerminalAlertQuota(ledger, plan))
 		return
 	}

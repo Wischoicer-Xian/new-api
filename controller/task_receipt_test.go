@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -344,7 +345,7 @@ func TestTaskReceipt_ReadFailureIsQueryFailed(t *testing.T) {
 		callback := "test:receipt_read_failure_" + table
 		require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
 			if tx.Statement.Schema != nil && strings.HasSuffix(tx.Statement.Schema.Table, table) {
-				tx.AddError(errors.New("injected " + table + " read failure"))
+				_ = tx.AddError(errors.New("injected " + table + " read failure"))
 			}
 		}))
 		t.Cleanup(func() { _ = f.db.Callback().Query().Remove(callback) })
@@ -734,10 +735,12 @@ func TestTaskReceipt_MisjudgmentCases(t *testing.T) {
 
 	t.Run("R2 a corrupt snapshot never panics and is reported as unreadable", func(t *testing.T) {
 		f := setupReceiptTest(t)
+		// billing_snapshot is a JSON column on MySQL and PostgreSQL, which reject text that is not JSON
+		// at all: a corrupt document there is valid JSON that does not decode into the plan.
 		corrupt := func(t *testing.T, task *model.Task) {
 			t.Helper()
 			require.NoError(t, f.db.Model(&model.TaskBillingLedger{}).Where("task_db_id = ?", task.ID).
-				Update("billing_snapshot", []byte("{not json")).Error)
+				Update("billing_snapshot", json.RawMessage("[]")).Error)
 		}
 
 		// applied 的行：金额读不出来，不能报成已结清。
@@ -980,7 +983,7 @@ func TestRequestReceipt(t *testing.T) {
 		callback := "test:receipt_log_read_failure"
 		require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
 			if tx.Statement.Schema != nil && strings.HasSuffix(tx.Statement.Schema.Table, "logs") {
-				tx.AddError(errors.New("injected logs read failure"))
+				_ = tx.AddError(errors.New("injected logs read failure"))
 			}
 		}))
 		t.Cleanup(func() { _ = f.db.Callback().Query().Remove(callback) })
@@ -1425,7 +1428,7 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 	t.Run("R2 a corrupt snapshot is listed as unreadable and can be closed", func(t *testing.T) {
 		f := setupReceiptTest(t)
 		task, ledger := reviewedRow(t, f, model.TaskTerminalKindRefund)
-		require.NoError(t, f.db.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", []byte("{broken")).Error)
+		require.NoError(t, f.db.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", json.RawMessage("[]")).Error)
 
 		code, body, _ := callAdmin(t, ListTaskSettlementReviews, http.MethodGet, "/api/task-settlement-reviews", "", nil)
 		require.Equal(t, http.StatusOK, code, body)
@@ -1468,7 +1471,7 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 			t.Helper()
 			require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
 				if tx.Statement.Schema != nil && strings.HasSuffix(tx.Statement.Schema.Table, "task_billing_ledgers") {
-					tx.AddError(errors.New("injected ledger read failure"))
+					_ = tx.AddError(errors.New("injected ledger read failure"))
 				}
 			}))
 			t.Cleanup(func() { _ = f.db.Callback().Query().Remove(name) })

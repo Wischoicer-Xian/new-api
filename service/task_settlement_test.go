@@ -190,7 +190,7 @@ func injectTableWriteFailure(t *testing.T, kind, table string, setKeys ...string
 		require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
 			if atomic.LoadInt32(&failure.enabled) == 1 && matcher(tx) {
 				atomic.AddInt32(&failure.hits, 1)
-				tx.AddError(errors.New("injected " + table + " create failure"))
+				_ = tx.AddError(errors.New("injected " + table + " create failure"))
 			}
 		}))
 		t.Cleanup(func() { _ = model.DB.Callback().Create().Remove(callback) })
@@ -199,7 +199,7 @@ func injectTableWriteFailure(t *testing.T, kind, table string, setKeys ...string
 	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
 		if atomic.LoadInt32(&failure.enabled) == 1 && matcher(tx) {
 			atomic.AddInt32(&failure.hits, 1)
-			tx.AddError(errors.New("injected " + table + " update failure"))
+			_ = tx.AddError(errors.New("injected " + table + " update failure"))
 		}
 	}))
 	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
@@ -677,7 +677,7 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		var failing int32 = 1
 		require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register("test:task_terminal_hold_read_failure", func(tx *gorm.DB) {
 			if atomic.LoadInt32(&failing) == 1 && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "token_quota_holds" {
-				tx.AddError(errors.New("injected hold read failure"))
+				_ = tx.AddError(errors.New("injected hold read failure"))
 			}
 		}))
 		t.Cleanup(func() { _ = model.DB.Callback().Query().Remove("test:task_terminal_hold_read_failure") })
@@ -2068,7 +2068,7 @@ func TestFailTasksByBulkUpdate_LeavesTerminalTasksAlone(t *testing.T) {
 				}
 			}
 			if err := tx.Exec("UPDATE task_billing_ledgers SET state = ? WHERE id = ?", model.BillingStateManualReview, ledger.ID).Error; err != nil {
-				tx.AddError(err)
+				_ = tx.AddError(err)
 			}
 		}))
 		t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
@@ -2078,6 +2078,68 @@ func TestFailTasksByBulkUpdate_LeavesTerminalTasksAlone(t *testing.T) {
 		assert.Equal(t, taskTerminalSkipped, outcome)
 		assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
 		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+	})
+}
+
+// 栅栏令牌在认领之后回读：调用方手里的台账副本可能已经旧了（列出到执行之间别的执行者认领并
+// 延后过这一行）。凭旧副本推算的 attempt 会在动钱之后结束不了这一行。
+func TestTrackedTerminalSettlement_FencingAttemptIsReadBackAfterClaim(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a stale ledger copy still finishes the row it claimed", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		failure := injectTableWriteFailure(t, "update", "users", "quota")
+		acct := newSettleAccount(t, 614, 10_000, false)
+		task := acct.task(t, "task_attempt_drift", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := trackedTerminalRefundPlan(task, "upstream failed")
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+		require.NoError(t, err)
+		require.True(t, written)
+		// 另一个 master 手里的副本：attempt_count = 0。
+		stale := ledger
+		// 列出之后、认领之前，这一行已被认领过一次（attempt 1），资金步骤报错后延后回 pending。
+		first := executeTaskTerminalPlan(ctx, stale, plan, task, model.TaskTerminalAppliedByScan)
+		assert.Equal(t, taskTerminalRetryable, first)
+		require.Equal(t, 1, terminalLedgerOf(t, task).AttemptCount)
+		failure.disable()
+
+		outcome := executeTaskTerminalPlan(ctx, stale, plan, task, model.TaskTerminalAppliedByScan)
+		assert.Equal(t, taskTerminalApplied, outcome)
+		final := terminalLedgerOf(t, task)
+		assert.Equal(t, model.BillingStateApplied, final.State)
+		assert.Equal(t, 2, final.AttemptCount, "the row is finished on the attempt the claim actually produced")
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "refunded once")
+	})
+
+	t.Run("nothing moves when the claimed row cannot be read back", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 615, 10_000, false)
+		task := acct.task(t, "task_claim_readback_failure", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := trackedTerminalRefundPlan(task, "upstream failed")
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+		require.NoError(t, err)
+		require.True(t, written)
+		// 认领成功之后，按 ID 回读这一行失败（只拦 First，认领的 Updates 不受影响）。
+		var failing int32 = 1
+		const callback = "test:task_terminal_claim_readback_failure"
+		require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+			if atomic.LoadInt32(&failing) == 1 && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "task_billing_ledgers" {
+				tx.AddError(errors.New("injected ledger read-back failure"))
+			}
+		}))
+		t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callback) })
+
+		outcome := executeTaskTerminalPlan(ctx, ledger, plan, task, model.TaskTerminalAppliedByScan)
+		atomic.StoreInt32(&failing, 0)
+		assert.Equal(t, taskTerminalSkipped, outcome)
+		stuck := terminalLedgerOf(t, task)
+		assert.Equal(t, model.BillingStateApplying, stuck.State, "the claim is held; the stale pass takes the row to review")
+		assert.Equal(t, 1, stuck.AttemptCount)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "no money moves on a guessed attempt")
+		assert.Equal(t, 50, getTaskQuota(t, task.ID))
 	})
 }
 
