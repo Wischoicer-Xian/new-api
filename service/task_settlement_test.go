@@ -114,6 +114,21 @@ func recordSubmitLogForSettleTest(t *testing.T, task *model.Task) {
 	}).Error)
 }
 
+// legacyTaskBillingLog writes a task usage log the way the previous version did:
+// the request id is empty and no billing_stage is stamped; other.task_id still
+// names the task.
+func legacyTaskBillingLog(t *testing.T, userID, logType, quota int, taskID string, extra map[string]any) *model.Log {
+	t.Helper()
+	other := model.NewLogOther()
+	other.SetPublic("is_task", true)
+	other.SetPublic("task_id", taskID)
+	other.MergePublic(extra)
+	lg := &model.Log{UserId: userID, CreatedAt: common.GetTimestamp(), Type: logType, ModelName: "test-model",
+		Quota: quota, Other: other.JSONString()}
+	require.NoError(t, model.LOG_DB.Create(lg).Error)
+	return lg
+}
+
 func terminalLedgerOf(t *testing.T, task *model.Task) *model.TaskBillingLedger {
 	t.Helper()
 	ledger, err := model.GetTaskTerminalLedger(task.ID)
@@ -497,8 +512,19 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.False(t, receipt.Settlement.Final)
 		assert.True(t, receipt.Settlement.NeedsReview)
 		assert.Equal(t, model.TaskTerminalReasonRetriesExhausted, receipt.Settlement.Reason)
-		assert.Contains(t, alerts.String(), "task_settlement_manual_review:")
+		assert.Contains(t, alerts.String(), fmt.Sprintf("ledger_id=%d task_db_id=%d task_id=task_retry_402 user_id=402 quota=50 reason=%s attempts=5",
+			ledger.ID, task.ID, model.TaskTerminalReasonRetriesExhausted))
 		assert.Zero(t, countLogs(t))
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepNotMoved, plan.FundingStep, "every attempt failed before moving funds")
+		// 资金确实没动过：可以交回扫描；重试预算从头算，认领的轮次继续单调递增。
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, ok)
+		back := terminalLedgerOf(t, task)
+		assert.Equal(t, model.BillingStatePending, back.State)
+		assert.Equal(t, 5, back.AttemptCount, "the fencing counter is not reset")
 	})
 
 	t.Run("refund moved money but the task quota write-back failed", func(t *testing.T) {
@@ -515,10 +541,18 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.Equal(t, model.TaskTerminalReasonWritebackIncomplete, taskReceiptOf(t, task).Settlement.Reason)
 		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the wallet was refunded exactly once")
 		assert.Equal(t, 50, getTaskQuota(t, task.ID), "the write-back did not land")
-		_, err := RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp()+taskTerminalApplyingGraceSeconds+1)
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepMoved, plan.FundingStep, "the plan records that money moved")
+		// B1：钱已经退了，不能再让 funds_untouched 把它放回 pending 重放一次。
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingAlreadyMoved)
+		_, err = RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp()+taskTerminalApplyingGraceSeconds+1)
 		require.NoError(t, err)
 		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "a review row is never replayed")
-		assert.Contains(t, alerts.String(), "task_settlement_manual_review:")
+		assert.Contains(t, alerts.String(), fmt.Sprintf("ledger_id=%d task_db_id=%d task_id=task_writeback_refund user_id=%d quota=50 reason=%s attempts=1",
+			ledger.ID, task.ID, acct.userID, model.TaskTerminalReasonWritebackIncomplete),
+			"the alert reports the reserved amount and the attempt that failed, not the in-memory zeroed quota")
 	})
 
 	t.Run("refund moved money but the strict hold release failed", func(t *testing.T) {
@@ -536,6 +570,11 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.Equal(t, acct.wallet+80, getUserQuota(t, acct.userID), "the wallet refund is not retried")
 		status, _ := holdReleaseState(t, task.TaskID)
 		assert.Equal(t, model.TokenQuotaHoldStatusActive, status)
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepMoved, plan.FundingStep)
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingAlreadyMoved)
 	})
 
 	t.Run("recalc funding error is retried without moving money", func(t *testing.T) {
@@ -563,6 +602,16 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
 		assert.Equal(t, acct.wallet-30, getUserQuota(t, acct.userID), "the difference was charged exactly once")
 		assert.Equal(t, 50, getTaskQuota(t, task.ID))
+		// B1 的对称情形：差额已补扣，funds_untouched 必须被拒绝，扫描也不会再扣一次。
+		ledger := terminalLedgerOf(t, task)
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepMoved, plan.FundingStep)
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingAlreadyMoved)
+		_, err = RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp()+taskTerminalApplyingGraceSeconds+1)
+		require.NoError(t, err)
+		assert.Equal(t, acct.wallet-30, getUserQuota(t, acct.userID), "no second charge")
 	})
 
 	t.Run("recalc moved money but the strict hold release failed", func(t *testing.T) {
@@ -573,12 +622,18 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		acct.hold(t, task, common.GetTimestamp())
 		SettleTrackedTerminalTask(context.Background(), &mockAdaptor{adjustReturn: 30}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
 
-		assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+		ledger := terminalLedgerOf(t, task)
+		assert.Equal(t, model.BillingStateManualReview, ledger.State)
 		assert.Equal(t, model.TaskTerminalReasonHoldReleaseIncomplete, taskReceiptOf(t, task).Settlement.Reason)
 		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
 		assert.Equal(t, 30, getTaskQuota(t, task.ID))
 		status, _ := holdReleaseState(t, task.TaskID)
 		assert.Equal(t, model.TokenQuotaHoldStatusActive, status)
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepMoved, plan.FundingStep)
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingAlreadyMoved)
 	})
 
 	t.Run("per call hold release error is retried and then succeeds", func(t *testing.T) {
@@ -611,14 +666,14 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.True(t, taskReceiptOf(t, task).Settlement.Final)
 	})
 
-	t.Run("per call hold cannot be read back", func(t *testing.T) {
+	t.Run("per call hold cannot be read back is retried", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		acct := newSettleAccount(t, 410, 10_000, true)
 		task := acct.task(t, "task_hold_unreadable", model.TaskStatusSuccess, 80, true, true)
 		task.PrivateData.BillingContext.PerCallBilling = true
 		require.NoError(t, model.DB.Save(task).Error)
 		acct.hold(t, task, common.GetTimestamp())
-		// 读 hold 报错：释放是否发生无从核实。不重试，转人工。
+		// 读 hold 报错：hold 的释放是幂等的 CAS，钱包没有动，可以重试。
 		var failing int32 = 1
 		require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register("test:task_terminal_hold_read_failure", func(tx *gorm.DB) {
 			if atomic.LoadInt32(&failing) == 1 && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "token_quota_holds" {
@@ -630,9 +685,53 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		SettleTrackedTerminalTask(context.Background(), &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
 		atomic.StoreInt32(&failing, 0)
 
-		assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
-		assert.Equal(t, model.TaskTerminalReasonHoldReleaseIncomplete, taskReceiptOf(t, task).Settlement.Reason)
+		ledger := terminalLedgerOf(t, task)
+		assert.Equal(t, model.BillingStatePending, ledger.State)
+		assert.Equal(t, 1, ledger.AttemptCount)
 		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "a per call success moves no funds")
+
+		// 故障排除之后，扫描重试把它结清。
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1, start-1)
+		summary, err := RunTaskSettlementSweepOnce(context.Background(), start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, task).State)
+		status, releasedBy := holdReleaseState(t, task.TaskID)
+		assert.Equal(t, model.TokenQuotaHoldStatusReleased, status)
+		assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, releasedBy)
+	})
+
+	t.Run("recalc zero difference with hold release failure is retried", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		failure := injectTableWriteFailure(t, "update", "token_quota_holds")
+		acct := newSettleAccount(t, 411, 10_000, true)
+		task := acct.task(t, "task_hold_recalc_zero", model.TaskStatusSuccess, 50, true, true)
+		acct.hold(t, task, common.GetTimestamp())
+		// 适配器调整后的额度等于预扣额：有效资金差额为 0，钱包不动；hold 释放失败可重试。
+		SettleTrackedTerminalTask(context.Background(), &mockAdaptor{adjustReturn: 50}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+
+		assert.Positive(t, atomic.LoadInt32(&failure.hits), "the hold release was attempted")
+		ledger := terminalLedgerOf(t, task)
+		assert.Equal(t, model.BillingStatePending, ledger.State, "a zero delta recalc moves no money: its hold failure is retryable")
+		assert.Equal(t, 1, ledger.AttemptCount)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalKindRecalc, plan.Kind)
+
+		failure.disable()
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1, start-1)
+		summary, err := RunTaskSettlementSweepOnce(context.Background(), start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, task).State)
+		status, releasedBy := holdReleaseState(t, task.TaskID)
+		assert.Equal(t, model.TokenQuotaHoldStatusReleased, status)
+		assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, releasedBy)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		assert.True(t, taskReceiptOf(t, task).Settlement.Final)
 	})
 
 	t.Run("a deferred plan is executed by the next sweep exactly once", func(t *testing.T) {
@@ -776,20 +875,11 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 	t.Run("F10 rollback window books a refunded task without moving money", func(t *testing.T) {
 		resetTaskTerminalSettlement(t)
 		acct := newSettleAccount(t, 505, 10_000, false)
-		// 旧版本整行写回会抹掉跟踪标记，并把退款日志和 tasks.quota=0 留下。
+		// 旧版本整行写回会抹掉跟踪标记，并把没有 request_id 的退款日志和 tasks.quota=0 留下。
 		task := acct.task(t, "task_f10_refunded", model.TaskStatusFailure, 0, false, false)
 		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
 		require.NoError(t, err)
-		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-			UserId: acct.userID, LogType: model.LogTypeRefund, ModelName: "test-model", Quota: quota,
-			Other: func() *model.LogOther {
-				other := model.NewLogOther()
-				other.SetPublic("task_id", task.TaskID)
-				other.SetPublic("reason", "upstream failed")
-				return other
-			}(),
-			RequestId: task.PrivateData.SubmitRequestId, BillingStage: common.WischoicerStageRefund,
-		})
+		legacyTaskBillingLog(t, acct.userID, model.LogTypeRefund, quota, task.TaskID, map[string]any{"reason": "upstream failed"})
 		ledger := terminalLedgerOf(t, task)
 		start := common.GetTimestamp()
 		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
@@ -809,6 +899,10 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		assert.Equal(t, quota, quotaValue(receipt.Settlement.PreQuota))
 		assert.Equal(t, quota, quotaValue(receipt.Settlement.RefundQuota))
 		assert.Equal(t, 0, quotaValue(receipt.Settlement.NetChargedQuota))
+		// 旧版本日志没有 request_id：回退按 other.task_id 找到它，条目仍带 log_id。
+		require.Len(t, receipt.Entries, 1)
+		assert.Equal(t, task.TaskID+"#refund", receipt.Entries[0].EntryID)
+		assert.NotNil(t, receipt.Entries[0].LogID, "the legacy refund log is found by its task id")
 	})
 
 	t.Run("F10 rollback window sends an unverified failure to review", func(t *testing.T) {
@@ -973,15 +1067,7 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		task := acct.task(t, "task_f10_refund_log", model.TaskStatusFailure, quota, false, false)
 		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
 		require.NoError(t, err)
-		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-			UserId: acct.userID, LogType: model.LogTypeRefund, ModelName: "test-model", Quota: quota,
-			Other: func() *model.LogOther {
-				other := model.NewLogOther()
-				other.SetPublic("task_id", task.TaskID)
-				return other
-			}(),
-			RequestId: task.PrivateData.SubmitRequestId, BillingStage: common.WischoicerStageRefund,
-		})
+		legacyTaskBillingLog(t, acct.userID, model.LogTypeRefund, quota, task.TaskID, nil)
 		start := common.GetTimestamp()
 		ageLedger(t, terminalLedgerOf(t, task).ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
 
@@ -993,6 +1079,8 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
 		assert.True(t, receipt.Settlement.Final)
 		assert.Equal(t, quota, quotaValue(receipt.Settlement.RefundQuota))
+		require.Len(t, receipt.Entries, 1, "the legacy full refund log is evidence and an entry")
+		assert.Equal(t, task.TaskID+"#refund", receipt.Entries[0].EntryID)
 	})
 
 	t.Run("a difference refund log is not evidence of a full refund", func(t *testing.T) {
@@ -1002,16 +1090,9 @@ func TestTaskSettlementSweep_EvidenceTable(t *testing.T) {
 		task := acct.task(t, "task_f10_difference", model.TaskStatusFailure, quota, false, false)
 		_, err := model.EnsureTaskTerminalLedger(task.ID, quota)
 		require.NoError(t, err)
-		model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-			UserId: acct.userID, LogType: model.LogTypeRefund, ModelName: "test-model", Quota: 10,
-			Other: func() *model.LogOther {
-				other := model.NewLogOther()
-				other.SetPublic("task_id", task.TaskID)
-				other.SetPublic("actual_quota", quota)
-				return other
-			}(),
-			RequestId: task.PrivateData.SubmitRequestId, BillingStage: common.WischoicerStageRefund,
-		})
+		legacyTaskBillingLog(t, acct.userID, model.LogTypeRefund, 10, task.TaskID, map[string]any{"actual_quota": quota})
+		// 旧版本日志（无 request_id）能按 other.task_id 找到，但带 actual_quota 的差额退款不是全额退款证据。
+		require.Len(t, taskBillingLogs(t, task), 1)
 		start := common.GetTimestamp()
 		ageLedger(t, terminalLedgerOf(t, task).ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
 
@@ -1625,4 +1706,420 @@ func TestTrackedTerminalSettlement_LedgerFinishFailureIsNotReplayed(t *testing.T
 	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the sweep never repeats the refund")
 	assert.Equal(t, model.TaskTerminalReasonApplyingStuck, taskReceiptOf(t, task).Settlement.Reason)
 	assert.Contains(t, alerts.String(), "task_settlement_manual_review:")
+}
+
+// 复审返工：manual_review 的 funds_untouched 只在「能证明没动钱且扫描能执行」时接受；
+// 批量失败不碰终态任务；扫描上限共享、数据库错误不算转人工（B1、B2、应修 7、8、11）。
+func TestManualReviewReviewReasons_FundsUntouched(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B1 funds_moved_writeback_incomplete is refused and never replayed", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		alerts := captureSysErrors(t)
+		failure := injectTableWriteFailure(t, "update", "tasks", "quota")
+		acct := newSettleAccount(t, 601, 10_000, false)
+		task := acct.task(t, "task_b1_refund_probe", model.TaskStatusFailure, 50, true, false)
+		SettleTrackedTerminalFailure(ctx, task, "upstream failed")
+		failure.disable()
+		ledger := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStateManualReview, ledger.State)
+		require.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the refund moved the wallet")
+
+		// 复审探针：钱包已经从 10000 变成 10050，操作者却报「资金没动」。
+		_, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0,
+			&model.TaskTerminalManualResolution{Decision: model.TaskTerminalReviewDecisionFundsUntouched, Note: "operator checked"}, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingAlreadyMoved)
+		stored, err := model.GetTaskTerminalLedgerByID(ledger.ID)
+		require.NoError(t, err)
+		require.Equal(t, model.BillingStateManualReview, stored.State, "the refused resolution changes nothing")
+
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1, start-1)
+		for _, elapsed := range []int64{0, 60, 120, 180, 240} {
+			summary, err := RunTaskSettlementSweepOnce(ctx, start+elapsed)
+			require.NoError(t, err)
+			assert.Zero(t, summary.Applied+summary.Reconciled, "sweep at +%d", elapsed)
+		}
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the wallet is never credited twice")
+		assert.Equal(t, 50, getTaskQuota(t, task.ID), "the write-back never landed; only the wallet reflects the refund")
+
+		// 资金已动只能按 funds_handled 收口。
+		resolved, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsHandled, 0, nil, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, resolved)
+		final := taskReceiptOf(t, task)
+		assert.True(t, final.Settlement.Final)
+		assert.Equal(t, ReceiptStateRefunded, final.Settlement.State)
+		assert.Contains(t, alerts.String(), "reason="+model.TaskTerminalReasonWritebackIncomplete+" attempts=1")
+	})
+
+	t.Run("B2 rollback_window_unverified derives a refund plan and keeps the resolution", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 602, 10_000, false)
+		task := acct.task(t, "task_b2_rollback", model.TaskStatusFailure, 50, false, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		require.Equal(t, 1, summary.SentToReview)
+		require.Equal(t, model.TaskTerminalReasonRollbackUnverified, taskReceiptOf(t, task).Settlement.Reason)
+
+		resolution := &model.TaskTerminalManualResolution{Decision: model.TaskTerminalReviewDecisionFundsUntouched,
+			Note: "wallet untouched", AdminID: 1, ResolvedAt: start}
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, resolution, start+1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		back := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStatePending, back.State)
+		plan, err := model.DecodeTaskTerminalPlan(back.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalKindRefund, plan.Kind, "an executable plan is persisted instead of an empty row")
+		assert.Equal(t, 50, plan.PreQuota)
+		assert.Equal(t, 0, plan.FinalQuota)
+		assert.Equal(t, model.TaskTerminalFundingStepNotMoved, plan.FundingStep)
+		require.NotNil(t, plan.ManualResolution)
+		assert.Equal(t, "wallet untouched", plan.ManualResolution.Note)
+		assert.Empty(t, plan.ReviewReason)
+
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
+		assert.Equal(t, 0, getTaskQuota(t, task.ID))
+		assert.Equal(t, int64(1), countLogs(t))
+		final := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStateApplied, final.State)
+		settled, err := model.DecodeTaskTerminalPlan(final.BillingSnapshot)
+		require.NoError(t, err)
+		require.NotNil(t, settled.ManualResolution, "the execution does not drop the manual resolution")
+		assert.Equal(t, "wallet untouched", settled.ManualResolution.Note)
+		assert.Equal(t, ReceiptStateRefunded, taskReceiptOf(t, task).Settlement.State)
+	})
+
+	t.Run("B2 usage_result_lost is refused instead of looping back to review", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		alerts := captureSysErrors(t)
+		acct := newSettleAccount(t, 603, 10_000, false)
+		task := acct.task(t, "task_b2_usage_lost", model.TaskStatusSuccess, 50, true, false)
+		task.PrivateData.BillingContext.TieredSnapshot = tieredSnapshotOf(settleTieredExpression, nil)
+		require.NoError(t, model.DB.Save(task).Error)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		require.Equal(t, 1, summary.SentToReview)
+		require.Equal(t, model.TaskTerminalReasonUsageResultLost, taskReceiptOf(t, task).Settlement.Reason)
+
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, start+1)
+		require.ErrorIs(t, err, model.ErrTaskTerminalSweepCannotExecute)
+		stored, err := model.GetTaskTerminalLedgerByID(ledger.ID)
+		require.NoError(t, err)
+		assert.Equal(t, model.BillingStateManualReview, stored.State)
+		assert.Equal(t, model.TaskTerminalReasonUsageResultLost, taskReceiptOf(t, task).Settlement.Reason, "the reason stays intact")
+		_, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		assert.Equal(t, 1, bytes.Count(alerts.Bytes(), []byte("reason="+model.TaskTerminalReasonUsageResultLost)),
+			"the sweep never re-alerts for a row already in review")
+	})
+
+	t.Run("B2 task_missing is refused", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 604, 10_000, false)
+		task := acct.task(t, "task_b2_missing", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Unscoped().Delete(&model.Task{}, task.ID).Error)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		require.Equal(t, 1, summary.SentToReview)
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, start+1)
+		require.ErrorIs(t, err, model.ErrTaskTerminalSweepCannotExecute)
+		stored, err := model.GetTaskTerminalLedgerByID(ledger.ID)
+		require.NoError(t, err)
+		assert.Equal(t, model.BillingStateManualReview, stored.State)
+	})
+
+	t.Run("B2 plan_unreadable derives an executable refund plan", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 605, 10_000, false)
+		task := acct.task(t, "task_b2_corrupt", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", []byte("{not json")).Error)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		require.Equal(t, 1, summary.SentToReview)
+		require.Equal(t, model.TaskTerminalReasonPlanUnreadable, taskReceiptOf(t, task).Settlement.Reason)
+
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, start+1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
+		assert.Equal(t, 0, getTaskQuota(t, task.ID))
+		assert.True(t, taskReceiptOf(t, task).Settlement.Final)
+	})
+
+	t.Run("B2 a corrupt snapshot on a stuck applying row reaches review and can be resolved", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 608, 10_000, false)
+		task := acct.task(t, "task_b2_corrupt_stuck", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", []byte("{not json")).Error)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalApplyingGraceSeconds-60, start-taskTerminalApplyingGraceSeconds-60)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.StaleApplying)
+		assert.Equal(t, 1, summary.SentToReview)
+		stored := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStateManualReview, stored.State, "a corrupt row must not stay applying forever")
+		decoded, err := model.DecodeTaskTerminalPlan(stored.BillingSnapshot)
+		require.NoError(t, err, "the review row carries a readable document")
+		assert.Equal(t, model.TaskTerminalReasonApplyingStuck, decoded.ReviewReason)
+
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, start+1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
+	})
+
+	t.Run("B2 plan_quota_mismatch realigns the plan to the task row", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		alerts := captureSysErrors(t)
+		acct := newSettleAccount(t, 606, 10_000, false)
+		task := acct.task(t, "task_b2_mismatch", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, trackedTerminalRefundPlan(task, "upstream failed"))
+		require.NoError(t, err)
+		require.True(t, written)
+		// 任务行上的额度被别的路径改成 90（预扣被补扣过）：方案还停在 50。钱包相应多扣 40 使账自洽。
+		require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).Update("quota", 90).Error)
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", acct.userID).Update("quota", acct.wallet-90).Error)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1, start-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		assert.Equal(t, model.TaskTerminalReasonPlanQuotaMismatch, taskReceiptOf(t, task).Settlement.Reason)
+		assert.Equal(t, acct.wallet-90, getUserQuota(t, acct.userID))
+		assert.Contains(t, alerts.String(), "reason="+model.TaskTerminalReasonPlanQuotaMismatch)
+
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, start+1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		realigned, err := model.DecodeTaskTerminalPlan(terminalLedgerOf(t, task).BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, 90, realigned.PreQuota)
+		assert.Equal(t, 0, realigned.FinalQuota)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "the 90 reserve is refunded in full")
+		assert.Equal(t, 0, getTaskQuota(t, task.ID))
+	})
+
+	t.Run("B2 applying_stuck with a stored plan executes once after funds_untouched", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 607, 10_000, false)
+		task := acct.task(t, "task_b2_stuck", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		_, err = model.WriteTaskTerminalPlan(ledger.ID, trackedTerminalRefundPlan(task, "upstream failed"))
+		require.NoError(t, err)
+		claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, claimed)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalApplyingGraceSeconds-60, start-taskTerminalApplyingGraceSeconds-60)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		require.Equal(t, 1, summary.StaleApplying)
+		require.Equal(t, 1, summary.SentToReview)
+		require.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, start+1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the stored plan runs once the operator confirmed nothing moved")
+		assert.Equal(t, 2, terminalLedgerOf(t, task).AttemptCount, "the fencing counter keeps counting across attempts")
+	})
+}
+
+// 应修 7：批量失败只改还没到终态的任务；CAS 输掉的任务不按失败结算。
+func TestFailTasksByBulkUpdate_LeavesTerminalTasksAlone(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a task that reached SUCCESS concurrently is not overwritten or refunded", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 611, 10_000, false)
+		// 轮询器已经把任务置 SUCCESS 并结清；批量失败手里还是它在内存里的旧副本。
+		success := acct.task(t, "task_bulk_success", model.TaskStatusSuccess, 50, true, false)
+		SettleTrackedTerminalTask(ctx, &mockAdaptor{adjustReturn: 50}, success, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+		staleCopy := *success
+		staleCopy.Status = model.TaskStatusInProgress
+		// 另一个 SUCCESS 任务的台账行还是 pending（轮询器赢了 CAS 但还没结清）。
+		unsettled := acct.task(t, "task_bulk_success_pending", model.TaskStatusSuccess, 50, true, false)
+		_, err := model.EnsureTaskTerminalLedger(unsettled.ID, 50)
+		require.NoError(t, err)
+		unsettledCopy := *unsettled
+		unsettledCopy.Status = model.TaskStatusInProgress
+		// 真正还在进行中的任务会被批量失败并退款。
+		running := acct.task(t, "task_bulk_running", model.TaskStatusInProgress, 50, true, false)
+
+		failed, err := failTasksByBulkUpdate(ctx, []*model.Task{&staleCopy, &unsettledCopy, running},
+			map[string]any{"fail_reason": "channel unavailable", "status": "FAILURE", "progress": "100%"})
+		require.NoError(t, err)
+		require.Len(t, failed, 1)
+		assert.Equal(t, running.ID, failed[0].ID)
+
+		for _, task := range []*model.Task{success, unsettled} {
+			row, err := model.GetTaskForSettlement(task.ID)
+			require.NoError(t, err)
+			require.NotNil(t, row)
+			assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), row.Status, "a terminal task is never overwritten")
+		}
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "only the running task was refunded")
+		assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, success).State)
+		assert.Equal(t, 50, getTaskQuota(t, success.ID), "the SUCCESS settlement stands")
+		receipt := taskReceiptOf(t, success)
+		assert.Equal(t, ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		// 还没结清的成功任务保持 pending，等它自己的轮询/扫描按成功结算，不按失败退款。
+		assert.Equal(t, model.BillingStatePending, terminalLedgerOf(t, unsettled).State)
+		assert.Equal(t, 50, getTaskQuota(t, unsettled.ID))
+		assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, running).State)
+		assert.Equal(t, 0, getTaskQuota(t, running.ID))
+	})
+
+	t.Run("a claim error is counted as failed, not sent to review", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		alerts := captureSysErrors(t)
+		acct := newSettleAccount(t, 612, 10_000, false)
+		task := acct.task(t, "task_claim_error", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, trackedTerminalRefundPlan(task, "upstream failed"))
+		require.NoError(t, err)
+		require.True(t, written)
+		// 只让认领这一次更新失败（state/attempt_count/last_error/next_run_at/updated_at 五列）。
+		failure := injectTableWriteFailure(t, "update", "task_billing_ledgers", "state", "attempt_count", "last_error", "next_run_at", "updated_at")
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Positive(t, atomic.LoadInt32(&failure.hits))
+		assert.Equal(t, 1, summary.Due)
+		assert.Equal(t, 1, summary.Failed, "a database error is a failed row, not a review item")
+		assert.Zero(t, summary.SentToReview)
+		assert.Equal(t, model.BillingStatePending, terminalLedgerOf(t, task).State)
+		assert.Equal(t, 50, getTaskQuota(t, task.ID))
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+		assert.NotContains(t, alerts.String(), "task_settlement_manual_review:")
+		failure.disable()
+	})
+
+	t.Run("a deferral that loses the row to the stale pass is skipped, not reported as review", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		failure := injectTableWriteFailure(t, "update", "users", "quota")
+		acct := newSettleAccount(t, 613, 10_000, false)
+		task := acct.task(t, "task_defer_lost", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := trackedTerminalRefundPlan(task, "upstream failed")
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+		require.NoError(t, err)
+		require.True(t, written)
+		// 认领之后、延后之前，超期扫描把这一行转进了人工核对。
+		const callback = "test:task_terminal_move_row_to_review_before_defer"
+		require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+			if tx.Statement.Schema == nil || tx.Statement.Schema.Table != "task_billing_ledgers" {
+				return
+			}
+			updates, ok := tx.Statement.Dest.(map[string]any)
+			if !ok || len(updates) != 4 {
+				return
+			}
+			for _, key := range []string{"state", "last_error", "next_run_at", "updated_at"} {
+				if _, has := updates[key]; !has {
+					return
+				}
+			}
+			if err := tx.Exec("UPDATE task_billing_ledgers SET state = ? WHERE id = ?", model.BillingStateManualReview, ledger.ID).Error; err != nil {
+				tx.AddError(err)
+			}
+		}))
+		t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+
+		outcome := executeTaskTerminalPlan(ctx, ledger, plan, task, model.TaskTerminalAppliedByScan)
+		failure.disable()
+		assert.Equal(t, taskTerminalSkipped, outcome)
+		assert.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID))
+	})
+}
+
+// 应修 11：一轮扫描的行数上限由超期 applying 与到期 pending 共用。
+func TestTaskSettlementSweep_SharedPassLimit(t *testing.T) {
+	resetTaskTerminalSettlement(t)
+	previous := taskTerminalSweepLimit
+	taskTerminalSweepLimit = 2
+	t.Cleanup(func() { taskTerminalSweepLimit = previous })
+
+	acct := newSettleAccount(t, 621, 10_000, false)
+	start := common.GetTimestamp()
+	// 1 行超期 applying 占掉共享上限的一半，只给到期行留下 1 个名额。
+	stuck := acct.task(t, "task_limit_stuck", model.TaskStatusFailure, 50, true, false)
+	stuckLedger, err := model.EnsureTaskTerminalLedger(stuck.ID, 50)
+	require.NoError(t, err)
+	claimed, err := model.ClaimTaskTerminalLedger(stuckLedger.ID, start)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	ageLedger(t, stuckLedger.ID, start-taskTerminalApplyingGraceSeconds-60, start-taskTerminalApplyingGraceSeconds-60)
+	var due []*model.Task
+	for i := range 3 {
+		task := acct.task(t, fmt.Sprintf("task_limit_due_%d", i), model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		due = append(due, task)
+	}
+
+	summary, err := RunTaskSettlementSweepOnce(context.Background(), start)
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.StaleApplying)
+	assert.Equal(t, 1, summary.SentToReview)
+	assert.Equal(t, 1, summary.Due, "stale and due share one pass limit")
+	assert.Equal(t, 1, summary.Applied)
+
+	pending := 0
+	for _, task := range due {
+		if terminalLedgerOf(t, task).State == model.BillingStatePending {
+			pending++
+		}
+	}
+	assert.Equal(t, 2, pending, "rows over the limit wait for the next pass")
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
 }

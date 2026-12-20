@@ -66,7 +66,7 @@ func GetTaskReceipt(c *gin.Context) {
 		writeReceiptError(c, service.ReceiptErrInvalidRequest)
 		return
 	}
-	task, exists, err := model.GetByTaskId(c.GetInt("id"), taskID)
+	task, exists, err := model.GetTaskForReceipt(c.GetInt("id"), taskID)
 	if err != nil {
 		writeReceiptError(c, service.ReceiptErrQueryFailed)
 		return
@@ -80,7 +80,12 @@ func GetTaskReceipt(c *gin.Context) {
 		writeReceiptError(c, service.ReceiptErrTaskNotOwnedByToken)
 		return
 	}
-	receipt, code, err := service.BuildTaskReceipt(task, "")
+	// 任务由带幂等键的提交意向创建时，把当时的幂等键带上；查不到或属于别的令牌就留空。
+	idempotencyKey := ""
+	if intent, err := model.FindTaskSubmitIntentByPublicTaskID(task.TaskID); err == nil && intent != nil && intent.TokenId == c.GetInt("token_id") {
+		idempotencyKey = intent.IdempotencyKey
+	}
+	receipt, code, err := service.BuildTaskReceipt(task, idempotencyKey)
 	presentReceipt(c, receipt, code, err, require)
 }
 

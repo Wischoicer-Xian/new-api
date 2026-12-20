@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"sort"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -58,24 +60,74 @@ func GetBillingLogsByRequestID(requestID string) ([]*Log, error) {
 }
 
 // GetTaskBillingLogs returns the billing logs of one task: the logs written
-// under the task's submit request id whose other.task_id names the task. The
-// request id index serves the lookup; a task without a stored submit request id
-// has no logs to return.
+// under the task's submit request id whose other.task_id names the task, plus
+// the unaddressed logs the previous version wrote on settle / refund (they
+// carry other.task_id but no request id). The request id index serves the first
+// lookup; the second only looks at unaddressed consume / refund logs of the
+// task's user, which exist only for tasks settled before request ids were
+// recorded on those logs.
 func GetTaskBillingLogs(task *Task) ([]*Log, error) {
-	if task == nil || task.PrivateData.SubmitRequestId == "" {
+	if task == nil {
 		return nil, nil
 	}
-	logs, err := GetBillingLogsByRequestID(task.PrivateData.SubmitRequestId)
+	seen := map[int]bool{}
+	var owned []*Log
+	if task.PrivateData.SubmitRequestId != "" {
+		logs, err := GetBillingLogsByRequestID(task.PrivateData.SubmitRequestId)
+		if err != nil {
+			return nil, err
+		}
+		for _, lg := range logs {
+			if lg == nil || !logNamesTask(lg, task.TaskID) {
+				continue
+			}
+			seen[lg.Id] = true
+			owned = append(owned, lg)
+		}
+	}
+	legacy, err := getTaskLogsWithoutRequestID(task)
 	if err != nil {
 		return nil, err
 	}
-	owned := make([]*Log, 0, len(logs))
-	for _, lg := range logs {
-		if lg == nil {
+	for _, lg := range legacy {
+		if lg == nil || seen[lg.Id] {
 			continue
 		}
-		otherMap, _ := common.StrToMap(lg.Other)
-		if common.WischoicerMapString(otherMap, "task_id") == task.TaskID {
+		owned = append(owned, lg)
+	}
+	sort.SliceStable(owned, func(i, j int) bool {
+		if owned[i].CreatedAt != owned[j].CreatedAt {
+			return owned[i].CreatedAt < owned[j].CreatedAt
+		}
+		return owned[i].Id < owned[j].Id
+	})
+	return owned, nil
+}
+
+func logNamesTask(lg *Log, taskID string) bool {
+	otherMap, _ := common.StrToMap(lg.Other)
+	return common.WischoicerMapString(otherMap, "task_id") == taskID
+}
+
+// getTaskLogsWithoutRequestID finds the logs the previous version wrote
+// without a request id: other.task_id still names the task. The match is a
+// LIKE on the JSON text followed by an exact check. Task ids made of the
+// characters below need no escape; anything else skips the fallback lookup.
+func getTaskLogsWithoutRequestID(task *Task) ([]*Log, error) {
+	if task.TaskID == "" || strings.ContainsAny(task.TaskID, "%\\'\"") {
+		return nil, nil
+	}
+	pattern := `%"task_id":"` + task.TaskID + `"%`
+	var rows []*Log
+	err := LOG_DB.Where("type IN ? AND user_id = ? AND (request_id = '' OR request_id IS NULL) AND other LIKE ?",
+		[]int{LogTypeConsume, LogTypeRefund}, task.UserId, pattern).
+		Order("created_at ASC").Order("id ASC").Limit(500).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	owned := make([]*Log, 0, len(rows))
+	for _, lg := range rows {
+		if lg != nil && logNamesTask(lg, task.TaskID) {
 			owned = append(owned, lg)
 		}
 	}

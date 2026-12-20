@@ -70,6 +70,7 @@ const (
 	ReceiptWarnSubmitNeedsReview       = "submit_needs_review"
 	ReceiptWarnSubmitRefundUntracked   = "submit_rejection_refund_untracked"
 	ReceiptWarnSubmitOutcomeUnrecorded = "submit_outcome_unrecorded"
+	ReceiptWarnPlanUnreadable          = "settlement_plan_unreadable"
 )
 
 // Receipt error codes, the error.code of a non-200 receipt response.
@@ -92,6 +93,7 @@ const (
 	ReceiptReasonSubmissionInProgress = "submission_in_progress"
 	ReceiptReasonManualConfirmed      = "manual_confirmed"
 	ReceiptReasonApplyingStuck        = model.TaskTerminalReasonApplyingStuck
+	ReceiptReasonPlanUnreadable       = model.TaskTerminalReasonPlanUnreadable
 	ReceiptReasonRetryScheduled       = "retry_scheduled"
 )
 
@@ -315,7 +317,13 @@ func terminalSettlement(task *model.Task, ledger *model.TaskBillingLedger, logs 
 		}
 		return legacyDerivedSettlement(task, logs, warnings)
 	}
-	plan, _ := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	plan, decodeErr := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	planUnreadable := decodeErr != nil || plan == nil
+	if planUnreadable {
+		// 快照损坏：没有可读的金额与依据，按没有方案处理并标出来。
+		plan = &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal}
+		*warnings = append(*warnings, ReceiptWarnPlanUnreadable)
+	}
 	settlement := ReceiptSettlement{
 		Kind: ReceiptKindNone, Authoritative: true, AmountSource: ReceiptAmountLedger,
 		RecordID: ledger.ID, Revision: ledger.AttemptCount, UpdatedAt: ledger.UpdatedAt,
@@ -328,6 +336,24 @@ func terminalSettlement(task *model.Task, ledger *model.TaskBillingLedger, logs 
 		preQuota = ledger.QuotaAmount
 	}
 	settlement.PreQuota = quotaPtr(preQuota)
+	if planUnreadable {
+		// 金额读不出来的行不能报成已结清：进了人工核对或已经 applied 的行都按待核对返回，
+		// 由操作者收口；还在 pending / applying 的行如实显示。
+		settlement.Kind, settlement.AmountSource = ReceiptKindNone, ReceiptAmountUnavailable
+		switch ledger.State {
+		case model.BillingStateApplied, model.BillingStateManualReview:
+			settlement.State, settlement.NeedsReview, settlement.Reason = ReceiptStateManualReview, true, ReceiptReasonPlanUnreadable
+		case model.BillingStateApplying:
+			if now-ledger.UpdatedAt > taskTerminalApplyingGraceSeconds {
+				settlement.State, settlement.NeedsReview, settlement.Reason = ReceiptStateManualReview, true, ReceiptReasonApplyingStuck
+			} else {
+				settlement.State = ReceiptStatePending
+			}
+		default:
+			settlement.State = ReceiptStatePending
+		}
+		return settlement
+	}
 	switch ledger.State {
 	case model.BillingStateApplied:
 		settlement.Final = true
@@ -500,9 +526,15 @@ func BuildRequestReceipt(userID, tokenID int, requestID string) (*TaskReceipt, s
 	if err != nil {
 		return nil, ReceiptErrQueryFailed, err
 	}
-	logs, err := model.GetBillingLogsByRequestID(requestID)
-	if err != nil {
-		return nil, ReceiptErrQueryFailed, err
+	logs, logsErr := model.GetBillingLogsByRequestID(requestID)
+	if logsErr != nil {
+		// 日志库读不到：有 hold 时照常由 hold 给出状态与 final（entries 为空、带警告）；
+		// 连 hold 都没有就无从判断这次调用是否存在，返回查询失败。
+		if hold == nil {
+			return nil, ReceiptErrQueryFailed, logsErr
+		}
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnLogsUnavailable)
+		logs = nil
 	}
 	// 异步任务的提交、结算、退款日志带着提交请求的 ID，而提交日志在任务结清之前就写了：
 	// 它们证明不了这次调用的钱已结清。同步回执只认同步调用自己的日志。
@@ -730,24 +762,32 @@ func logOtherMap(lg *model.Log) map[string]any {
 	return otherMap
 }
 
-// logBillingStage reads the WIS-499 stage stamped on attributed logs.
+// logBillingStage reads the stage stamped on a log: under other.wischoicer for
+// attributed logs (WIS-499), at the top level of other for unattributed task
+// logs.
 func logBillingStage(lg *model.Log) string {
 	otherMap := logOtherMap(lg)
-	w, _ := otherMap["wischoicer"].(map[string]any)
-	if w == nil {
-		return ""
+	if w, _ := otherMap["wischoicer"].(map[string]any); w != nil {
+		if stage := common.WischoicerMapString(w, "billing_stage"); stage != "" {
+			return stage
+		}
 	}
-	return common.WischoicerMapString(w, "billing_stage")
+	return common.WischoicerMapString(otherMap, "billing_stage")
 }
 
-// taskLogStage names the stage of a task's usage log. Attributed logs carry
-// their stage; otherwise the first consume log is the submission and any later
-// consume log is a difference settlement.
+// taskLogStage names the stage of a task's usage log. A log carries its stage;
+// the stage wins over position, so cleaning up the submit log never renames the
+// settle log. Logs written before the stage was stamped fall back to the old
+// rule: the first consume log is the submission, any later one is a difference
+// settlement.
 func taskLogStage(lg *model.Log, firstConsume bool) string {
 	if lg.Type == model.LogTypeRefund {
 		return common.WischoicerStageRefund
 	}
-	if logBillingStage(lg) == common.WischoicerStageSubmit || firstConsume {
+	if stage := logBillingStage(lg); stage == common.WischoicerStageSubmit || stage == common.WischoicerStageSettle {
+		return stage
+	}
+	if firstConsume {
 		return common.WischoicerStageSubmit
 	}
 	return common.WischoicerStageSettle

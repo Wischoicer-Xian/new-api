@@ -647,9 +647,10 @@ func injectWischoicerConsumeOther(other *LogOther, c *gin.Context, billingStage 
 	return other
 }
 
-// stampWischoicerBillingStage 把 billing_stage 盖到异步日志 other.wischoicer 上。
-// 异步 settle/refund 的归因由 taskBillingOther 从 task.PrivateData 快照预置；
-// billing_stage 由调用方按差额/退款语义传入。无 wischoicer 时不写入。
+// stampWischoicerBillingStage 把 billing_stage 盖到日志上：有归因时盖在 other.wischoicer 里，
+// 没有归因的任务日志盖在 other 顶层。异步 settle/refund 的归因由 taskBillingOther 从
+// task.PrivateData 快照预置；billing_stage 由调用方按差额/退款语义传入。回执的 entry_id 按
+// 阶段命名，阶段必须在日志里写着，不能靠「查询结果里的第一条」去猜。
 func stampWischoicerBillingStage(other *LogOther, billingStage string) *LogOther {
 	if !common.WischoicerIsValidBillingStage(billingStage) || other == nil {
 		return other
@@ -657,7 +658,9 @@ func stampWischoicerBillingStage(other *LogOther, billingStage string) *LogOther
 	if w, ok := copyLogOtherPublicMap(other, "wischoicer"); ok {
 		w["billing_stage"] = billingStage
 		other.SetPublic("wischoicer", w)
+		return other
 	}
+	other.SetPublic("billing_stage", billingStage)
 	return other
 }
 

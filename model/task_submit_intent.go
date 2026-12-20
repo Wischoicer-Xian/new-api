@@ -22,14 +22,14 @@ type TaskSubmitIntent struct {
 	// TokenId is the token that submitted the request. The submit receipt
 	// resolves an idempotency key to its owner token through it. Rows written
 	// before the column existed hold 0 and belong to no token.
-	TokenId         int    `json:"token_id" gorm:"index:idx_task_submit_intent_receipt,priority:3"`
+	TokenId         int    `json:"token_id" gorm:"index:idx_task_submit_intent_receipt,priority:4"`
 	IdempotencyKey  string `json:"idempotency_key" gorm:"type:varchar(191);uniqueIndex:uk_task_submit_intent,priority:3;index:idx_task_submit_intent_receipt,priority:2"`
 	RequestHash     string `json:"request_hash" gorm:"type:varchar(64)"`
 	State           string `json:"state" gorm:"type:varchar(30);index"`
 	PublicTaskID    string `json:"public_task_id" gorm:"type:varchar(64);index"`
 	UpstreamTaskID  string `json:"upstream_task_id" gorm:"type:varchar(191);index"`
 	FailureCategory string `json:"failure_category" gorm:"type:varchar(64)"`
-	CreatedAt       int64  `json:"created_at" gorm:"index;index:idx_task_submit_intent_receipt,priority:4"`
+	CreatedAt       int64  `json:"created_at" gorm:"index;index:idx_task_submit_intent_receipt,priority:3"`
 	UpdatedAt       int64  `json:"updated_at"`
 }
 
@@ -86,8 +86,12 @@ func CreateOrGetTaskSubmitIntent(intent *TaskSubmitIntent) (created bool, stored
 		return false, stored, ErrTaskSubmitIntentPending
 	}
 	if stored.State == TaskSubmitIntentStateRejected {
+		// 回收一条被拒的意向重新使用：令牌可能换了（同用户另一个子 Key），回执时间窗也
+		// 从这一次提交起算，所以 token_id 与 created_at 都跟着这次提交走。
+		now := common.GetTimestamp()
 		claim := DB.Model(stored).Where("state = ?", TaskSubmitIntentStateRejected).Updates(map[string]any{
-			"state": TaskSubmitIntentStateRecording, "failure_category": "", "updated_at": common.GetTimestamp(),
+			"state": TaskSubmitIntentStateRecording, "failure_category": "", "token_id": intent.TokenId,
+			"public_task_id": "", "upstream_task_id": "", "created_at": now, "updated_at": now,
 		})
 		if claim.Error != nil {
 			return false, nil, claim.Error
@@ -95,7 +99,9 @@ func CreateOrGetTaskSubmitIntent(intent *TaskSubmitIntent) (created bool, stored
 		if claim.RowsAffected != 1 {
 			return false, stored, ErrTaskSubmitIntentPending
 		}
-		stored.State = TaskSubmitIntentStateRecording
+		stored.State, stored.FailureCategory = TaskSubmitIntentStateRecording, ""
+		stored.TokenId, stored.PublicTaskID, stored.UpstreamTaskID = intent.TokenId, "", ""
+		stored.CreatedAt, stored.UpdatedAt = now, now
 		return true, stored, nil
 	}
 	return false, stored, nil
@@ -133,6 +139,23 @@ func MarkTaskSubmitIntentOutcome(intentID int64, state, category string) error {
 	}).Error
 }
 
+// FindTaskSubmitIntentByPublicTaskID returns the accepted intent that created a
+// task, or nil. The task receipt reads the client's idempotency key from it.
+func FindTaskSubmitIntentByPublicTaskID(publicTaskID string) (*TaskSubmitIntent, error) {
+	if publicTaskID == "" {
+		return nil, nil
+	}
+	var row TaskSubmitIntent
+	err := DB.Where("public_task_id = ? AND state = ?", publicTaskID, TaskSubmitIntentStateAccepted).Order("id DESC").Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
 // AttachTaskSubmitIntentHoldRef keeps holdRef on an unknown intent: the public
 // task id pre-allocated for the submission, which is also the strict sub-key
 // hold id. No task row exists for an unknown intent, and the submit receipt
@@ -151,7 +174,7 @@ const TaskSubmitIntentReceiptLookbackSeconds = 7 * 24 * 60 * 60
 
 // FindTaskSubmitIntentsByIdempotencyKey returns the intents a user created with
 // one idempotency key within the receipt lookback window. The receipt index
-// (owner, key, token, created_at) serves the lookup.
+// (owner, key, created_at, token_id) serves the lookup.
 func FindTaskSubmitIntentsByIdempotencyKey(userID int, idempotencyKey string, since int64) ([]*TaskSubmitIntent, error) {
 	var intents []*TaskSubmitIntent
 	err := DB.Where("owner_user_id = ? AND idempotency_key = ? AND created_at >= ?", userID, idempotencyKey, since).

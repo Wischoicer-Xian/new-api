@@ -311,7 +311,8 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.PublicTaskID == "" && !p.StrictQuotaCap &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil && p.SettlementVersion == 0 {
+		!p.ResultDiscarded && p.RequestPlugins == nil && p.SettlementVersion == 0 &&
+		p.SubmitRequestId == "" && p.SubmitUpstreamRequestId == "" && p.Wischoicer == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -781,6 +782,23 @@ func TaskBulkUpdateByID(ids []int64, params map[string]any) error {
 	return DB.Model(&Task{}).
 		Where("id in (?)", ids).
 		Updates(params).Error
+}
+
+// TaskBulkFailIfNotTerminal updates the given tasks only while they have not
+// reached a terminal state. Unlike TaskBulkUpdateByID it carries a guard: a
+// task that a poller moved to SUCCESS concurrently is never overwritten with
+// FAILURE. It returns how many rows it changed.
+func TaskBulkFailIfNotTerminal(ids []int64, params map[string]any) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := DB.Model(&Task{}).
+		Where("id in (?) AND status NOT IN ?", ids, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).
+		Updates(params)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
 }
 
 type TaskQuotaUsage struct {

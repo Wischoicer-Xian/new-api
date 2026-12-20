@@ -95,6 +95,18 @@ type TaskTerminalPlan struct {
 	TieredUsageFacts map[string]any     `json:"tiered_usage_facts,omitempty"`
 	MatchedTier      string             `json:"matched_tier,omitempty"`
 
+	// FundingStep records what the money step of this plan is known to have done:
+	// TaskTerminalFundingStepMoved once the funding adjustment or refund returned
+	// successfully, TaskTerminalFundingStepNotMoved when it failed before moving
+	// anything or an operator confirmed it never ran. Empty when nobody knows (a
+	// worker died in the middle of the step). funds_untouched is only accepted
+	// while this is not moved.
+	FundingStep string `json:"funding_step,omitempty"`
+	// RetryBase is the row's attempt_count when an operator returned the row to
+	// pending. attempt_count itself never resets: it is the fencing token that
+	// keeps an overtaken worker from matching a later claim. The retry budget of
+	// the new series counts attempts after this base.
+	RetryBase int `json:"retry_base,omitempty"`
 	// Result fields, filled when the row leaves the executing states.
 	ReviewReason     string                        `json:"review_reason,omitempty"`
 	AppliedBy        string                        `json:"applied_by,omitempty"`
@@ -111,6 +123,20 @@ type TaskTerminalManualResolution struct {
 	AdminID    int    `json:"admin_id"`
 	ResolvedAt int64  `json:"resolved_at"`
 }
+
+// Funding steps recorded on a plan.
+const (
+	TaskTerminalFundingStepMoved    = "moved"
+	TaskTerminalFundingStepNotMoved = "not_moved"
+)
+
+// Plan reasons the ledger derives itself when an operator confirms that no
+// money moved on a row that never had a plan. They match the reasons the
+// service writes on decided plans.
+const (
+	taskTerminalPlanReasonReconciled = "reconciled_by_scan"
+	taskTerminalPlanReasonPerCall    = "per_call"
+)
 
 // HasPlan reports whether a settlement plan has been decided for the row.
 func (p *TaskTerminalPlan) HasPlan() bool {
@@ -240,14 +266,29 @@ func ClaimTaskTerminalLedger(ledgerID int64, now int64) (bool, error) {
 	})
 }
 
-// FinishTaskTerminalLedger takes applying → applied and stores the result.
-func FinishTaskTerminalLedger(ledgerID int64, plan *TaskTerminalPlan, now int64) error {
+// transitionTaskTerminalLedgerAt is transitionTaskTerminalLedger pinned to one
+// attempt. A worker whose claim was overtaken (a stale pass moved the row to
+// review, an operator returned it and another worker claimed it again) cannot
+// finish or defer the newer attempt.
+func transitionTaskTerminalLedgerAt(ledgerID int64, fromStates []string, attempt int, changes map[string]any) (bool, error) {
+	result := DB.Model(&TaskBillingLedger{}).
+		Where("id = ? AND stage = ? AND state IN ? AND attempt_count = ?", ledgerID, TaskBillingTerminal, fromStates, attempt).
+		Updates(changes)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// FinishTaskTerminalLedger takes applying → applied and stores the result. The
+// update is pinned to the attempt that claimed the row.
+func FinishTaskTerminalLedger(ledgerID int64, plan *TaskTerminalPlan, attempt int, now int64) error {
 	plan.SettledAt = now
 	snapshot, err := plan.JSON()
 	if err != nil {
 		return err
 	}
-	ok, err := transitionTaskTerminalLedger(ledgerID, []string{BillingStateApplying}, map[string]any{
+	ok, err := transitionTaskTerminalLedgerAt(ledgerID, []string{BillingStateApplying}, attempt, map[string]any{
 		"state":            BillingStateApplied,
 		"billing_snapshot": json.RawMessage(snapshot),
 		"last_error":       "",
@@ -257,7 +298,7 @@ func FinishTaskTerminalLedger(ledgerID int64, plan *TaskTerminalPlan, now int64)
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("task terminal ledger %d left the applying state before it could be finished", ledgerID)
+		return fmt.Errorf("task terminal ledger %d left the applying state (or another attempt took it) before it could be finished", ledgerID)
 	}
 	return nil
 }
@@ -280,17 +321,18 @@ func MarkTaskTerminalLedgerApplied(ledgerID int64, plan *TaskTerminalPlan, fromS
 	})
 }
 
-// DeferTaskTerminalLedger returns applying → pending with a backoff. The money
-// step reported that it did not move funds, so the retained plan is safe to
-// execute again.
-func DeferTaskTerminalLedger(ledgerID int64, lastError string, nextRunAt int64, now int64) error {
-	_, err := transitionTaskTerminalLedger(ledgerID, []string{BillingStateApplying}, map[string]any{
+// DeferTaskTerminalLedger returns applying → pending with a backoff, only while
+// the row is still on the attempt that claimed it. The money step reported that
+// it did not move funds, so the retained plan is safe to execute again. It
+// reports false when the row moved on in the meantime (for example a stale pass
+// sent it to review).
+func DeferTaskTerminalLedger(ledgerID int64, lastError string, nextRunAt int64, attempt int, now int64) (bool, error) {
+	return transitionTaskTerminalLedgerAt(ledgerID, []string{BillingStateApplying}, attempt, map[string]any{
 		"state":       BillingStatePending,
 		"last_error":  truncateTaskTerminalError(lastError),
 		"next_run_at": nextRunAt,
 		"updated_at":  now,
 	})
-	return err
 }
 
 // SendTaskTerminalLedgerToReview moves the row to manual_review from any of
@@ -310,13 +352,38 @@ func SendTaskTerminalLedgerToReview(ledgerID int64, reason string, fromStates []
 	})
 }
 
-// SendStuckTaskTerminalLedgerToReview is the sweep's path for a row that has
-// been applying beyond the grace period. It carries no plan: the row's own
-// document is kept and only the review reason is stamped onto it.
-func SendStuckTaskTerminalLedgerToReview(ledger *TaskBillingLedger, reason string, now int64) (bool, error) {
-	plan, err := DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+// SendTaskTerminalLedgerApplyingToReview moves an applying row to manual_review,
+// pinned to the attempt that claimed it.
+func SendTaskTerminalLedgerApplyingToReview(ledgerID int64, reason string, attempt int, plan *TaskTerminalPlan, now int64) (bool, error) {
+	plan.ReviewReason = reason
+	snapshot, err := plan.JSON()
 	if err != nil {
 		return false, err
+	}
+	return transitionTaskTerminalLedgerAt(ledgerID, []string{BillingStateApplying}, attempt, map[string]any{
+		"state":            BillingStateManualReview,
+		"billing_snapshot": json.RawMessage(snapshot),
+		"last_error":       truncateTaskTerminalError(reason),
+		"next_run_at":      0,
+		"updated_at":       now,
+	})
+}
+
+// SendStuckTaskTerminalLedgerToReview is the sweep's path for a row that has
+// been applying beyond the grace period. It keeps the row's own document and
+// only stamps the review reason onto it. A document that cannot be decoded is
+// replaced by a readable one: the row has to reach manual review, it must not
+// stay applying forever.
+func SendStuckTaskTerminalLedgerToReview(ledger *TaskBillingLedger, reason string, now int64) (bool, error) {
+	plan, err := DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	if err != nil || plan == nil {
+		plan = newTaskTerminalPlan(TaskTerminalPhaseTerminal)
+	}
+	if plan.Schema == "" {
+		plan.Schema = taskTerminalPlanSchema
+	}
+	if plan.Phase == "" {
+		plan.Phase = TaskTerminalPhaseTerminal
 	}
 	return SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{BillingStateApplying}, plan, now)
 }
@@ -332,6 +399,9 @@ func truncateTaskTerminalError(text string) string {
 // ListDueTaskTerminalLedgers returns pending terminal rows whose backoff has
 // elapsed. The state index serves the lookup; the tasks table is not scanned.
 func ListDueTaskTerminalLedgers(now int64, limit int) ([]*TaskBillingLedger, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	var ledgers []*TaskBillingLedger
 	err := DB.Where("stage = ? AND state = ? AND next_run_at <= ?", TaskBillingTerminal, BillingStatePending, now).
 		Order("next_run_at ASC").Order("id ASC").Limit(limit).Find(&ledgers).Error
@@ -341,6 +411,9 @@ func ListDueTaskTerminalLedgers(now int64, limit int) ([]*TaskBillingLedger, err
 // ListStaleApplyingTaskTerminalLedgers returns terminal rows that have been
 // applying for longer than graceSeconds. Such a row may have moved money.
 func ListStaleApplyingTaskTerminalLedgers(now int64, graceSeconds int64, limit int) ([]*TaskBillingLedger, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	var ledgers []*TaskBillingLedger
 	err := DB.Where("stage = ? AND state = ? AND updated_at < ?", TaskBillingTerminal, BillingStateApplying, now-graceSeconds).
 		Order("updated_at ASC").Order("id ASC").Limit(limit).Find(&ledgers).Error
@@ -387,13 +460,34 @@ func GetTaskTerminalLedgerByID(ledgerID int64) (*TaskBillingLedger, error) {
 // automatic is left to execute it, so only funds_handled closes the row.
 var ErrTaskTerminalSubmitPhaseManualOnly = errors.New("task terminal ledger: a submit-stage settlement can only be closed as funds_handled")
 
+// ErrTaskTerminalFundingAlreadyMoved is returned when funds_untouched is
+// submitted for a row whose funding step already succeeded. Replaying that plan
+// would move money twice; the row must be closed as funds_handled.
+var ErrTaskTerminalFundingAlreadyMoved = errors.New("task terminal ledger: the settlement already moved funds; close it as funds_handled")
+
+// ErrTaskTerminalSweepCannotExecute is returned when funds_untouched is
+// submitted for a row the sweep has no plan it could execute: the task row is
+// gone, or the settlement depended on a usage result that no longer exists.
+// Returning such a row to pending would only send it back to review.
+var ErrTaskTerminalSweepCannotExecute = errors.New("task terminal ledger: the sweep has no settlement it can execute for this row; close it as funds_handled")
+
 // ResolveTaskTerminalLedgerReview records an operator's conclusion on a
 // manual_review row. funds_handled closes the row as applied (the receipt
 // becomes final); netQuota is the net amount the operator verified was charged
 // in the end, which the receipt then reports in place of the plan's target.
-// funds_untouched puts it back to pending with its retries reset, so the sweep
-// executes the retained plan or re-derives one from evidence. Neither decision
-// moves money here.
+//
+// funds_untouched puts the row back to pending with its retries reset so the
+// sweep executes a plan, but only when nothing is known to have moved:
+//   - a row whose plan records that the funding step succeeded is refused:
+//     replaying that plan would move money twice, so it must be closed as
+//     funds_handled;
+//   - a submit-stage row is refused: nothing is left that could run its plan;
+//   - a row without an executable plan is refused too, so it never bounces
+//     between pending and review. When a plan can be derived from the task's
+//     current state (a failed task is refunded in full) that plan is stored on
+//     the row.
+//
+// Neither decision moves money here.
 func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, netQuota int, resolution *TaskTerminalManualResolution, now int64) (bool, error) {
 	ledger, err := GetTaskTerminalLedgerByID(ledgerID)
 	if err != nil {
@@ -402,20 +496,34 @@ func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, netQuota i
 	if ledger == nil || ledger.State != BillingStateManualReview {
 		return false, nil
 	}
-	plan, err := DecodeTaskTerminalPlan(ledger.BillingSnapshot)
-	if err != nil {
-		return false, err
+	plan, decodeErr := DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	if decodeErr != nil || plan == nil {
+		// 快照损坏：按没有方案处理，人工结论会把它重写成一份可读的文档。
+		plan = newTaskTerminalPlan(TaskTerminalPhaseTerminal)
 	}
 	plan.ManualResolution = resolution
 	switch decision {
 	case TaskTerminalReviewDecisionFundsHandled:
 		plan.AppliedBy = TaskTerminalAppliedByManual
 		plan.NetQuota = netQuota
+		plan.FundingStep = ""
+		plan.ReviewReason = ""
 		return MarkTaskTerminalLedgerApplied(ledgerID, plan, []string{BillingStateManualReview}, now)
 	case TaskTerminalReviewDecisionFundsUntouched:
 		if plan.Phase == TaskTerminalPhaseSubmit {
 			return false, ErrTaskTerminalSubmitPhaseManualOnly
 		}
+		if plan.FundingStep == TaskTerminalFundingStepMoved {
+			return false, ErrTaskTerminalFundingAlreadyMoved
+		}
+		if err := prepareTerminalPlanForSweep(ledger, plan); err != nil {
+			return false, err
+		}
+		// 操作者确认资金没动过：以人工结论作为证据写进方案。attempt_count 不归零（它是
+		// 认领的栅栏令牌），新的重试预算从这一刻的计数起算。
+		plan.FundingStep = TaskTerminalFundingStepNotMoved
+		plan.RetryBase = ledger.AttemptCount
+		plan.ReviewReason = ""
 		snapshot, err := plan.JSON()
 		if err != nil {
 			return false, err
@@ -424,13 +532,73 @@ func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, netQuota i
 			"state":            BillingStatePending,
 			"billing_snapshot": json.RawMessage(snapshot),
 			"last_error":       "",
-			"attempt_count":    0,
 			"next_run_at":      now,
 			"updated_at":       now,
 		})
 	default:
 		return false, fmt.Errorf("task terminal ledger: unknown review decision %q", decision)
 	}
+}
+
+// prepareTerminalPlanForSweep makes sure a plan on a row returned to pending can
+// be executed by the sweep as it stands.
+func prepareTerminalPlanForSweep(ledger *TaskBillingLedger, plan *TaskTerminalPlan) error {
+	if plan.Schema == "" {
+		plan.Schema = taskTerminalPlanSchema
+	}
+	if plan.Phase == "" {
+		plan.Phase = TaskTerminalPhaseTerminal
+	}
+	task, err := GetTaskForSettlement(ledger.TaskDBID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrTaskTerminalSweepCannotExecute
+	}
+	if !plan.HasPlan() {
+		derived, ok := derivableTerminalPlanForSweep(task)
+		if !ok {
+			return ErrTaskTerminalSweepCannotExecute
+		}
+		derived.ManualResolution = plan.ManualResolution
+		*plan = *derived
+		return nil
+	}
+	if task.Quota != plan.PreQuota {
+		// 方案与任务行的额度对不上（plan_quota_mismatch）：人工已确认资金没动过，
+		// 以任务行当前的额度作为预扣额重新对齐方案。
+		plan.PreQuota = task.Quota
+		switch plan.Kind {
+		case TaskTerminalKindRefund:
+			plan.FinalQuota = 0
+		case TaskTerminalKindNone:
+			plan.FinalQuota = task.Quota
+		}
+		plan.Clamped = task.PrivateData.StrictQuotaCap && plan.Kind == TaskTerminalKindRecalc && plan.FinalQuota > plan.PreQuota
+	}
+	return nil
+}
+
+// derivableTerminalPlanForSweep is the plan the sweep executes after an operator
+// confirmed that no money moved on a row that never had one: a failed task is
+// refunded in full, a per-call success only releases its hold. Anything else
+// would need a usage result that is no longer there.
+func derivableTerminalPlanForSweep(task *Task) (*TaskTerminalPlan, bool) {
+	if task.Status == TaskStatusFailure {
+		plan := newTaskTerminalPlan(TaskTerminalPhaseTerminal)
+		plan.Kind, plan.Reason, plan.RefundReason = TaskTerminalKindRefund, taskTerminalPlanReasonReconciled, task.FailReason
+		plan.PreQuota, plan.FinalQuota = task.Quota, 0
+		return plan, true
+	}
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
+		plan := newTaskTerminalPlan(TaskTerminalPhaseTerminal)
+		plan.Reason = taskTerminalPlanReasonPerCall
+		plan.Kind = TaskTerminalKindNone
+		plan.PreQuota, plan.FinalQuota = task.Quota, task.Quota
+		return plan, true
+	}
+	return nil, false
 }
 
 // GetTaskQuotaForSettlement reads the persisted quota of one task without
@@ -440,6 +608,23 @@ func GetTaskQuotaForSettlement(taskDBID int64) (int, error) {
 	var quota int
 	err := DB.Model(&Task{}).Select("quota").Where("id = ?", taskDBID).Scan(&quota).Error
 	return quota, err
+}
+
+// GetTaskForReceipt loads one task of a user for its receipt without the data
+// column (which can hold large upstream payloads the receipt never reads).
+func GetTaskForReceipt(userID int, taskID string) (*Task, bool, error) {
+	if taskID == "" {
+		return nil, false, nil
+	}
+	var task Task
+	err := DB.Omit("data").Where("user_id = ? and task_id = ?", userID, taskID).First(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return &task, true, nil
 }
 
 // GetTaskForSettlement loads a task for the sweep, without the data column the

@@ -53,26 +53,34 @@ func ListTaskSettlementReviews(c *gin.Context) {
 	}
 	ledgers, total, err := model.ListTaskTerminalLedgersForReview(page, pageSize)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 		return
 	}
 	items := make([]map[string]any, 0, len(ledgers))
 	for _, ledger := range ledgers {
-		plan, _ := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		plan, decodeErr := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		planUnreadable := decodeErr != nil || plan == nil
+		if planUnreadable {
+			// 一条坏行不能让整个列表接口失败：标出来，操作者照样能看到台账与任务字段。
+			plan = &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal,
+				ReviewReason: model.TaskTerminalReasonPlanUnreadable}
+		}
 		item := map[string]any{
-			"ledgerId":   ledger.ID,
-			"taskDbId":   ledger.TaskDBID,
-			"state":      ledger.State,
-			"quota":      ledger.QuotaAmount,
-			"reason":     plan.ReviewReason,
-			"lastError":  ledger.LastError,
-			"phase":      plan.Phase,
-			"planKind":   plan.Kind,
-			"preQuota":   plan.PreQuota,
-			"finalQuota": plan.FinalQuota,
-			"attempts":   ledger.AttemptCount,
-			"createdAt":  ledger.CreatedAt,
-			"updatedAt":  ledger.UpdatedAt,
+			"ledgerId":       ledger.ID,
+			"taskDbId":       ledger.TaskDBID,
+			"state":          ledger.State,
+			"quota":          ledger.QuotaAmount,
+			"reason":         plan.ReviewReason,
+			"lastError":      ledger.LastError,
+			"phase":          plan.Phase,
+			"planKind":       plan.Kind,
+			"preQuota":       plan.PreQuota,
+			"finalQuota":     plan.FinalQuota,
+			"fundingStep":    plan.FundingStep,
+			"planUnreadable": planUnreadable,
+			"attempts":       ledger.AttemptCount,
+			"createdAt":      ledger.CreatedAt,
+			"updatedAt":      ledger.UpdatedAt,
 		}
 		task, err := model.GetTaskForSettlement(ledger.TaskDBID)
 		switch {
@@ -128,7 +136,7 @@ func ResolveTaskSettlementReview(c *gin.Context) {
 	}
 	ledger, err := model.GetTaskTerminalLedgerByID(ledgerID)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 		return
 	}
 	if ledger == nil {
@@ -140,11 +148,16 @@ func ResolveTaskSettlementReview(c *gin.Context) {
 	}
 	resolved, err := model.ResolveTaskTerminalLedgerReview(ledgerID, req.Decision, netQuota, resolution, common.GetTimestamp())
 	if err != nil {
-		if errors.Is(err, model.ErrTaskTerminalSubmitPhaseManualOnly) {
+		switch {
+		case errors.Is(err, model.ErrTaskTerminalSubmitPhaseManualOnly):
 			common.ApiErrorStatus(c, http.StatusConflict, errors.New("a submit-stage settlement can only be closed as funds_handled"))
-			return
+		case errors.Is(err, model.ErrTaskTerminalFundingAlreadyMoved):
+			common.ApiErrorStatus(c, http.StatusConflict, errors.New("the settlement already moved funds; close it as funds_handled"))
+		case errors.Is(err, model.ErrTaskTerminalSweepCannotExecute):
+			common.ApiErrorStatus(c, http.StatusConflict, errors.New("the sweep has no settlement it can execute for this row; close it as funds_handled"))
+		default:
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 		}
-		common.ApiError(c, err)
 		return
 	}
 	if !resolved {
