@@ -240,7 +240,7 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		claimed, err := ClaimTaskTerminalLedger(ledger.ID, now)
 		require.NoError(t, err)
 		require.True(t, claimed)
-		deferred, err := DeferTaskTerminalLedger(ledger.ID, "funding refund did not complete", now+60, 1, now)
+		deferred, err := DeferTaskTerminalLedger(ledger.ID, plan, "funding refund did not complete", now+60, 1, now)
 		require.NoError(t, err)
 		require.True(t, deferred)
 		stored := terminalLedgerRow(t, 4205)
@@ -288,14 +288,14 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		claimed, err := ClaimTaskTerminalLedger(ledger.ID, now)
 		require.NoError(t, err)
 		require.True(t, claimed)
-		// 第 1 次认领超期后被扫描转进人工核对。
-		sent, err := SendStuckTaskTerminalLedgerToReview(ledger, TaskTerminalReasonApplyingStuck, now)
+		// 第 1 次认领超期后被扫描转进人工核对（扫描拿到的是列出时的行，attempt 与库一致）。
+		sent, err := SendStuckTaskTerminalLedgerToReview(terminalLedgerRow(t, 4208), TaskTerminalReasonApplyingStuck, now)
 		require.NoError(t, err)
 		require.True(t, sent)
 
 		// 老 worker（attempt 1）晚到的 finish / defer / 转人工都匹配不到这一行。
 		require.Error(t, FinishTaskTerminalLedger(ledger.ID, plan, 1, now))
-		deferred, err := DeferTaskTerminalLedger(ledger.ID, "late", now+10, 1, now)
+		deferred, err := DeferTaskTerminalLedger(ledger.ID, plan, "late", now+10, 1, now)
 		require.NoError(t, err)
 		assert.False(t, deferred)
 		sent, err = SendTaskTerminalLedgerApplyingToReview(ledger.ID, TaskTerminalReasonApplyingStuck, 1, plan, now)
@@ -314,7 +314,7 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		assert.Equal(t, 2, terminalLedgerRow(t, 4208).AttemptCount)
 		// attempt 1 仍然不能结束或延后 attempt 2 的行。
 		require.Error(t, FinishTaskTerminalLedger(ledger.ID, plan, 1, now))
-		deferred, err = DeferTaskTerminalLedger(ledger.ID, "late", now+10, 1, now)
+		deferred, err = DeferTaskTerminalLedger(ledger.ID, plan, "late", now+10, 1, now)
 		require.NoError(t, err)
 		assert.False(t, deferred)
 		// attempt 2 自己的 finish 可以。
@@ -363,6 +363,7 @@ func TestTaskTerminalLedger_TransitionsAreGuardedByState(t *testing.T) {
 		assert.Equal(t, 70, derived.PreQuota)
 		assert.Equal(t, 0, derived.FinalQuota)
 		assert.Equal(t, TaskTerminalFundingStepNotMoved, derived.FundingStep)
+		assert.Equal(t, 0, derived.FundingAttempt, "bound to the row's attempt count (never claimed here)")
 
 		// 成功且可能产生差额的任务没有可推导的方案：拒绝，而不是让它 pending -> review 打转。
 		createLedgerTask(t, 4211, TaskStatusSuccess, 70)
@@ -459,7 +460,7 @@ func TestTaskTerminalLedger_FencingHoldsUnderConcurrency(t *testing.T) {
 		wg.Go(func() {
 			<-started
 			staleErr = FinishTaskTerminalLedger(ledger.ID, plan, 1, now)
-			staleDeferred, _ = DeferTaskTerminalLedger(ledger.ID, "late", now+60, 1, now)
+			staleDeferred, _ = DeferTaskTerminalLedger(ledger.ID, plan, "late", now+60, 1, now)
 			staleSent, _ = SendTaskTerminalLedgerApplyingToReview(ledger.ID, TaskTerminalReasonApplyingStuck, 1, plan, now)
 		})
 		wg.Go(func() {
@@ -481,6 +482,158 @@ func TestTaskTerminalLedger_FencingHoldsUnderConcurrency(t *testing.T) {
 		assert.Equal(t, 2, stored.AttemptCount)
 		require.NoError(t, DB.Unscoped().Delete(&Task{}, id).Error)
 	}
+}
+
+// `funding_step` 绑定认领轮次（B1′）：动钱之前写 `moving`（带轮次条件），`funds_untouched`
+// 只认「当前轮次为空或 not_moved」的行；更早轮次的标记对当前轮次不构成说法。
+func TestTaskTerminalLedger_FundingMarkerIsAttemptBound(t *testing.T) {
+	now := common.GetTimestamp()
+	plan := &TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: TaskTerminalPhaseTerminal, Kind: TaskTerminalKindRefund, PreQuota: 70}
+
+	t.Run("FundingStepFor only trusts the current attempt", func(t *testing.T) {
+		assert.Empty(t, (&TaskTerminalPlan{}).FundingStepFor(1))
+		moving := &TaskTerminalPlan{FundingStep: TaskTerminalFundingStepMoving, FundingAttempt: 1}
+		assert.Equal(t, TaskTerminalFundingStepMoving, moving.FundingStepFor(1))
+		assert.Empty(t, moving.FundingStepFor(2), "an earlier attempt's marker says nothing about this one")
+		// 带轮次之前写的标记（funding_attempt 为 0）按字面取值：对 moved/moving 是从严。
+		legacyMoved := &TaskTerminalPlan{FundingStep: TaskTerminalFundingStepMoved}
+		assert.Equal(t, TaskTerminalFundingStepMoved, legacyMoved.FundingStepFor(3))
+		legacyUntouched := &TaskTerminalPlan{FundingStep: TaskTerminalFundingStepNotMoved}
+		assert.Equal(t, TaskTerminalFundingStepNotMoved, legacyUntouched.FundingStepFor(1))
+	})
+
+	t.Run("the mark is pinned to the claim and refuses funds_untouched", func(t *testing.T) {
+		truncateTaskBillingLedger(t)
+		createLedgerTask(t, 4221, TaskStatusFailure, 70)
+		ledger, err := EnsureTaskTerminalLedger(4221, 70)
+		require.NoError(t, err)
+		claimed, err := ClaimTaskTerminalLedger(ledger.ID, now)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		marked, err := MarkTaskTerminalFundingStarted(ledger.ID, plan, 1, now)
+		require.NoError(t, err)
+		require.True(t, marked)
+		stored := terminalLedgerRow(t, 4221)
+		storedPlan, err := DecodeTaskTerminalPlan(stored.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, TaskTerminalFundingStepMoving, storedPlan.FundingStep)
+		assert.Equal(t, 1, storedPlan.FundingAttempt)
+
+		// 动钱开始后行被超期扫描转人工：funds_untouched 必须被拒（结果未知），只能 funds_handled。
+		bad := terminalLedgerRow(t, 4221)
+		sent, err := SendStuckTaskTerminalLedgerToReview(bad, TaskTerminalReasonApplyingStuck, now)
+		require.NoError(t, err)
+		require.True(t, sent)
+		_, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, 0, nil, now)
+		require.ErrorIs(t, err, ErrTaskTerminalFundingStarted)
+		ok, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, 70, nil, now)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, BillingStateApplied, terminalLedgerRow(t, 4221).State)
+	})
+
+	t.Run("a stale sweep cannot send a re-claimed row to review", func(t *testing.T) {
+		// 复审探针的时序：行被转人工 → 人工交回 → 重新认领（attempt 2）之后，
+		// 拿着 attempt 1 副本的超期扫描再调用 SendStuck 必须匹配不到。
+		truncateTaskBillingLedger(t)
+		createLedgerTask(t, 4222, TaskStatusFailure, 70)
+		ledger, err := EnsureTaskTerminalLedger(4222, 70)
+		require.NoError(t, err)
+		staleCopy := *ledger
+		claimed, err := ClaimTaskTerminalLedger(ledger.ID, now)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		stuck := terminalLedgerRow(t, 4222)
+		sent, err := SendStuckTaskTerminalLedgerToReview(stuck, TaskTerminalReasonApplyingStuck, now)
+		require.NoError(t, err)
+		require.True(t, sent)
+		ok, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, 0, nil, now)
+		require.NoError(t, err)
+		require.True(t, ok)
+		claimed, err = ClaimTaskTerminalLedger(ledger.ID, now)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.Equal(t, 2, terminalLedgerRow(t, 4222).AttemptCount)
+
+		sent, err = SendStuckTaskTerminalLedgerToReview(&staleCopy, TaskTerminalReasonApplyingStuck, now)
+		require.NoError(t, err)
+		assert.False(t, sent, "the stale copy's attempt must not match the re-claimed row")
+		assert.Equal(t, BillingStateApplying, terminalLedgerRow(t, 4222).State)
+	})
+
+	t.Run("a marker of an earlier attempt does not block funds_untouched", func(t *testing.T) {
+		truncateTaskBillingLedger(t)
+		createLedgerTask(t, 4223, TaskStatusFailure, 70)
+		ledger, err := EnsureTaskTerminalLedger(4223, 70)
+		require.NoError(t, err)
+		// 上一轮留下的 not_moved（绑定 attempt 5——行还没到过那个轮次，等价于「本轮未开始」）。
+		plan2 := &TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: TaskTerminalPhaseTerminal,
+			FundingStep: TaskTerminalFundingStepNotMoved, FundingAttempt: 5}
+		sent, err := SendTaskTerminalLedgerToReview(ledger.ID, TaskTerminalReasonRollbackUnverified, []string{BillingStatePending}, plan2, now)
+		require.NoError(t, err)
+		require.True(t, sent)
+		ok, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, 0, nil, now)
+		require.NoError(t, err)
+		require.True(t, ok)
+		storedPlan, err := DecodeTaskTerminalPlan(terminalLedgerRow(t, 4223).BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, TaskTerminalFundingStepNotMoved, storedPlan.FundingStep)
+		assert.Equal(t, 0, storedPlan.FundingAttempt, "bound to the row's current attempt count")
+	})
+
+	t.Run("an applied row with an unreadable snapshot closes as funds_handled", func(t *testing.T) {
+		truncateTaskBillingLedger(t)
+		createLedgerTask(t, 4224, TaskStatusFailure, 70)
+		ledger, err := EnsureTaskTerminalLedger(4224, 70)
+		require.NoError(t, err)
+		claimed, err := ClaimTaskTerminalLedger(ledger.ID, now)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, FinishTaskTerminalLedger(ledger.ID, plan, 1, now))
+		require.NoError(t, DB.Model(&TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", []byte("[]")).Error)
+
+		// funds_untouched 不适用（不在待处理），funds_handled 把坏文档重写成操作者声明的文档。
+		resolved, err := ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsUntouched, 0, nil, now)
+		require.NoError(t, err)
+		assert.False(t, resolved)
+		resolved, err = ResolveTaskTerminalLedgerReview(ledger.ID, TaskTerminalReviewDecisionFundsHandled, 70,
+			&TaskTerminalManualResolution{Decision: TaskTerminalReviewDecisionFundsHandled, Note: "rewritten", AdminID: 1, ResolvedAt: now}, now)
+		require.NoError(t, err)
+		require.True(t, resolved)
+		stored := terminalLedgerRow(t, 4224)
+		assert.Equal(t, BillingStateApplied, stored.State)
+		rewritten, err := DecodeTaskTerminalPlan(stored.BillingSnapshot)
+		require.NoError(t, err, "the rewritten document is readable")
+		assert.Equal(t, TaskTerminalAppliedByManual, rewritten.AppliedBy)
+		assert.Equal(t, 70, rewritten.NetQuota)
+	})
+}
+
+// Defer 把本轮的 not_moved 写回方案（与状态推进同一次更新），下一轮认领之前行上不会带着 moving。
+func TestDeferTaskTerminalLedger_WritesTheNotMovedMarker(t *testing.T) {
+	now := common.GetTimestamp()
+	truncateTaskBillingLedger(t)
+	ledger, err := EnsureTaskTerminalLedger(4225, 70)
+	require.NoError(t, err)
+	claimed, err := ClaimTaskTerminalLedger(ledger.ID, now)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	marked, err := MarkTaskTerminalFundingStarted(ledger.ID, newTaskTerminalPlan(TaskTerminalPhaseTerminal), 1, now)
+	require.NoError(t, err)
+	require.True(t, marked)
+	plan, err := DecodeTaskTerminalPlan(terminalLedgerRow(t, 4225).BillingSnapshot)
+	require.NoError(t, err)
+	require.Equal(t, TaskTerminalFundingStepMoving, plan.FundingStep)
+
+	deferred, err := DeferTaskTerminalLedger(ledger.ID, plan, "funding refund did not complete", now+60, 1, now)
+	require.NoError(t, err)
+	require.True(t, deferred)
+	stored := terminalLedgerRow(t, 4225)
+	assert.Equal(t, BillingStatePending, stored.State)
+	plan, err = DecodeTaskTerminalPlan(stored.BillingSnapshot)
+	require.NoError(t, err)
+	assert.Equal(t, TaskTerminalFundingStepNotMoved, plan.FundingStep)
+	assert.Equal(t, 1, plan.FundingAttempt)
 }
 
 // The grace period the sweep applies is a service constant; the model only
@@ -529,6 +682,85 @@ func TestInsertWithArtifact_StoresSubmitStageLedgerWithTheTask(t *testing.T) {
 	var stored int64
 	require.NoError(t, DB.Model(&Task{}).Where("task_id = ?", blocked.TaskID).Count(&stored).Error)
 	assert.Zero(t, stored, "no terminal task row without its ledger row")
+}
+
+// 旧日志回退查找限定在任务生命周期时间窗内；结算日志已能按 request_id 找到的任务不再回退；
+// submit_time 未知的任务不做回退。
+func TestGetTaskBillingLogs_FallbackIsWindowedAndSkippedWhenAddressed(t *testing.T) {
+	now := common.GetTimestamp()
+	writeLegacyLog := func(t *testing.T, userID int, taskID string, createdAt int64) *Log {
+		t.Helper()
+		other := NewLogOther()
+		other.SetPublic("is_task", true)
+		other.SetPublic("task_id", taskID)
+		lg := &Log{UserId: userID, CreatedAt: createdAt, Type: LogTypeRefund, ModelName: "m", Quota: 70, Other: other.JSONString()}
+		require.NoError(t, DB.Create(lg).Error)
+		return lg
+	}
+	cleanup := func(t *testing.T, taskIDs []string) {
+		t.Helper()
+		for _, taskID := range taskIDs {
+			require.NoError(t, DB.Exec("DELETE FROM logs WHERE other LIKE ?", `%"task_id":"`+taskID+`"%`).Error)
+		}
+	}
+
+	t.Run("only logs inside the task lifetime window are found", func(t *testing.T) {
+		task := &Task{TaskID: "task_legacy_window", UserId: 4230, SubmitTime: now - 10, FinishTime: now + 30,
+			Status: TaskStatusFailure, Quota: 70, Group: "default"}
+		require.NoError(t, DB.Create(task).Error)
+		t.Cleanup(func() { DB.Unscoped().Delete(&Task{}, task.ID) })
+		t.Cleanup(func() { cleanup(t, []string{task.TaskID}) })
+		inWindow := writeLegacyLog(t, task.UserId, task.TaskID, now-5)
+		writeLegacyLog(t, task.UserId, task.TaskID, now+80*3600)
+
+		logs, err := GetTaskBillingLogs(task)
+		require.NoError(t, err)
+		require.Len(t, logs, 1)
+		assert.Equal(t, inWindow.Id, logs[0].Id, "the log outside the window is not scanned up")
+	})
+
+	t.Run("a task whose settlement logs are addressed skips the fallback", func(t *testing.T) {
+		task := &Task{TaskID: "task_legacy_addressed", UserId: 4231, SubmitTime: now - 10, FinishTime: now + 30,
+			Status: TaskStatusSuccess, Quota: 70, Group: "default", PrivateData: TaskPrivateData{SubmitRequestId: "req_window"}}
+		require.NoError(t, DB.Create(task).Error)
+		t.Cleanup(func() { DB.Unscoped().Delete(&Task{}, task.ID) })
+		t.Cleanup(func() { cleanup(t, []string{task.TaskID}) })
+		writeLegacyLog(t, task.UserId, task.TaskID, now-5)
+		other := NewLogOther()
+		other.SetPublic("is_task", true)
+		other.SetPublic("task_id", task.TaskID)
+		submit := &Log{UserId: task.UserId, CreatedAt: now - 10, Type: LogTypeConsume, ModelName: "m", Quota: 70,
+			RequestId: task.PrivateData.SubmitRequestId, Other: other.JSONString()}
+		require.NoError(t, DB.Create(submit).Error)
+		settle := &Log{UserId: task.UserId, CreatedAt: now + 20, Type: LogTypeConsume, ModelName: "m", Quota: 20,
+			RequestId: task.PrivateData.SubmitRequestId, Other: func() string {
+				o := NewLogOther()
+				o.SetPublic("is_task", true)
+				o.SetPublic("task_id", task.TaskID)
+				o.SetPublic("actual_quota", 70)
+				return o.JSONString()
+			}()}
+		require.NoError(t, DB.Create(settle).Error)
+
+		logs, err := GetTaskBillingLogs(task)
+		require.NoError(t, err)
+		require.Len(t, logs, 2, "the settlement logs are found by request id; the fallback does not run")
+		assert.Equal(t, submit.Id, logs[0].Id)
+		assert.Equal(t, settle.Id, logs[1].Id)
+	})
+
+	t.Run("a task without a submit time does no fallback at all", func(t *testing.T) {
+		task := &Task{TaskID: "task_legacy_nosubmit", UserId: 4232, SubmitTime: 0,
+			Status: TaskStatusFailure, Quota: 70, Group: "default"}
+		require.NoError(t, DB.Create(task).Error)
+		t.Cleanup(func() { DB.Unscoped().Delete(&Task{}, task.ID) })
+		t.Cleanup(func() { cleanup(t, []string{task.TaskID}) })
+		writeLegacyLog(t, task.UserId, task.TaskID, now-5)
+
+		logs, err := GetTaskBillingLogs(task)
+		require.NoError(t, err)
+		assert.Empty(t, logs)
+	})
 }
 
 // 提交回执按用户、幂等键和时间窗定位意向行。

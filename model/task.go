@@ -784,6 +784,26 @@ func TaskBulkUpdateByID(ids []int64, params map[string]any) error {
 		Updates(params).Error
 }
 
+// TaskStatusesByID returns the current status of the given tasks (rows that
+// are gone are absent from the map).
+func TaskStatusesByID(ids []int64) (map[int64]TaskStatus, error) {
+	statuses := make(map[int64]TaskStatus, len(ids))
+	if len(ids) == 0 {
+		return statuses, nil
+	}
+	var rows []struct {
+		ID     int64
+		Status TaskStatus
+	}
+	if err := DB.Model(&Task{}).Select("id", "status").Where("id IN ?", ids).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		statuses[row.ID] = row.Status
+	}
+	return statuses, nil
+}
+
 // TaskBulkFailIfNotTerminal updates the given tasks only while they have not
 // reached a terminal state. Unlike TaskBulkUpdateByID it carries a guard: a
 // task that a poller moved to SUCCESS concurrently is never overwritten with

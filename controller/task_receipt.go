@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
@@ -84,6 +85,9 @@ func GetTaskReceipt(c *gin.Context) {
 	idempotencyKey := ""
 	if intent, err := model.FindTaskSubmitIntentByPublicTaskID(task.TaskID); err == nil && intent != nil && intent.TokenId == c.GetInt("token_id") {
 		idempotencyKey = intent.IdempotencyKey
+	} else if err != nil {
+		// 查询失败时静默留空会让调用方以为这次提交没带幂等键；留一条 Warn 好回查。
+		logger.LogWarn(c.Request.Context(), common.LogText("task receipt: submit intent lookup for task %s failed, idempotency_key is empty: %v", task.TaskID, err))
 	}
 	receipt, code, err := service.BuildTaskReceipt(task, idempotencyKey)
 	presentReceipt(c, receipt, code, err, require)

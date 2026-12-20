@@ -485,6 +485,11 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		assert.Equal(t, 1, ledger.AttemptCount)
 		assert.Greater(t, ledger.NextRunAt, common.GetTimestamp())
 		assert.Equal(t, 50, getTaskQuota(t, task.ID))
+		// 动钱之前写 moving，第一步报错后退避把 not_moved（绑定本轮）写回。
+		markerPlan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepNotMoved, markerPlan.FundingStep)
+		assert.Equal(t, 1, markerPlan.FundingAttempt)
 		assert.NotContains(t, alerts.String(), "task_settlement_manual_review:", "a first-step failure is a retry, not a review alert")
 	})
 
@@ -544,6 +549,7 @@ func TestTrackedTerminalSettlement_RetryBoundaries(t *testing.T) {
 		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
 		require.NoError(t, err)
 		assert.Equal(t, model.TaskTerminalFundingStepMoved, plan.FundingStep, "the plan records that money moved")
+		assert.Equal(t, 1, plan.FundingAttempt)
 		// B1：钱已经退了，不能再让 funds_untouched 把它放回 pending 重放一次。
 		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
 		require.ErrorIs(t, err, model.ErrTaskTerminalFundingAlreadyMoved)
@@ -2059,10 +2065,11 @@ func TestFailTasksByBulkUpdate_LeavesTerminalTasksAlone(t *testing.T) {
 				return
 			}
 			updates, ok := tx.Statement.Dest.(map[string]any)
-			if !ok || len(updates) != 4 {
+			if !ok {
 				return
 			}
-			for _, key := range []string{"state", "last_error", "next_run_at", "updated_at"} {
+			// 只匹配延后这一次更新（带 next_run_at 与 last_error；billing_snapshot 是本轮的 not_moved）。
+			for _, key := range []string{"state", "last_error", "next_run_at", "updated_at", "billing_snapshot"} {
 				if _, has := updates[key]; !has {
 					return
 				}
@@ -2141,6 +2148,307 @@ func TestTrackedTerminalSettlement_FencingAttemptIsReadBackAfterClaim(t *testing
 		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "no money moves on a guessed attempt")
 		assert.Equal(t, 50, getTaskQuota(t, task.ID))
 	})
+}
+
+// B1′：`moving` 标记在资金调用之前写入、绑定认领轮次。「钱已动、但 `tasks.quota` 回写与台账
+// 写入都没落库」的行带着 `moving` 进入 `applying_stuck`，`funds_untouched` 被拒，扫描不重放。
+func TestTrackedTerminalSettlement_FundingMarkerGuardsReplay(t *testing.T) {
+	ctx := context.Background()
+	// 只放「tasks.quota 回写」与「台账 5 列收尾写入」失败：等价于退款已落库、随后两次写入都没落。
+	bothWritesFail := func(t *testing.T) (*writeFailure, *writeFailure) {
+		return injectTableWriteFailure(t, "update", "tasks", "quota"),
+			injectTableWriteFailure(t, "update", "task_billing_ledgers", "state", "billing_snapshot", "last_error", "next_run_at", "updated_at")
+	}
+
+	t.Run("the refund landed but neither the write-back nor the ledger write did", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		alerts := captureSysErrors(t)
+		acct := newSettleAccount(t, 630, 10_000, false)
+		task := acct.task(t, "task_b1p_empty_marker", model.TaskStatusFailure, 50, true, false)
+		writeBack, ledgerWrite := bothWritesFail(t)
+		SettleTrackedTerminalFailure(ctx, task, "upstream failed")
+		writeBack.disable()
+		ledgerWrite.disable()
+
+		ledger := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStateApplying, ledger.State, "both trailing writes failed; the row cannot leave applying")
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the refund landed")
+		marker, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepMoving, marker.FundingStep)
+		assert.Equal(t, 1, marker.FundingAttempt)
+
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalApplyingGraceSeconds-60, start-taskTerminalApplyingGraceSeconds-60)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.StaleApplying)
+		assert.Equal(t, 1, summary.SentToReview)
+		require.Equal(t, model.BillingStateManualReview, terminalLedgerOf(t, task).State)
+		assert.Contains(t, alerts.String(), "reason="+model.TaskTerminalReasonApplyingStuck)
+
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingStarted)
+		for _, elapsed := range []int64{0, 60, 120} {
+			summary, err := RunTaskSettlementSweepOnce(ctx, start+elapsed+taskTerminalApplyingGraceSeconds+120)
+			require.NoError(t, err)
+			assert.Zero(t, summary.Applied+summary.Reconciled)
+		}
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the replay is refused: no second refund")
+
+		resolved, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsHandled, 0, nil, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, resolved)
+		final := taskReceiptOf(t, task)
+		assert.True(t, final.Settlement.Final)
+		assert.Equal(t, ReceiptStateRefunded, final.Settlement.State)
+	})
+
+	t.Run("an expired not_moved marker cannot survive into a moved attempt", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 631, 10_000, false)
+		// 标记已丢的失败任务：第一轮转人工，操作者确认没动钱（此时属实）。
+		task := acct.task(t, "task_b1p_stale_marker", model.TaskStatusFailure, 50, false, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalSettleGraceSeconds-1, start-taskTerminalSettleGraceSeconds-1)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		require.Equal(t, 1, summary.SentToReview)
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0,
+			&model.TaskTerminalManualResolution{Decision: model.TaskTerminalReviewDecisionFundsUntouched, Note: "checked"}, start+1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		marker, err := model.DecodeTaskTerminalPlan(terminalLedgerOf(t, task).BillingSnapshot)
+		require.NoError(t, err)
+		require.Equal(t, model.TaskTerminalFundingStepNotMoved, marker.FundingStep)
+
+		// 扫描重放：动钱之前写入本轮的 moving；退款已落而两次收尾写入都没落库。
+		writeBack, ledgerWrite := bothWritesFail(t)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+2)
+		require.NoError(t, err)
+		writeBack.disable()
+		ledgerWrite.disable()
+		assert.Zero(t, summary.Applied+summary.Reconciled)
+		stuck := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStateApplying, stuck.State)
+		marker, err = model.DecodeTaskTerminalPlan(stuck.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalFundingStepMoving, marker.FundingStep)
+		assert.Equal(t, 1, marker.FundingAttempt, "the replay wrote its own marker; the stale one is gone")
+
+		ageLedger(t, stuck.ID, start-taskTerminalApplyingGraceSeconds-120, start-taskTerminalApplyingGraceSeconds-120)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+taskTerminalApplyingGraceSeconds+120)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		_, err = model.ResolveTaskTerminalLedgerReview(stuck.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingStarted, "the row may have moved money; the operator must check the wallet")
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+taskTerminalApplyingGraceSeconds+180)
+		require.NoError(t, err)
+		assert.Zero(t, summary.Applied+summary.Reconciled)
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the wallet is refunded once, not twice")
+	})
+
+	t.Run("a worker interrupted between the mark and the money call is fail-closed", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 632, 10_000, false)
+		task := acct.task(t, "task_b1p_mark_only", model.TaskStatusFailure, 50, true, false)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := trackedTerminalRefundPlan(task, "upstream failed")
+		written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+		require.NoError(t, err)
+		require.True(t, written)
+		claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, claimed)
+		// 进程恰好死在「写入 moving」与资金调用之间：行停在 applying、标记 moving。
+		marked, err := model.MarkTaskTerminalFundingStarted(ledger.ID, plan, 1, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, marked)
+
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalApplyingGraceSeconds-60, start-taskTerminalApplyingGraceSeconds-60)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		_, err = model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.ErrorIs(t, err, model.ErrTaskTerminalFundingStarted)
+		resolved, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsHandled, 50, nil, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, resolved)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "no automatic replay either way")
+	})
+
+	t.Run("a failing mark keeps the money in place and the row can be handed back", func(t *testing.T) {
+		resetTaskTerminalSettlement(t)
+		acct := newSettleAccount(t, 633, 10_000, false)
+		task := acct.task(t, "task_b1p_mark_fails", model.TaskStatusFailure, 50, true, false)
+		// 只让「写入 moving」这一次更新失败（billing_snapshot + updated_at 两列）。同形的更新还有
+		// 建行后的初始快照写入，放行第一次、只拦第二次。
+		var marks int32
+		const callback = "test:task_terminal_mark_failure"
+		require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+			if tx.Statement.Schema == nil || tx.Statement.Schema.Table != "task_billing_ledgers" {
+				return
+			}
+			updates, ok := tx.Statement.Dest.(map[string]any)
+			if !ok || len(updates) != 2 {
+				return
+			}
+			if _, has := updates["billing_snapshot"]; !has {
+				return
+			}
+			if _, has := updates["updated_at"]; !has {
+				return
+			}
+			// 两列更新有两处：Ensure 建行后的初始快照写入（放行）与本轮的 moving 标记（拦下）。
+			if atomic.AddInt32(&marks, 1) != 2 {
+				return
+			}
+			tx.AddError(errors.New("injected funding mark failure"))
+		}))
+		t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+		SettleTrackedTerminalFailure(ctx, task, "upstream failed")
+		require.EqualValues(t, 2, atomic.LoadInt32(&marks), "the mark was attempted")
+
+		ledger := terminalLedgerOf(t, task)
+		require.Equal(t, model.BillingStateApplying, ledger.State)
+		assert.Equal(t, 1, ledger.AttemptCount)
+		assert.Equal(t, acct.wallet, getUserQuota(t, acct.userID), "the money step never ran")
+
+		start := common.GetTimestamp()
+		ageLedger(t, ledger.ID, start-taskTerminalApplyingGraceSeconds-60, start-taskTerminalApplyingGraceSeconds-60)
+		summary, err := RunTaskSettlementSweepOnce(ctx, start)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.SentToReview)
+		// 什么都没动过：funds_untouched 被接受，扫描把方案执行一次。
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsUntouched, 0, nil, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, ok)
+		summary, err = RunTaskSettlementSweepOnce(ctx, start+taskTerminalSettleGraceSeconds+1)
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID))
+	})
+}
+
+// 应修 3 的残留窗口：栅栏管不到资金调用本身。原 worker 卡在资金调用里、行被人工收口之后
+// 它的调用才落账——自动重放已被 moving 挡住，但这次落账只能靠固定 key 告警让值班的人对流水。
+func TestTrackedTerminalSettlement_LateFundingAfterSupersedeIsAlerted(t *testing.T) {
+	ctx := context.Background()
+	resetTaskTerminalSettlement(t)
+	alerts := captureSysErrors(t)
+	acct := newSettleAccount(t, 634, 10_000, false)
+	task := acct.task(t, "task_late_funding", model.TaskStatusFailure, 50, true, false)
+	ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+	require.NoError(t, err)
+	plan := trackedTerminalRefundPlan(task, "upstream failed")
+	written, err := model.WriteTaskTerminalPlan(ledger.ID, plan)
+	require.NoError(t, err)
+	require.True(t, written)
+
+	// 在退款的钱包更新那一刻：超期扫描把行转人工，操作者没对照到这笔（它还没落）就 funds_handled 收口。
+	// 回调里只能用 tx 执行（SQLite 测试库单连接，另开连接会死锁）。
+	const callback = "test:task_terminal_supersede_during_funding"
+	fired := int32(0)
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Table != "users" || atomic.SwapInt32(&fired, 1) == 1 {
+			return
+		}
+		now := common.GetTimestamp()
+		// 1) 超期扫描：applying（attempt 1）→ manual_review。
+		if err := tx.Exec("UPDATE task_billing_ledgers SET state = ?, last_error = ?, next_run_at = 0, updated_at = ? WHERE id = ? AND state = ? AND attempt_count = 1",
+			model.BillingStateManualReview, model.TaskTerminalReasonApplyingStuck, now, ledger.ID, model.BillingStateApplying).Error; err != nil {
+			tx.AddError(err)
+			return
+		}
+		// 2) 操作者没对照到这笔（它还没落）就 funds_handled 收口。
+		closure := trackedTerminalRefundPlan(task, "upstream failed")
+		closure.AppliedBy, closure.NetQuota, closure.ReviewReason = model.TaskTerminalAppliedByManual, 50, ""
+		snapshot, err := closure.JSON()
+		if err != nil {
+			tx.AddError(err)
+			return
+		}
+		if err := tx.Exec("UPDATE task_billing_ledgers SET state = ?, billing_snapshot = ?, last_error = '', next_run_at = 0, updated_at = ? WHERE id = ? AND state = ?",
+			model.BillingStateApplied, json.RawMessage(snapshot), now, ledger.ID, model.BillingStateManualReview).Error; err != nil {
+			tx.AddError(err)
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+
+	SettleTrackedTerminalFailure(ctx, task, "upstream failed")
+
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the superseded worker's refund landed")
+	assert.Contains(t, alerts.String(), fmt.Sprintf("task_settlement_late_funding: ledger_id=%d task_db_id=%d task_id=task_late_funding user_id=%d attempt=1 kind=refund pre_quota=50 final_quota=0",
+		ledger.ID, task.ID, acct.userID))
+}
+
+// applied 且快照损坏的行不在待处理列表里：回执读成待人工核对，告警（每行一次）给出台账 ID。
+func TestTrackedTerminalSettlement_AppliedCorruptSnapshotIsAlertedOnce(t *testing.T) {
+	ctx := context.Background()
+	resetTaskTerminalSettlement(t)
+	alerts := captureSysErrors(t)
+	acct := newSettleAccount(t, 635, 10_000, false)
+	task := acct.task(t, "task_corrupt_applied", model.TaskStatusSuccess, 50, true, false)
+	SettleTrackedTerminalTask(ctx, &mockAdaptor{adjustReturn: 50}, task, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess})
+	ledger := terminalLedgerOf(t, task)
+	require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", []byte("[]")).Error)
+
+	receipt := taskReceiptOf(t, task)
+	assert.Equal(t, ReceiptStateManualReview, receipt.Settlement.State)
+	assert.True(t, receipt.Settlement.NeedsReview)
+	assert.Equal(t, ledger.ID, receipt.Settlement.RecordID, "the receipt carries the ledger id the operator closes with")
+	_ = taskReceiptOf(t, task)
+
+	assert.Equal(t, 1, bytes.Count(alerts.Bytes(), []byte("task_settlement_snapshot_unreadable:")))
+	assert.Contains(t, alerts.String(), fmt.Sprintf("task_settlement_snapshot_unreadable: ledger_id=%d task_db_id=%d task_id=task_corrupt_applied user_id=%d state=applied",
+		ledger.ID, task.ID, acct.userID))
+}
+
+// 盖阶段之前写的差额结算日志按 other.actual_quota 识别为 #settle：提交日志被清理后条目名不变。
+func TestTaskReceipt_LegacyDifferenceSettleLogKeepsItsStage(t *testing.T) {
+	resetTaskTerminalSettlement(t)
+	acct := newSettleAccount(t, 636, 10_000, false)
+	task := acct.task(t, "task_legacy_stage", model.TaskStatusSuccess, 50, false, false)
+	recordSubmitLogForSettleTest(t, task)
+	other := model.NewLogOther()
+	other.SetPublic("is_task", true)
+	other.SetPublic("task_id", task.TaskID)
+	other.SetPublic("pre_consumed_quota", 50)
+	other.SetPublic("actual_quota", 80)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{UserId: task.UserId, CreatedAt: common.GetTimestamp(), Type: model.LogTypeConsume,
+		ModelName: "test-model", Quota: 30, RequestId: task.PrivateData.SubmitRequestId, Other: other.JSONString()}).Error)
+
+	receipt := taskReceiptOf(t, task)
+	require.Len(t, receipt.Entries, 2)
+	assert.Equal(t, task.TaskID+"#submit", receipt.Entries[0].EntryID)
+	assert.Equal(t, task.TaskID+"#settle", receipt.Entries[1].EntryID)
+
+	// 提交日志被按保留期清理：剩下的差额结算条目仍是 #settle（先按 actual_quota 认，不靠顺序）。
+	require.NoError(t, model.DB.Where("request_id = ? AND quota = ?", task.PrivateData.SubmitRequestId, 50).Delete(&model.Log{}).Error)
+	receipt = taskReceiptOf(t, task)
+	require.Len(t, receipt.Entries, 1)
+	assert.Equal(t, task.TaskID+"#settle", receipt.Entries[0].EntryID)
+}
+
+// 应修 7 的提示：调用前就已是 FAILURE 的任务不是这次批量更新失败的，不再重复上报。
+func TestFailTasksByBulkUpdate_AlreadyFailedTaskIsNotReportedAgain(t *testing.T) {
+	ctx := context.Background()
+	resetTaskTerminalSettlement(t)
+	acct := newSettleAccount(t, 637, 10_000, false)
+	already := acct.task(t, "task_bulk_already_failed", model.TaskStatusFailure, 50, false, false)
+	staleCopy := *already
+	staleCopy.Status = model.TaskStatusInProgress
+	running := acct.task(t, "task_bulk_still_running", model.TaskStatusInProgress, 50, false, false)
+
+	failed, err := failTasksByBulkUpdate(ctx, []*model.Task{&staleCopy, running},
+		map[string]any{"fail_reason": "channel unavailable", "status": "FAILURE", "progress": "100%"})
+	require.NoError(t, err)
+	require.Len(t, failed, 1)
+	assert.Equal(t, running.ID, failed[0].ID, "a task that was FAILURE before the call is not reported again")
 }
 
 // 应修 11：一轮扫描的行数上限由超期 applying 与到期 pending 共用。

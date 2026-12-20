@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -185,30 +186,50 @@ func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedge
 	}
 	attempt := claimedRow.AttemptCount
 	localAttempt := attempt - plan.RetryBase
+	if taskTerminalPlanMovesFunds(task, plan) {
+		// 资金调用之前先把「本轮已开始」写进台账（带认领轮次条件）。此后只要这份标记没有被
+		// 本轮的收尾改写，行上就是 moving：钱动了而随后的写入都没落库时，funds_untouched
+		// 会被拒绝，不会重放方案。这次写入失败就不动钱：行留在 applying，由超期扫描转人工。
+		marked, err := model.MarkTaskTerminalFundingStarted(ledger.ID, plan, attempt, common.GetTimestamp())
+		if err != nil || !marked {
+			logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d could not mark the funding step as started (attempt %d), skip the money step: %v",
+				task.TaskID, ledger.ID, attempt, err))
+			return taskTerminalError
+		}
+	}
 	res := applyTaskTerminalPlan(ctx, task, plan)
 	switch res.outcome {
 	case taskTerminalApplied:
 		plan.AppliedBy = appliedBy
 		plan.NetQuota = res.netQuota
-		plan.FundingStep = ""
+		plan.FundingStep, plan.FundingAttempt = "", 0
 		if err := model.FinishTaskTerminalLedger(ledger.ID, plan, attempt, common.GetTimestamp()); err != nil {
 			// The row stays applying on the attempt that claimed it; the stale-applying pass turns it into a review.
 			logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d finish failed: %s", task.TaskID, ledger.ID, err.Error()))
+			if res.fundsMoved && errors.Is(err, model.ErrTaskTerminalLedgerNotOnAttempt) {
+				// 钱已经动了，而这一轮在资金调用进行期间被超期扫描或人工交回赶下了台。行不在我们
+				// 手里，记不下这次动账；固定 key 告警让值班的人按流水对这笔钱。
+				logger.LogError(ctx, common.LogText("task %s terminal settlement needs manual review (ledger %d): funding landed after the row moved on", task.TaskID, ledger.ID))
+				common.SysError(fmt.Sprintf("task_settlement_late_funding: ledger_id=%d task_db_id=%d task_id=%s user_id=%d attempt=%d kind=%s pre_quota=%d final_quota=%d",
+					ledger.ID, ledger.TaskDBID, task.TaskID, task.UserId, attempt, plan.Kind, plan.PreQuota, plan.FinalQuota))
+			}
 			return taskTerminalError
 		}
 		logger.LogInfo(ctx, common.LogText("task %s terminal settlement applied (ledger %d, kind=%s, net=%s, by=%s)",
 			task.TaskID, ledger.ID, plan.Kind, logger.LogQuota(res.netQuota), appliedBy))
 		return taskTerminalApplied
 	case taskTerminalRetryable:
+		// 第一步资金动作报错，本轮确定没动钱：退避的同时把标记改回 not_moved（绑定本轮），
+		// 下一轮认领之前行上不会带着 moving。
+		plan.FundingStep, plan.FundingAttempt = model.TaskTerminalFundingStepNotMoved, attempt
 		if localAttempt >= taskTerminalMaxAttempts {
-			plan.FundingStep = model.TaskTerminalFundingStepNotMoved
 			if sendTaskTerminalApplyingToReview(ctx, ledger, plan, task, model.TaskTerminalReasonRetriesExhausted, res.detail, attempt, attempt) {
 				return taskTerminalNeedsReview
 			}
 			return taskTerminalError
 		}
 		next := common.GetTimestamp() + taskTerminalRetryBackoff(localAttempt)
-		deferred, err := model.DeferTaskTerminalLedger(ledger.ID, res.detail, next, attempt, common.GetTimestamp())
+		deferred, err := model.DeferTaskTerminalLedger(ledger.ID, plan, res.detail, next, attempt, common.GetTimestamp())
 		if err != nil {
 			logger.LogError(ctx, common.LogText("task %s terminal settlement ledger %d deferral failed: %s", task.TaskID, ledger.ID, err.Error()))
 			return taskTerminalError
@@ -225,9 +246,9 @@ func executeTaskTerminalPlan(ctx context.Context, ledger *model.TaskBillingLedge
 		return taskTerminalRetryable
 	default:
 		if res.fundsMoved {
-			plan.FundingStep = model.TaskTerminalFundingStepMoved
+			plan.FundingStep, plan.FundingAttempt = model.TaskTerminalFundingStepMoved, attempt
 		} else {
-			plan.FundingStep = model.TaskTerminalFundingStepNotMoved
+			plan.FundingStep, plan.FundingAttempt = model.TaskTerminalFundingStepNotMoved, attempt
 		}
 		if sendTaskTerminalApplyingToReview(ctx, ledger, plan, task, res.reason, res.detail, attempt, attempt) {
 			return taskTerminalNeedsReview
@@ -247,7 +268,7 @@ func taskTerminalRetryBackoff(attempt int) int64 {
 // reports whether the row is in review now.
 func sendTaskTerminalPendingToReview(ctx context.Context, ledger *model.TaskBillingLedger, plan *model.TaskTerminalPlan, task *model.Task, reason, detail string) bool {
 	return sendTaskTerminalToReview(ctx, ledger, plan, task, reason, detail, func() (bool, error) {
-		return model.SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{model.BillingStatePending}, plan, common.GetTimestamp())
+		return model.SendTaskTerminalLedgerToReviewAt(ledger.ID, reason, []string{model.BillingStatePending}, ledger.AttemptCount, plan, common.GetTimestamp())
 	}, ledger.AttemptCount)
 }
 
@@ -312,6 +333,28 @@ type taskTerminalApplyResult struct {
 	fundsMoved bool
 }
 
+// taskTerminalExpectedQuota is the persisted task quota a successful money
+// step must leave behind: the plan's target, clamped to the reserve for a
+// strict sub-key.
+func taskTerminalExpectedQuota(task *model.Task, plan *model.TaskTerminalPlan) int {
+	expected := plan.FinalQuota
+	if task.PrivateData.StrictQuotaCap && expected > plan.PreQuota {
+		expected = plan.PreQuota
+	}
+	return expected
+}
+
+// taskTerminalPlanMovesFunds reports whether the plan's money step changes the
+// wallet or the subscription. Plans that only release the strict sub-key hold
+// (per-call success, zero difference, nothing to refund) do not: replaying
+// them is harmless, so they need no funding marker.
+func taskTerminalPlanMovesFunds(task *model.Task, plan *model.TaskTerminalPlan) bool {
+	if plan.Kind != model.TaskTerminalKindRecalc && plan.Kind != model.TaskTerminalKindRefund {
+		return false
+	}
+	return taskTerminalExpectedQuota(task, plan) != plan.PreQuota
+}
+
 // applyTaskTerminalPlan runs the money step of a plan through the existing
 // money functions and classifies the outcome.
 //
@@ -333,10 +376,7 @@ func applyTaskTerminalPlan(ctx context.Context, task *model.Task, plan *model.Ta
 		return applyTaskTerminalHoldOnlyRelease(task)
 	case model.TaskTerminalKindRecalc:
 		applyTaskTerminalRecalcFacts(task, plan)
-		expected := plan.FinalQuota
-		if task.PrivateData.StrictQuotaCap && expected > plan.PreQuota {
-			expected = plan.PreQuota
-		}
+		expected := taskTerminalExpectedQuota(task, plan)
 		delta := expected - plan.PreQuota
 		RecalculateTaskQuota(ctx, task, plan.FinalQuota, taskTerminalRecalcReason(plan), plan.Clamp)
 		if task.Quota != expected {
@@ -668,6 +708,12 @@ func failTasksByBulkUpdate(ctx context.Context, tasks []*model.Task, params map[
 		failedIDs = append(failedIDs, task.ID)
 		failed = append(failed, task)
 	}
+	// 更新之前先记下各任务的状态：调用前就已是 FAILURE 的任务不是这次更新失败的，
+	// 不再当作这次失败上报（reportFailedTasks 会重复通知）。
+	statuses, statusErr := model.TaskStatusesByID(failedIDs)
+	if statusErr != nil {
+		logger.LogError(ctx, common.LogText("bulk failure: read task statuses failed: %s", statusErr.Error()))
+	}
 	updated, err := model.TaskBulkFailIfNotTerminal(failedIDs, params)
 	if err != nil {
 		return nil, err
@@ -689,12 +735,13 @@ func failTasksByBulkUpdate(ctx context.Context, tasks []*model.Task, params map[
 		failedNow = make([]*model.Task, 0, len(failed))
 		for _, task := range failed {
 			status, ok := currentStatus(task)
-			if !ok {
+			if !ok || status != model.TaskStatusFailure {
 				continue
 			}
-			if status == model.TaskStatusFailure {
-				failedNow = append(failedNow, task)
+			if statusErr == nil && statuses[task.ID] == model.TaskStatusFailure {
+				continue
 			}
+			failedNow = append(failedNow, task)
 		}
 	}
 	for _, task := range settle {
@@ -772,15 +819,18 @@ func RunTaskSettlementSweepOnce(ctx context.Context, now int64) (TaskSettlementS
 			logger.LogError(ctx, common.LogText("task terminal settlement ledger %d stuck review failed: %s", ledger.ID, err.Error()))
 			continue
 		}
-		if sent {
-			summary.SentToReview++
-			task, err := model.GetTaskForSettlement(ledger.TaskDBID)
-			if err != nil {
-				// 告警照发，只是缺任务与用户字段；台账 ID 与任务库内 ID 足以回查。
-				logger.LogWarn(ctx, common.LogText("task terminal settlement ledger %d load task for alert failed: %s", ledger.ID, err.Error()))
-			}
-			alertTaskTerminalReview(ledger, task, model.TaskTerminalReasonApplyingStuck, ledger.AttemptCount, ledger.QuotaAmount)
+		if !sent {
+			// 行在我们处理期间被重新认领（或已离开 applying）：本轮不动它，告警由它自己的收尾路径负责。
+			summary.Skipped++
+			continue
 		}
+		summary.SentToReview++
+		task, err := model.GetTaskForSettlement(ledger.TaskDBID)
+		if err != nil {
+			// 告警照发，只是缺任务与用户字段；台账 ID 与任务库内 ID 足以回查。
+			logger.LogWarn(ctx, common.LogText("task terminal settlement ledger %d load task for alert failed: %s", ledger.ID, err.Error()))
+		}
+		alertTaskTerminalReview(ledger, task, model.TaskTerminalReasonApplyingStuck, ledger.AttemptCount, ledger.QuotaAmount)
 	}
 	if err := alertPendingTaskTerminalReviews(now); err != nil {
 		logger.LogWarn(ctx, common.LogText("task terminal settlement review count failed: %s", err.Error()))
@@ -927,10 +977,15 @@ func sweepSendToReview(ctx context.Context, ledger *model.TaskBillingLedger, tas
 	if task != nil && !plan.HasPlan() {
 		plan.PreQuota, plan.FinalQuota = task.Quota, task.Quota
 	}
-	sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{model.BillingStatePending}, plan, common.GetTimestamp())
-	if err != nil || !sent {
+	// 与其它推进一致，转人工也以列出时的认领轮次为条件：行在我们处理期间被认领走的，留给新 worker。
+	sent, err := model.SendTaskTerminalLedgerToReviewAt(ledger.ID, reason, []string{model.BillingStatePending}, ledger.AttemptCount, plan, common.GetTimestamp())
+	if err != nil {
 		logger.LogError(ctx, common.LogText("task terminal settlement ledger %d review transition failed: %v", ledger.ID, err))
 		return sweepOutcomeError
+	}
+	if !sent {
+		logger.LogWarn(ctx, common.LogText("task terminal settlement ledger %d moved on before the review transition, leave it alone", ledger.ID))
+		return sweepOutcomeSkipped
 	}
 	logger.LogError(ctx, common.LogText("task terminal settlement ledger %d sent to manual review: %s", ledger.ID, reason))
 	alertTaskTerminalReview(ledger, task, reason, ledger.AttemptCount, taskTerminalAlertQuota(ledger, plan))

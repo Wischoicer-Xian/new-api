@@ -76,7 +76,7 @@ func ListTaskSettlementReviews(c *gin.Context) {
 			"planKind":       plan.Kind,
 			"preQuota":       plan.PreQuota,
 			"finalQuota":     plan.FinalQuota,
-			"fundingStep":    plan.FundingStep,
+			"fundingStep":    plan.FundingStepFor(ledger.AttemptCount),
 			"planUnreadable": planUnreadable,
 			"attempts":       ledger.AttemptCount,
 			"createdAt":      ledger.CreatedAt,
@@ -153,6 +153,8 @@ func ResolveTaskSettlementReview(c *gin.Context) {
 			common.ApiErrorStatus(c, http.StatusConflict, errors.New("a submit-stage settlement can only be closed as funds_handled"))
 		case errors.Is(err, model.ErrTaskTerminalFundingAlreadyMoved):
 			common.ApiErrorStatus(c, http.StatusConflict, errors.New("the settlement already moved funds; close it as funds_handled"))
+		case errors.Is(err, model.ErrTaskTerminalFundingStarted):
+			common.ApiErrorStatus(c, http.StatusConflict, errors.New("the funding step of this attempt started and its outcome is unknown; close it as funds_handled"))
 		case errors.Is(err, model.ErrTaskTerminalSweepCannotExecute):
 			common.ApiErrorStatus(c, http.StatusConflict, errors.New("the sweep has no settlement it can execute for this row; close it as funds_handled"))
 		default:

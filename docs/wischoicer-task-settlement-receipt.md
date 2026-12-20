@@ -63,7 +63,7 @@
 | `settlement.record_id` / `revision` | 台账行 ID / 尝试次数 |
 | `settlement.amount_source` | `ledger` / `log` / `hold` / `task` / `derived` / `unavailable` |
 | `hold` | 受限子 Key 的在途预占。`status=absent` 表示记录已不在（已释放的 hold 保留 7 天），不等于「未释放」 |
-| `entries[].entry_id` | `{subject_id}#{stage}`，不依赖数据库自增 ID，是调用方去重用的回执 ID。`log_id` 可以为空。任务日志的阶段取日志上盖的 `billing_stage`（无归因时在 `other` 顶层，有归因时在 `other.wischoicer`），不靠日志顺序推断：提交日志被清理后结算条目仍是 `#settle` |
+| `entries[].entry_id` | `{subject_id}#{stage}`，不依赖数据库自增 ID，是调用方去重用的回执 ID。`log_id` 可以为空。任务日志的阶段取日志上盖的 `billing_stage`（无归因时在 `other` 顶层，有归因时在 `other.wischoicer`），不靠日志顺序推断：提交日志被清理后结算条目仍是 `#settle`。本 PR 之前写的日志没有阶段：差额结算按 `actual_quota` 识别，其余按位置推断（见 §9 第 11 条） |
 | `subject.idempotency_key` | 仅当主体是任务、且由一个已接受的提交意向创建、且该意向属于当前令牌时填提交时的幂等键；否则为空串 |
 | `warnings` | 见 §3.2 |
 
@@ -181,9 +181,13 @@ stateDiagram-v2
 执行者认领成功后按 ID 回读 `attempt_count` 作为自己的 attempt，不用列出行时的副本——副本可能已经落后一次「认领 → 延后」。
 回读失败就不动钱：行停在 `applying`，由超期扫描转人工。
 
-**方案里的 `funding_step`**：记录这份方案的资金步骤已知做过什么。`moved` = 资金函数已返回成功（或资金函数已返回但回写/释放核实失败）；
-`not_moved` = 第一步资金动作报错、重试用尽，或人工确认没动过；空 = 不确定（例如 worker 死在步骤中间）。
-`funds_untouched` 只接受 `funding_step != moved` 的行；方案信息以 JSON 为准，升级后仍可读。
+**方案里的 `funding_step`（绑定认领轮次 `funding_attempt`）**：资金函数调用**之前**，执行者先用带认领轮次条件的更新把标记写成
+`moving`；这次写入失败就不动钱。资金函数返回后由同一轮的收尾改写结果：`moved` = 资金函数已返回成功（含返回后回写/释放核实失败）；
+`not_moved` = 第一步资金动作报错（退避时写回）、重试用尽，或人工确认本轮没动过；空 = 本轮还没有开始资金步骤
+（标记属于更早一轮的，按空处理：它对当前轮次不构成任何说法）。因此「钱已动」的行最差也是 `moving`，不可能说自己是 `not_moved` 或空。
+`funds_untouched` 只接受当前轮次为空或 `not_moved` 的行；`moving` 与 `moved` 一律 409。复核列表展示的也是按当前轮次解释后的值。
+方案信息以 JSON 为准，升级后仍可读。代价：进程恰好死在「写入 `moving`」与资金调用之间时，这一行只能 `funds_handled` 收口（人工退款），
+窗口是相邻的两次写入。
 
 ### 4.3 终态收尾的调用点
 
@@ -201,6 +205,9 @@ CAS 赢家：算出方案 → 写入台账（仍是 `pending`）→ 置 `applyin
 
 只重试「第一步资金动作就报错」的失败，因为那时确定没有动钱。上限 5 次（含第一次），
 第 n 次失败后等 `30 × 2^(n-1)` 秒（30、60、120、240）再由扫描重试。
+
+资金调用**之前**先把 `moving` 写进台账（带认领轮次条件），写不进去就不动钱——这是「钱动了而回写没落库」不可重放的前提。
+`moving` 的行超期转人工后，系统已无法判断钱是否已落，只能人工收口；代价见 §9 第 10 条。
 
 | 方案 | 失败点 | 钱动了吗 | 处置 |
 |---|---|---|---|
@@ -246,7 +253,9 @@ CAS 赢家：算出方案 → 写入台账（仍是 `pending`）→ 置 `applyin
 
 master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `applying` 与到期 `pending` 共用这个上限）。只查台账的 `terminal` 行（走 `state` 索引），不扫 `tasks` 表。
 建行后 30 秒内的行留给轮询协程。两个 master 节点同时扫到同一行时，认领是 `state=pending` 上的 CAS，
-只有一个能执行资金动作，另一个读到行已离开 `pending` 后跳过。读库或写台账错误计入 `failed`，不报成 `sent_to_review`。
+只有一个能执行资金动作，另一个读到行已离开 `pending` 后跳过。超期 `applying` 的转人工写入同样带认领轮次条件：
+行在扫描列出与写入之间被重新认领的，本轮跳过（告警由它自己的收尾路径负责），不会把正在正常执行的新一轮踢进人工核对。
+`pending` 的转人工写入同样带轮次条件。读库或写台账错误计入 `failed`，不报成 `sent_to_review`。
 
 | 台账 | 任务 | 扫描动作 |
 |---|---|---|
@@ -274,6 +283,8 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `apply
 |---|---|
 | `task_settlement_manual_review: ledger_id= task_db_id= task_id= user_id= quota= reason= attempts=` | 有一行刚转人工（`[SYS]` 行） |
 | `task_settlement_review_pending: count=N` | 仍有 N 行待处理。数量变化时立即提醒，否则每 15 分钟一次 |
+| `task_settlement_late_funding: ledger_id= task_db_id= task_id= user_id= attempt= kind= pre_quota= final_quota=` | 一个被赶下台的 worker 的资金调用事后落账了：这笔钱不在它自己的台账写入里，按流水对账 |
+| `task_settlement_snapshot_unreadable: ledger_id= task_db_id= task_id= user_id= state=` | `applied` 行的方案 JSON 损坏：它不在待处理列表里，凭告警里的台账 ID 提交 `funds_handled` 重写成可读文档 |
 
 选日志而不是系统通知的理由：既有通知通道（`notifyAdmins`）面向管理员个人的邮件 / webhook / Bark / Gotify，
 需要每个管理员在控制台逐项开启，没有控制台开关就到不了任何人；也没有可回查的记录。
@@ -289,10 +300,12 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `apply
 |---|---|---|
 | `retries_exhausted` | 没动钱（每次都倒在第一步） | 钱包 / 订阅 / hold 为什么连续报错；修复后可回到扫描 |
 | `funds_moved_writeback_incomplete`、`hold_release_incomplete` | 钱已动，回写没完成 | 对照用户额度流水与该任务的日志，确认实际结果，必要时人工补齐 |
-| `applying_stuck`、`submit_settlement_unfinished`、`usage_result_lost`、`rollback_window_unverified`、`plan_unreadable`、`task_missing` | 不确定 | 对照用户额度流水、hold 记录、任务日志判断资金动没动、动了多少。`plan_unreadable` / `task_missing` / `usage_result_lost` 通常只能用 `funds_handled` 收口 |
+| `applying_stuck`、`submit_settlement_unfinished`、`usage_result_lost`、`rollback_window_unverified`、`plan_unreadable`、`task_missing` | 不确定 | 对照用户额度流水、hold 记录、任务日志判断资金动没动、动了多少。`plan_unreadable` / `task_missing` / `usage_result_lost` 通常只能用 `funds_handled` 收口。`applying_stuck` 且列表 `fundingStep=moving` 的行：原 worker 可能还卡在资金调用里，**先确认执行节点已不在运行**（重启记录 / 时间远超资金路径的数据库超时），再对照流水收口，见 §9 第 9 条 |
 | `plan_quota_mismatch` | 不确定 | 执行方案前发现 `tasks.quota` 与方案记下的预扣额不一致：有别的路径动过这笔钱。确认实际结果 |
 
-核对顺序建议：先看告警行里的 `quota` 与 `attempts`（分别是方案记下的预扣额 / 失败的那次尝试），再看回执的 `hold` 与 `entries`，最后对用户额度流水。
+列表的 `fundingStep` 是按当前认领轮次解释后的值：`moving`（本轮已开始、结果未知）、`moved`（本轮资金函数已返回成功）、
+`not_moved`（本轮确认没动）、空（本轮还没开始；更早轮次留下的标记不构成对本轮的说法）。告警行里的 `quota` 与 `attempts` 分别是
+方案记下的预扣额与失败的那次尝试，再看回执的 `hold` 与 `entries`，最后对用户额度流水。
 
 ### 7.3 处置
 
@@ -310,17 +323,20 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `apply
 
 `funds_untouched` 的接受条件（不满足时返回 409，行留在待处理，调用方应改用 `funds_handled` 收口）：
 
-1. **方案没有记录资金步骤已成功。** 方案的 `funding_step=moved`（资金已进入钱包或订阅，或资金函数已返回后回写/释放核实失败）时返回 409
-   `the settlement already moved funds; close it as funds_handled`——重放这份方案会再动一次钱。
+1. **当前认领轮次确定没动钱。** 以「方案的 `funding_step` 绑定的轮次 = 行的当前轮次」解释后的值判断：`moving`（本轮已开始资金步骤、结果未知）
+   返回 409 `the funding step of this attempt started and its outcome is unknown; close it as funds_handled`——只有对照钱包流水之后才能收口；
+   `moved` 返回 409 `the settlement already moved funds; close it as funds_handled`——重放这份方案会再动一次钱。更早轮次留下的标记不参与判断。
 2. **不是提交阶段的行**（`phase=submit`，见下文）。
 3. **扫描能执行。** 有方案且与任务行额度一致时直接保留；无方案但能从任务行推导时写入可执行方案（`FAILURE` → 全额退款；按次计费的 `SUCCESS` → 只释放 hold）；
    方案与任务行额度不一致（`plan_quota_mismatch`）时以任务行当前额度重新对齐预扣额。任务行已不存在，或成功任务需要轮询用量结果（`usage_result_lost`）而拿不到时返回 409
    `the sweep has no settlement it can execute for this row; close it as funds_handled`——这样的行交回 pending 只会再转回待处理。
 
-接受后：方案里记 `funding_step=not_moved`、清空 `review_reason`，人工结论（`manual_resolution`，含 `note` 与操作者）保留在方案文档里，
-扫描执行完成写回结果时也保留它。`attempt_count` 不归零（认领栅栏令牌，见 §4.2），新的重试预算从交回时的计数起算（`retry_base`）。
+接受后：方案里记 `funding_step=not_moved`（绑定当前轮次）、清空 `review_reason`，人工结论（`manual_resolution`，含 `note` 与操作者）保留在方案文档里，
+扫描执行完成写回结果时也保留它。`attempt_count` 不归零（认领栅栏令牌，见 §4.2），新的重试预算从交回时的计数起算（`retry_base`）；
+下一轮认领后、动钱之前会写入它自己的 `moving` 标记，所以交回时写的 `not_moved` 不会被误当成后面轮次的事实。
 `plan_unreadable` 的行按无方案处理，按条件 3 推导可执行方案（`FAILURE` 常可推导）或 409。
-只有 `manual_review` 状态的行能被处置，重复处置返回 409。
+只有 `manual_review` 状态的行能被处置，重复处置返回 409。例外：`applied` 且快照损坏的行不在待处理列表里，
+回执的 `record_id` 就是台账 ID，对它提交 `funds_handled` 会把坏文档重写成操作者声明的可读文档（同时有 `task_settlement_snapshot_unreadable` 告警）。
 
 **提交阶段的行只能用 `funds_handled` 收口**（含 `submit_settlement_failed`、`submit_settlement_unfinished`）：它的方案只能由
 创建它的那次提交请求执行，请求结束后没有任何自动路径会接手，`funds_untouched` 只会让它在「待处理」与「扫描」之间来回。
@@ -358,12 +374,26 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `apply
 4. **任务行落库失败但响应已写出**（原生流式协议）：有扣款、有日志、没有任务行，拿不到任务回执。只能人工对账。
 5. **多版本并存窗口内标记可能丢失。** 新旧版本同时运行时，旧节点整行写回新任务会抹掉跟踪标记，
    该任务随后按存量任务处理（回执 `legacy_derived`）。单实例滚动替换的窗口只有秒级。
-6. **非受限 Key 的令牌额度写回失败不在 NA-3 分流内。** `taskAdjustTokenQuota` 内部写失败只记日志（既有行为），
-   资金与台账按已结清处理；回执的 `final` 不为子 Key 余额背书，与旧路径一致。
+6. **令牌额度的增量调整失败不在 NA-3 分流内。** `taskAdjustTokenQuota` 内部写失败只记日志（既有行为），资金与台账按已结清处理；
+   回执的 `final` 不为子 Key 余额背书，与旧路径一致。非受限 Key 与受限子 Key 的 `strictTaskTokenSettledEarlier` /
+   `strictTaskTokenNotHeld` 两种结局都走这个调用，同样只记日志。
 7. **旧版本没有 `logs.request_id` 的任务日志只能回退查找。** 结算 / 退款日志在本次改动前没有 `request_id`；回执按 `other.task_id`
-   在空 `request_id` 的 consume / refund 日志里回退查找（单次最多 500 条）。任务 ID 含 `%`、`\`、引号等字符时跳过回退；这些日志的条目 `request_id` 为空。
+   在空 `request_id` 的 consume / refund 日志里回退查找（单次最多 500 条）。任务 ID 含 `%`、`\`、引号等字符时跳过回退；
+   这些日志的条目 `request_id` 为空。按请求 ID 已经找到该任务任一条结算 / 退款日志时跳过回退；否则回退限定在
+   `[提交时间 − 60s, max(结束时间, 提交时间) + 73h]` 的时间窗里（走 `idx_created_at_type`，`other LIKE` 只算窗内的行；
+   73h 覆盖 72 小时的超时扫描），`submit_time` 为空的任务不做回退——证据缺失时按「转人工」方向处理，不会自动动钱。
 8. **管线 I 早于本次改动写入的任务没有提交请求 ID 与归因。** `private_data.submit_request_id` / `wischoicer` 是本次补进投影的；
    那之前创建的图片任务回执 `subject.request_id` 为空、无 `attribution`，日志条目按 `other.task_id` 回退查找。
+9. **栅栏管不到资金调用本身。** 台账的每次推进都以认领轮次为条件，但资金函数是一次普通的数据库调用：原 worker 卡在资金调用里
+   超过 120 秒时，行会先被超期扫描转成 `applying_stuck`（标记 `moving`，`funds_untouched` 被拒），此后原 worker 的调用才落账。
+   系统判断不了这笔钱，只有操作者能：等执行节点确定不再运行后对照钱包流水，用 `funds_handled` 收口。若收口之后那笔调用才落账，
+   会有 `task_settlement_late_funding` 告警指明金额。资金路径的数据库调用没有语句级超时（不加运行时开关，不改资金函数），
+   「确定不再运行」以进程重启 / 部署记录为准。
+10. **写入 `moving` 与资金调用之间进程被杀的行只能人工收口。** 这是把标记挪到资金调用之前的 fail-closed 代价：系统证明不了
+    「本轮没动过」，就不接受 `funds_untouched`。窗口是相邻的两次写入。
+11. **旧日志的 `entry_id` 仍有一条按顺序推断的兜底。** 带 `billing_stage` 的日志（本 PR 之后写的）不靠顺序；盖阶段之前写的差额
+    结算日志按 `other.actual_quota` 识别为 `#settle`；两者都没有的 consume 日志按「第一条 consume 是提交」推断——提交日志被
+    清理后条目名会变。只影响存量任务（回执 `legacy_derived`，`authoritative=false`）。
 
 ## 10. fee-read 明细
 

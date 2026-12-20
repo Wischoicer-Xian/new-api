@@ -95,13 +95,19 @@ type TaskTerminalPlan struct {
 	TieredUsageFacts map[string]any     `json:"tiered_usage_facts,omitempty"`
 	MatchedTier      string             `json:"matched_tier,omitempty"`
 
-	// FundingStep records what the money step of this plan is known to have done:
-	// TaskTerminalFundingStepMoved once the funding adjustment or refund returned
-	// successfully, TaskTerminalFundingStepNotMoved when it failed before moving
-	// anything or an operator confirmed it never ran. Empty when nobody knows (a
-	// worker died in the middle of the step). funds_untouched is only accepted
-	// while this is not moved.
+	// FundingStep records what the money step of attempt FundingAttempt is known
+	// to have done. It is written BEFORE the money function is called
+	// (TaskTerminalFundingStepMoving) and settled after it returned
+	// (TaskTerminalFundingStepMoved / TaskTerminalFundingStepNotMoved), each time
+	// in an update pinned to that attempt. So a row that moved money can never
+	// say "not moved" or "not started": at worst it says "moving". Empty when no
+	// attempt has started a money step. funds_untouched is accepted only while
+	// FundingStepFor says the current attempt did not move money.
 	FundingStep string `json:"funding_step,omitempty"`
+	// FundingAttempt is the row's attempt_count the FundingStep belongs to. A
+	// marker of an earlier attempt says nothing about the current one; see
+	// FundingStepFor.
+	FundingAttempt int `json:"funding_attempt,omitempty"`
 	// RetryBase is the row's attempt_count when an operator returned the row to
 	// pending. attempt_count itself never resets: it is the fencing token that
 	// keeps an overtaken worker from matching a later claim. The retry budget of
@@ -126,9 +132,28 @@ type TaskTerminalManualResolution struct {
 
 // Funding steps recorded on a plan.
 const (
+	// TaskTerminalFundingStepMoving is written, pinned to the attempt, right
+	// before the money function is called. Until the attempt replaces it, the
+	// money may or may not have moved.
+	TaskTerminalFundingStepMoving   = "moving"
 	TaskTerminalFundingStepMoved    = "moved"
 	TaskTerminalFundingStepNotMoved = "not_moved"
 )
+
+// FundingStepFor is the funding step that can be trusted for the row's current
+// attempt. A marker of an earlier attempt is not one: the current attempt has
+// not started its money step until it writes its own marker, so the result is
+// empty. A marker that carries no attempt (written before attempts were bound
+// to markers) is taken at face value, which errs towards refusing a replay.
+func (p *TaskTerminalPlan) FundingStepFor(attempt int) string {
+	if p == nil || p.FundingStep == "" {
+		return ""
+	}
+	if p.FundingAttempt == 0 || p.FundingAttempt == attempt {
+		return p.FundingStep
+	}
+	return ""
+}
 
 // Plan reasons the ledger derives itself when an operator confirms that no
 // money moved on a row that never had a plan. They match the reasons the
@@ -280,8 +305,30 @@ func transitionTaskTerminalLedgerAt(ledgerID int64, fromStates []string, attempt
 	return result.RowsAffected == 1, nil
 }
 
+// ErrTaskTerminalLedgerNotOnAttempt is returned when a transition pinned to an
+// attempt matches nothing: the row is no longer applying on that attempt (a
+// stale pass moved it to review, or another worker claimed it again).
+var ErrTaskTerminalLedgerNotOnAttempt = errors.New("task terminal ledger: the row is no longer applying on this attempt")
+
+// MarkTaskTerminalFundingStarted records, before the money function is called,
+// that this attempt started its money step. The update is pinned to the attempt
+// that claimed the row and reports false when the row moved on in the meantime,
+// in which case the caller must not call the money function.
+func MarkTaskTerminalFundingStarted(ledgerID int64, plan *TaskTerminalPlan, attempt int, now int64) (bool, error) {
+	plan.FundingStep, plan.FundingAttempt = TaskTerminalFundingStepMoving, attempt
+	snapshot, err := plan.JSON()
+	if err != nil {
+		return false, err
+	}
+	return transitionTaskTerminalLedgerAt(ledgerID, []string{BillingStateApplying}, attempt, map[string]any{
+		"billing_snapshot": json.RawMessage(snapshot),
+		"updated_at":       now,
+	})
+}
+
 // FinishTaskTerminalLedger takes applying → applied and stores the result. The
-// update is pinned to the attempt that claimed the row.
+// update is pinned to the attempt that claimed the row; it returns
+// ErrTaskTerminalLedgerNotOnAttempt when the row is no longer on it.
 func FinishTaskTerminalLedger(ledgerID int64, plan *TaskTerminalPlan, attempt int, now int64) error {
 	plan.SettledAt = now
 	snapshot, err := plan.JSON()
@@ -298,7 +345,7 @@ func FinishTaskTerminalLedger(ledgerID int64, plan *TaskTerminalPlan, attempt in
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("task terminal ledger %d left the applying state (or another attempt took it) before it could be finished", ledgerID)
+		return fmt.Errorf("%w: ledger %d could not be finished", ErrTaskTerminalLedgerNotOnAttempt, ledgerID)
 	}
 	return nil
 }
@@ -323,15 +370,21 @@ func MarkTaskTerminalLedgerApplied(ledgerID int64, plan *TaskTerminalPlan, fromS
 
 // DeferTaskTerminalLedger returns applying → pending with a backoff, only while
 // the row is still on the attempt that claimed it. The money step reported that
-// it did not move funds, so the retained plan is safe to execute again. It
-// reports false when the row moved on in the meantime (for example a stale pass
-// sent it to review).
-func DeferTaskTerminalLedger(ledgerID int64, lastError string, nextRunAt int64, attempt int, now int64) (bool, error) {
+// it did not move funds, which is recorded on the plan in the same update, so
+// the retained plan is safe to execute again. It reports false when the row
+// moved on in the meantime (for example a stale pass sent it to review).
+func DeferTaskTerminalLedger(ledgerID int64, plan *TaskTerminalPlan, lastError string, nextRunAt int64, attempt int, now int64) (bool, error) {
+	plan.FundingStep, plan.FundingAttempt = TaskTerminalFundingStepNotMoved, attempt
+	snapshot, err := plan.JSON()
+	if err != nil {
+		return false, err
+	}
 	return transitionTaskTerminalLedgerAt(ledgerID, []string{BillingStateApplying}, attempt, map[string]any{
-		"state":       BillingStatePending,
-		"last_error":  truncateTaskTerminalError(lastError),
-		"next_run_at": nextRunAt,
-		"updated_at":  now,
+		"state":            BillingStatePending,
+		"billing_snapshot": json.RawMessage(snapshot),
+		"last_error":       truncateTaskTerminalError(lastError),
+		"next_run_at":      nextRunAt,
+		"updated_at":       now,
 	})
 }
 
@@ -352,15 +405,17 @@ func SendTaskTerminalLedgerToReview(ledgerID int64, reason string, fromStates []
 	})
 }
 
-// SendTaskTerminalLedgerApplyingToReview moves an applying row to manual_review,
-// pinned to the attempt that claimed it.
-func SendTaskTerminalLedgerApplyingToReview(ledgerID int64, reason string, attempt int, plan *TaskTerminalPlan, now int64) (bool, error) {
+// SendTaskTerminalLedgerToReviewAt is SendTaskTerminalLedgerToReview pinned to
+// one attempt_count. It reports false when the row is not in fromStates on that
+// attempt, so a worker acting on a stale copy never moves a row that was
+// claimed again in the meantime.
+func SendTaskTerminalLedgerToReviewAt(ledgerID int64, reason string, fromStates []string, attempt int, plan *TaskTerminalPlan, now int64) (bool, error) {
 	plan.ReviewReason = reason
 	snapshot, err := plan.JSON()
 	if err != nil {
 		return false, err
 	}
-	return transitionTaskTerminalLedgerAt(ledgerID, []string{BillingStateApplying}, attempt, map[string]any{
+	return transitionTaskTerminalLedgerAt(ledgerID, fromStates, attempt, map[string]any{
 		"state":            BillingStateManualReview,
 		"billing_snapshot": json.RawMessage(snapshot),
 		"last_error":       truncateTaskTerminalError(reason),
@@ -369,11 +424,18 @@ func SendTaskTerminalLedgerApplyingToReview(ledgerID int64, reason string, attem
 	})
 }
 
+// SendTaskTerminalLedgerApplyingToReview moves an applying row to manual_review,
+// pinned to the attempt that claimed it.
+func SendTaskTerminalLedgerApplyingToReview(ledgerID int64, reason string, attempt int, plan *TaskTerminalPlan, now int64) (bool, error) {
+	return SendTaskTerminalLedgerToReviewAt(ledgerID, reason, []string{BillingStateApplying}, attempt, plan, now)
+}
+
 // SendStuckTaskTerminalLedgerToReview is the sweep's path for a row that has
 // been applying beyond the grace period. It keeps the row's own document and
 // only stamps the review reason onto it. A document that cannot be decoded is
 // replaced by a readable one: the row has to reach manual review, it must not
-// stay applying forever.
+// stay applying forever. The write is pinned to the attempt the sweep saw: a
+// row that was claimed again in the meantime is left to its new worker.
 func SendStuckTaskTerminalLedgerToReview(ledger *TaskBillingLedger, reason string, now int64) (bool, error) {
 	plan, err := DecodeTaskTerminalPlan(ledger.BillingSnapshot)
 	if err != nil || plan == nil {
@@ -385,7 +447,7 @@ func SendStuckTaskTerminalLedgerToReview(ledger *TaskBillingLedger, reason strin
 	if plan.Phase == "" {
 		plan.Phase = TaskTerminalPhaseTerminal
 	}
-	return SendTaskTerminalLedgerToReview(ledger.ID, reason, []string{BillingStateApplying}, plan, now)
+	return SendTaskTerminalLedgerApplyingToReview(ledger.ID, reason, ledger.AttemptCount, plan, now)
 }
 
 func truncateTaskTerminalError(text string) string {
@@ -465,6 +527,13 @@ var ErrTaskTerminalSubmitPhaseManualOnly = errors.New("task terminal ledger: a s
 // would move money twice; the row must be closed as funds_handled.
 var ErrTaskTerminalFundingAlreadyMoved = errors.New("task terminal ledger: the settlement already moved funds; close it as funds_handled")
 
+// ErrTaskTerminalFundingStarted is returned when funds_untouched is submitted
+// for a row whose current attempt started its money step and never recorded the
+// outcome (the worker died in or right after the money call). Whether money
+// moved can only be read off the wallet, so the row must be closed as
+// funds_handled.
+var ErrTaskTerminalFundingStarted = errors.New("task terminal ledger: the funding step of this attempt started and its outcome is unknown; close it as funds_handled")
+
 // ErrTaskTerminalSweepCannotExecute is returned when funds_untouched is
 // submitted for a row the sweep has no plan it could execute: the task row is
 // gone, or the settlement depended on a usage result that no longer exists.
@@ -474,13 +543,17 @@ var ErrTaskTerminalSweepCannotExecute = errors.New("task terminal ledger: the sw
 // ResolveTaskTerminalLedgerReview records an operator's conclusion on a
 // manual_review row. funds_handled closes the row as applied (the receipt
 // becomes final); netQuota is the net amount the operator verified was charged
-// in the end, which the receipt then reports in place of the plan's target.
+// in the end, which the receipt then reports in place of the plan's target. An
+// applied row whose snapshot cannot be decoded also closes this way: its
+// receipt reads as needing review, so the operator needs a way to rewrite the
+// document.
 //
-// funds_untouched puts the row back to pending with its retries reset so the
-// sweep executes a plan, but only when nothing is known to have moved:
-//   - a row whose plan records that the funding step succeeded is refused:
-//     replaying that plan would move money twice, so it must be closed as
-//     funds_handled;
+// funds_untouched puts the row back to pending so the sweep executes a plan,
+// but only when the row's current attempt is known not to have moved money:
+//   - a row whose current attempt moved funds, or started its money step and
+//     never recorded the outcome, is refused: replaying the plan could move
+//     money twice, so the row must be closed as funds_handled. A marker left
+//     by an earlier attempt does not count (see FundingStepFor);
 //   - a submit-stage row is refused: nothing is left that could run its plan;
 //   - a row without an executable plan is refused too, so it never bounces
 //     between pending and review. When a plan can be derived from the task's
@@ -493,35 +566,47 @@ func ResolveTaskTerminalLedgerReview(ledgerID int64, decision string, netQuota i
 	if err != nil {
 		return false, err
 	}
-	if ledger == nil || ledger.State != BillingStateManualReview {
+	if ledger == nil {
 		return false, nil
 	}
 	plan, decodeErr := DecodeTaskTerminalPlan(ledger.BillingSnapshot)
-	if decodeErr != nil || plan == nil {
+	unreadable := decodeErr != nil || plan == nil
+	if unreadable {
 		// 快照损坏：按没有方案处理，人工结论会把它重写成一份可读的文档。
 		plan = newTaskTerminalPlan(TaskTerminalPhaseTerminal)
 	}
 	plan.ManualResolution = resolution
 	switch decision {
 	case TaskTerminalReviewDecisionFundsHandled:
+		// 待处理的行；applied 却快照损坏的行不在待处理列表里，只能这样收口。
+		if ledger.State != BillingStateManualReview && !(ledger.State == BillingStateApplied && unreadable) {
+			return false, nil
+		}
 		plan.AppliedBy = TaskTerminalAppliedByManual
 		plan.NetQuota = netQuota
-		plan.FundingStep = ""
+		plan.FundingStep, plan.FundingAttempt = "", 0
 		plan.ReviewReason = ""
-		return MarkTaskTerminalLedgerApplied(ledgerID, plan, []string{BillingStateManualReview}, now)
+		return MarkTaskTerminalLedgerApplied(ledgerID, plan, []string{ledger.State}, now)
 	case TaskTerminalReviewDecisionFundsUntouched:
+		if ledger.State != BillingStateManualReview {
+			return false, nil
+		}
 		if plan.Phase == TaskTerminalPhaseSubmit {
 			return false, ErrTaskTerminalSubmitPhaseManualOnly
 		}
-		if plan.FundingStep == TaskTerminalFundingStepMoved {
+		switch plan.FundingStepFor(ledger.AttemptCount) {
+		case TaskTerminalFundingStepMoved:
 			return false, ErrTaskTerminalFundingAlreadyMoved
+		case TaskTerminalFundingStepMoving:
+			return false, ErrTaskTerminalFundingStarted
 		}
 		if err := prepareTerminalPlanForSweep(ledger, plan); err != nil {
 			return false, err
 		}
-		// 操作者确认资金没动过：以人工结论作为证据写进方案。attempt_count 不归零（它是
-		// 认领的栅栏令牌），新的重试预算从这一刻的计数起算。
-		plan.FundingStep = TaskTerminalFundingStepNotMoved
+		// 操作者确认当前这一轮没有动过钱：以人工结论作为证据写进方案，并绑定到当前轮次。
+		// attempt_count 不归零（它是认领的栅栏令牌），新的重试预算从这一刻的计数起算；
+		// 下一轮认领后、动钱之前会写入它自己的 moving 标记。
+		plan.FundingStep, plan.FundingAttempt = TaskTerminalFundingStepNotMoved, ledger.AttemptCount
 		plan.RetryBase = ledger.AttemptCount
 		plan.ReviewReason = ""
 		snapshot, err := plan.JSON()

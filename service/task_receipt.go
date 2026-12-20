@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -188,6 +189,26 @@ type ReceiptAttribution struct {
 
 func quotaPtr(quota int) *int { return &quota }
 
+// unreadableSettlementAlerted keeps the ledgers this process already alerted
+// about: receipts are polled, the alert must fire once per row.
+var unreadableSettlementAlerted sync.Map
+
+// alertUnreadableSettlementOnce raises a fixed-key error for an applied ledger
+// row whose snapshot cannot be decoded. The row never shows up in the review
+// list (it is not waiting for review), so this alert is how the operator learns
+// the ledger id it can close with funds_handled.
+func alertUnreadableSettlementOnce(ledger *model.TaskBillingLedger, task *model.Task) {
+	if _, loaded := unreadableSettlementAlerted.LoadOrStore(ledger.ID, struct{}{}); loaded {
+		return
+	}
+	taskID, userID := "", 0
+	if task != nil {
+		taskID, userID = task.TaskID, task.UserId
+	}
+	common.SysError(fmt.Sprintf("task_settlement_snapshot_unreadable: ledger_id=%d task_db_id=%d task_id=%s user_id=%d state=%s",
+		ledger.ID, ledger.TaskDBID, taskID, userID, ledger.State))
+}
+
 func receiptTaskTerminal(status model.TaskStatus) bool {
 	return status == model.TaskStatusSuccess || status == model.TaskStatusFailure
 }
@@ -242,6 +263,13 @@ func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, st
 			return nil, ReceiptErrQueryFailed, err
 		}
 		receipt.Settlement = terminalSettlement(task, ledger, logs, now, &receipt.Warnings)
+		if ledger != nil {
+			if _, decodeErr := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot); decodeErr != nil && ledger.State == model.BillingStateApplied {
+				// applied 的行快照损坏：回执只能报「待人工核对」，它又不在待处理列表里；
+				// 固定 key 告警给出台账 ID，操作者对它提交 funds_handled 重写成可读文档。
+				alertUnreadableSettlementOnce(ledger, task)
+			}
+		}
 	}
 	receipt.Entries = buildReceiptEntries(task.TaskID, logs, taskLogStage, &receipt.Warnings)
 	receipt.noteHoldAgainstSettlement()
@@ -777,15 +805,21 @@ func logBillingStage(lg *model.Log) string {
 
 // taskLogStage names the stage of a task's usage log. A log carries its stage;
 // the stage wins over position, so cleaning up the submit log never renames the
-// settle log. Logs written before the stage was stamped fall back to the old
-// rule: the first consume log is the submission, any later one is a difference
-// settlement.
+// settle log. Logs written before the stage was stamped fall back to the keys
+// their writer used (a difference settle log carries actual_quota; the submit
+// log does not), and only then to the old positional rule: the first consume
+// log is the submission, any later one is a difference settlement. That last
+// rule is order based and can rename entries when logs are cleaned up — it
+// only ever applies to logs this change predates (documented in §9).
 func taskLogStage(lg *model.Log, firstConsume bool) string {
 	if lg.Type == model.LogTypeRefund {
 		return common.WischoicerStageRefund
 	}
 	if stage := logBillingStage(lg); stage == common.WischoicerStageSubmit || stage == common.WischoicerStageSettle {
 		return stage
+	}
+	if _, isDifference := logOtherMap(lg)["actual_quota"]; isDifference {
+		return common.WischoicerStageSettle
 	}
 	if firstConsume {
 		return common.WischoicerStageSubmit

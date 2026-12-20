@@ -517,7 +517,7 @@ type RecordTaskBillingLogParams struct {
 	UpstreamRequestId string
 	// BillingStage 业务计费阶段（WIS-499）：submit=异步首次预扣，settle=异步差额补扣，refund=异步退款。
 	// 异步日志的归因由调用方（taskBillingOther）从 task.PrivateData 快照预置进 Other.wischoicer，
-	// 这里只负责把 billing_stage 盖到已预置的 wischoicer 上；无 wischoicer 时不写入。
+	// 这里把 billing_stage 盖到已预置的 wischoicer 上；无归因的任务日志盖在 other 顶层。
 	BillingStage string
 }
 

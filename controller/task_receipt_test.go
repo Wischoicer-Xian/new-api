@@ -1492,6 +1492,111 @@ func TestTaskSettlementReviewEndpoints(t *testing.T) {
 		assert.Equal(t, false, parsed["success"])
 	})
 
+	t.Run("B1' funds untouched is 409 while the funding step has no recorded outcome", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal,
+			Kind: model.TaskTerminalKindRefund, PreQuota: 50, FinalQuota: 0}
+		claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, claimed)
+		// 动钱之前写入本轮的 moving 标记；进程恰好在资金调用与收尾之间死掉，行停在 applying。
+		marked, err := model.MarkTaskTerminalFundingStarted(ledger.ID, plan, 1, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, marked)
+		stuck, err := model.GetTaskTerminalLedgerByID(ledger.ID)
+		require.NoError(t, err)
+		sent, err := model.SendStuckTaskTerminalLedgerToReview(stuck, model.TaskTerminalReasonApplyingStuck, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, sent)
+
+		code, body, _ := callAdmin(t, ListTaskSettlementReviews, http.MethodGet, "/api/task-settlement-reviews", "", nil)
+		require.Equal(t, http.StatusOK, code, body)
+		var listed struct {
+			Data struct {
+				Items []map[string]any `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(body, &listed))
+		require.Len(t, listed.Data.Items, 1)
+		assert.Equal(t, model.TaskTerminalFundingStepMoving, listed.Data.Items[0]["fundingStep"], "the operator sees that the outcome is unknown")
+
+		wallet := f.wallet(t)
+		target, params := resolutionPath(ledger.ID)
+		code, body, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_untouched","note":"probably fine"}`, params)
+		assert.Equal(t, http.StatusConflict, code, body)
+		assert.Contains(t, body, "outcome is unknown")
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_handled","net_quota":0,"note":"refund verified in the wallet"}`, params)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, wallet, f.wallet(t), "the endpoint moves no money")
+		receipt := taskReceipt(t, task)
+		assert.True(t, receipt.Settlement.Final)
+	})
+
+	t.Run("B1' the list does not present an earlier attempt's marker as the current one", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		// 更早轮次留下的 not_moved（行还没到过那个轮次）：对当前轮次不构成说法，按空展示。
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal,
+			FundingStep: model.TaskTerminalFundingStepNotMoved, FundingAttempt: 5}
+		sent, err := model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonRollbackUnverified, []string{model.BillingStatePending}, plan, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, sent)
+
+		code, body, _ := callAdmin(t, ListTaskSettlementReviews, http.MethodGet, "/api/task-settlement-reviews", "", nil)
+		require.Equal(t, http.StatusOK, code, body)
+		var listed struct {
+			Data struct {
+				Items []map[string]any `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(body, &listed))
+		require.Len(t, listed.Data.Items, 1)
+		assert.Empty(t, listed.Data.Items[0]["fundingStep"], "a marker of another attempt is not shown as fact")
+
+		target, params := resolutionPath(ledger.ID)
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_untouched","note":"wallet untouched"}`, params)
+		assert.Equal(t, http.StatusOK, code, "the current attempt never started, so the row may go back to the sweep")
+	})
+
+	t.Run("R2 an applied row with an unreadable snapshot closes as funds handled", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		claimed, err := model.ClaimTaskTerminalLedger(ledger.ID, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, claimed)
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal,
+			Kind: model.TaskTerminalKindRefund, PreQuota: 50, FinalQuota: 0}
+		require.NoError(t, model.FinishTaskTerminalLedger(ledger.ID, plan, 1, common.GetTimestamp()))
+		require.NoError(t, f.db.Model(&model.TaskBillingLedger{}).Where("id = ?", ledger.ID).Update("billing_snapshot", json.RawMessage("[]")).Error)
+
+		receipt := taskReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateManualReview, receipt.Settlement.State)
+		assert.Equal(t, ledger.ID, receipt.Settlement.RecordID)
+
+		target, params := resolutionPath(ledger.ID)
+		code, _, _ := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_untouched","note":"nothing moved"}`, params)
+		assert.Equal(t, http.StatusConflict, code)
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_handled","net_quota":0,"note":"rewritten"}`, params)
+		require.Equal(t, http.StatusOK, code)
+		final := taskReceipt(t, task)
+		assert.True(t, final.Settlement.Final)
+		assert.Equal(t, service.ReceiptReasonManualConfirmed, final.Settlement.Reason)
+		assert.NotContains(t, final.Warnings, service.ReceiptWarnPlanUnreadable)
+	})
+
 	t.Run("invalid input is rejected", func(t *testing.T) {
 		f := setupReceiptTest(t)
 		_, pending := reviewedRow(t, f, "")
