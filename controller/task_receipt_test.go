@@ -1,0 +1,1116 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relay"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// 回执路由、人工核对入口与 fee-read 明细（WIS #83 / #88 N2）的对外契约。
+// 用例经 HTTP handler 驱动，只断言状态码、错误体与响应字段。
+
+type receiptTestAdaptor struct{ adjust int }
+
+func (a receiptTestAdaptor) Init(*relaycommon.RelayInfo) {}
+func (a receiptTestAdaptor) FetchTask(string, string, *model.Task, string) (*http.Response, error) {
+	return nil, nil
+}
+func (a receiptTestAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
+	return nil, nil
+}
+func (a receiptTestAdaptor) AdjustBillingOnComplete(*model.Task, *relaycommon.TaskInfo) int {
+	return a.adjust
+}
+
+const (
+	receiptTestUser       = 6101
+	receiptTestOtherUser  = 6102
+	receiptTestToken      = 7101
+	receiptTestOtherToken = 7102
+	receiptTestOtherUserT = 7103
+	receiptTestKey        = "receipt-test-token-key"
+	// taskTerminalSettleGraceForTest mirrors the sweep's settle grace in seconds.
+	taskTerminalSettleGraceForTest = 30
+)
+
+type receiptFixture struct {
+	db   *gorm.DB
+	next int
+}
+
+func setupReceiptTest(t *testing.T) *receiptFixture {
+	t.Helper()
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousRedis, previousMemory := common.RedisEnabled, common.MemoryCacheEnabled
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	db, _ := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Token{}, &model.Log{},
+		&model.TaskSubmitIntent{}, &model.TokenQuotaHold{}, &model.UserSubscription{}, &model.WischoicerRechargeCredit{})
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
+	})
+	for _, user := range []*model.User{
+		{Id: receiptTestUser, Username: "receipt-user", AffCode: "rcpt1", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000},
+		{Id: receiptTestOtherUser, Username: "receipt-other-user", AffCode: "rcpt2", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000},
+	} {
+		require.NoError(t, db.Create(user).Error)
+	}
+	for _, token := range []*model.Token{
+		{Id: receiptTestToken, UserId: receiptTestUser, Key: receiptTestKey, Name: "receipt-token", Status: common.TokenStatusEnabled, RemainQuota: 20_000},
+		{Id: receiptTestOtherToken, UserId: receiptTestUser, Key: "receipt-other-token-key", Name: "receipt-other-token", Status: common.TokenStatusEnabled, RemainQuota: 20_000},
+		{Id: receiptTestOtherUserT, UserId: receiptTestOtherUser, Key: "receipt-other-user-token-key", Name: "receipt-other-user-token", Status: common.TokenStatusEnabled, RemainQuota: 20_000},
+	} {
+		require.NoError(t, db.Create(token).Error)
+	}
+	return &receiptFixture{db: db}
+}
+
+func mustCreate(t *testing.T, db *gorm.DB, value any) {
+	t.Helper()
+	require.NoError(t, db.Create(value).Error)
+}
+
+// task stores a tracked task. The reserved quota is already charged to the wallet.
+func (f *receiptFixture) task(t *testing.T, status model.TaskStatus, quota, tokenID int, opts ...func(*model.Task)) *model.Task {
+	t.Helper()
+	name := fmt.Sprintf("task_receipt_%d", f.next)
+	f.next++
+	task := &model.Task{
+		TaskID: name, UserId: receiptTestUser, ChannelId: 1, Group: "default",
+		Status: status, Progress: "100%", Quota: quota, Platform: constant.TaskPlatform("task-plugin"),
+		Action: "image_generation", SubmitTime: common.GetTimestamp(), CreatedAt: common.GetTimestamp(),
+		PrivateData: model.TaskPrivateData{
+			SettlementVersion: model.TaskSettlementVersion, TokenId: tokenID, BillingSource: service.BillingSourceWallet,
+			PublicTaskID: name, SubmitRequestId: "req_" + name,
+		},
+	}
+	if status == model.TaskStatusSuccess || status == model.TaskStatusFailure {
+		task.FinishTime = common.GetTimestamp()
+	}
+	for _, opt := range opts {
+		opt(task)
+	}
+	mustCreate(t, f.db, task)
+	return task
+}
+
+// settle runs the terminal settlement of a tracked task the way the poller does.
+func (f *receiptFixture) settle(task *model.Task, adjust int) {
+	service.SettleTrackedTerminalTask(context.Background(), receiptTestAdaptor{adjust: adjust}, task,
+		&relaycommon.TaskInfo{Status: string(task.Status)})
+}
+
+func (f *receiptFixture) log(t *testing.T, userID, logType, quota int, requestID, other string) *model.Log {
+	t.Helper()
+	lg := &model.Log{UserId: userID, CreatedAt: common.GetTimestamp(), Type: logType, ModelName: "test-model",
+		Quota: quota, RequestId: requestID, Other: other}
+	mustCreate(t, f.db, lg)
+	return lg
+}
+
+func (f *receiptFixture) hold(t *testing.T, holdID string, tokenID, quota int, source, status, releasedBy, requestID string) {
+	t.Helper()
+	mustCreate(t, f.db, &model.TokenQuotaHold{
+		HoldID: holdID, UserId: receiptTestUser, TokenId: tokenID, Quota: quota, Source: source,
+		Status: status, ReleasedBy: releasedBy, ReservedAt: common.GetTimestamp(), ReleasedAt: common.GetTimestamp(),
+		RequestId: requestID,
+	})
+}
+
+func (f *receiptFixture) intent(t *testing.T, userID, tokenID int, key, state, publicTaskID string) *model.TaskSubmitIntent {
+	t.Helper()
+	return f.intentFor(t, userID, tokenID, "op", key, state, publicTaskID)
+}
+
+// intentFor stores a submit intent. (user, operation, key) is unique: one key
+// can match several intents only when it was used for several operations.
+func (f *receiptFixture) intentFor(t *testing.T, userID, tokenID int, operation, key, state, publicTaskID string) *model.TaskSubmitIntent {
+	t.Helper()
+	row := &model.TaskSubmitIntent{OwnerUserID: userID, Operation: operation, IdempotencyKey: key, RequestHash: "hash",
+		State: state, PublicTaskID: publicTaskID, TokenId: tokenID, CreatedAt: common.GetTimestamp(), UpdatedAt: common.GetTimestamp()}
+	mustCreate(t, f.db, row)
+	return row
+}
+
+func (f *receiptFixture) wallet(t *testing.T) int {
+	t.Helper()
+	var user model.User
+	require.NoError(t, f.db.Select("quota").Where("id = ?", receiptTestUser).First(&user).Error)
+	return user.Quota
+}
+
+func ageReceiptLedger(t *testing.T, ledgerID int64, age int64) {
+	t.Helper()
+	past := common.GetTimestamp() - age
+	require.NoError(t, model.DB.Model(&model.TaskBillingLedger{}).Where("id = ?", ledgerID).
+		Updates(map[string]any{"created_at": past, "updated_at": past}).Error)
+}
+
+// call drives one receipt handler the way its route does.
+func call(t *testing.T, handler gin.HandlerFunc, userID, tokenID int, params gin.Params, target string) (int, string, http.Header) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set("id", userID)
+	c.Set("token_id", tokenID)
+	c.Params = params
+	c.Request = httptest.NewRequest(http.MethodGet, target, nil)
+	handler(c)
+	return recorder.Code, recorder.Body.String(), recorder.Header()
+}
+
+func callTask(t *testing.T, tokenID int, taskID, query string) (int, string, http.Header) {
+	t.Helper()
+	return call(t, GetTaskReceipt, receiptTestUser, tokenID, gin.Params{{Key: "key", Value: taskID}}, "/v1/tasks/"+taskID+"/receipt"+query)
+}
+
+func callRequest(t *testing.T, requestID, query string) (int, string, http.Header) {
+	t.Helper()
+	return call(t, GetRequestReceipt, receiptTestUser, receiptTestToken, gin.Params{{Key: "request_id", Value: requestID}},
+		"/v1/requests/"+url.PathEscape(requestID)+"/receipt"+query)
+}
+
+func callSubmit(t *testing.T, userID, tokenID int, key, query string) (int, string, http.Header) {
+	t.Helper()
+	return call(t, GetTaskSubmitReceipt, userID, tokenID, nil, "/v1/task-submits/receipt?idempotency_key="+key+query)
+}
+
+type receiptErrorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+}
+
+// receiptCode asserts the error envelope and returns its code.
+func receiptCode(t *testing.T, status int, body string) string {
+	t.Helper()
+	var parsed receiptErrorBody
+	require.NoError(t, common.UnmarshalJsonStr(body, &parsed))
+	assert.Equal(t, "invalid_request_error", parsed.Error.Type)
+	assert.NotEmpty(t, parsed.Error.Message)
+	_, isErrorCode := map[string]bool{
+		service.ReceiptErrTaskNotFound: true, service.ReceiptErrTaskNotOwnedByToken: true,
+		service.ReceiptErrTaskNotTerminal: true, service.ReceiptErrTaskNotSettled: true,
+		service.ReceiptErrRequestNotFound: true, service.ReceiptErrReceiptUnavailable: true,
+		service.ReceiptErrInvalidRequest: true, service.ReceiptErrIdempotencyKeyAmbiguous: true,
+		service.ReceiptErrQueryFailed: true,
+	}[parsed.Error.Code]
+	assert.True(t, isErrorCode, "status %d body %s", status, body)
+	return parsed.Error.Code
+}
+
+func decodeReceipt(t *testing.T, body string) *service.TaskReceipt {
+	t.Helper()
+	var receipt service.TaskReceipt
+	require.NoError(t, common.UnmarshalJsonStr(body, &receipt))
+	return &receipt
+}
+
+func quotaValue(quota *int) int {
+	if quota == nil {
+		return -1
+	}
+	return *quota
+}
+
+// NA-4：归属按令牌。别的用户与不存在统一为 404；同用户别的令牌是 403。
+func TestTaskReceipt_OwnershipIsByToken(t *testing.T) {
+	f := setupReceiptTest(t)
+	owned := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+	foreignToken := f.task(t, model.TaskStatusSuccess, 50, receiptTestOtherToken)
+	unattributed := f.task(t, model.TaskStatusSuccess, 50, 0)
+
+	status, _, _ := callTask(t, receiptTestToken, owned.TaskID, "")
+	assert.Equal(t, http.StatusOK, status)
+
+	status, body, _ := call(t, GetTaskReceipt, receiptTestOtherUser, receiptTestOtherUserT,
+		gin.Params{{Key: "key", Value: owned.TaskID}}, "/v1/tasks/"+owned.TaskID+"/receipt")
+	assert.Equal(t, http.StatusNotFound, status)
+	assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body), "another user's task is indistinguishable from a missing one")
+
+	status, body, _ = callTask(t, receiptTestToken, "task_missing", "")
+	assert.Equal(t, http.StatusNotFound, status)
+	assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body))
+
+	status, body, _ = callTask(t, receiptTestToken, foreignToken.TaskID, "")
+	assert.Equal(t, http.StatusForbidden, status)
+	assert.Equal(t, service.ReceiptErrTaskNotOwnedByToken, receiptCode(t, status, body))
+
+	status, body, _ = callTask(t, receiptTestToken, unattributed.TaskID, "")
+	assert.Equal(t, http.StatusForbidden, status, "a task without a recorded token belongs to no token")
+	assert.Equal(t, service.ReceiptErrTaskNotOwnedByToken, receiptCode(t, status, body))
+}
+
+// 契约字段不得缺省或改名：一份已结清的任务回执带全设计 §2.3 的每个键。
+func TestTaskReceipt_WireContract(t *testing.T) {
+	f := setupReceiptTest(t)
+	task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) {
+		task.PrivateData.Wischoicer = &common.WischoicerAttribution{
+			SourceService: common.WischoicerSourceContentWorkstation, InternalFunction: true,
+			FeatureCode: "image_creation", OperationCode: "image_creation.transcribe",
+			BizTaskID: "biz-1", SubTaskID: "step-1", AccountID: "account-1",
+		}
+	})
+	f.settle(task, 80)
+	// The settle log is written by the settlement itself; only the submit log is seeded here.
+	f.log(t, receiptTestUser, model.LogTypeConsume, 50, task.PrivateData.SubmitRequestId,
+		`{"is_task":true,"task_id":"`+task.TaskID+`"}`)
+
+	status, body, header := callTask(t, receiptTestToken, task.TaskID, "")
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "no-store", header.Get("Cache-Control"))
+
+	var wire map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(body, &wire))
+	assert.Equal(t, "task_receipt", wire["object"])
+	for _, key := range []string{"object", "subject", "task", "settlement", "hold", "entries", "attribution", "warnings"} {
+		assert.Contains(t, wire, key)
+	}
+	subject := wire["subject"].(map[string]any)
+	for _, key := range []string{"kind", "id", "request_id", "idempotency_key"} {
+		assert.Contains(t, subject, key)
+	}
+	assert.Equal(t, []any{"task", task.TaskID, task.PrivateData.SubmitRequestId, ""},
+		[]any{subject["kind"], subject["id"], subject["request_id"], subject["idempotency_key"]})
+	taskView := wire["task"].(map[string]any)
+	assert.Equal(t, []any{"task-plugin", "image_generation", "SUCCESS", true, float64(task.FinishTime)},
+		[]any{taskView["platform"], taskView["action"], taskView["status"], taskView["terminal"], taskView["finished_at"]})
+	settlement := wire["settlement"].(map[string]any)
+	for _, key := range []string{"state", "final", "authoritative", "kind", "pre_quota", "final_quota", "refund_quota",
+		"net_charged_quota", "clamped", "settled_at", "reason", "record_id", "revision"} {
+		assert.Contains(t, settlement, key)
+	}
+	assert.Equal(t, []any{"settled", true, true, "charge", float64(50), float64(80), float64(0), float64(80), false},
+		[]any{settlement["state"], settlement["final"], settlement["authoritative"], settlement["kind"],
+			settlement["pre_quota"], settlement["final_quota"], settlement["refund_quota"], settlement["net_charged_quota"], settlement["clamped"]})
+	assert.Nil(t, wire["hold"], "a task without a strict sub-key hold has no hold")
+	attribution := wire["attribution"].(map[string]any)
+	for _, key := range []string{"account_id", "biz_task_id", "sub_task_id", "feature_code", "operation_code"} {
+		assert.Contains(t, attribution, key)
+	}
+	entries := wire["entries"].([]any)
+	require.Len(t, entries, 2)
+	// entry_id = {subject_id}#{stage}，不依赖数据库自增 ID。
+	assert.Equal(t, task.TaskID+"#submit", entries[0].(map[string]any)["entry_id"])
+	assert.Equal(t, task.TaskID+"#settle", entries[1].(map[string]any)["entry_id"])
+	for _, key := range []string{"entry_id", "log_id", "stage", "type", "quota", "created_at", "request_id"} {
+		assert.Contains(t, entries[0].(map[string]any), key)
+	}
+	assert.NotNil(t, entries[0].(map[string]any)["log_id"])
+}
+
+// require=terminal|settled 不满足时是 409，而不是 200 加一个未决状态；取值非法是 400。
+func TestTaskReceipt_RequireParameter(t *testing.T) {
+	f := setupReceiptTest(t)
+	running := f.task(t, model.TaskStatusInProgress, 50, receiptTestToken)
+	settled := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+	f.settle(settled, 50)
+	unsettled := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+	_, err := model.EnsureTaskTerminalLedger(unsettled.ID, 50)
+	require.NoError(t, err)
+
+	status, body, _ := callTask(t, receiptTestToken, running.TaskID, "")
+	assert.Equal(t, http.StatusOK, status, "without require an existing task always answers 200")
+	assert.Equal(t, service.ReceiptStateNotTerminal, decodeReceipt(t, body).Settlement.State)
+
+	status, body, _ = callTask(t, receiptTestToken, running.TaskID, "?require=terminal")
+	assert.Equal(t, http.StatusConflict, status)
+	assert.Equal(t, service.ReceiptErrTaskNotTerminal, receiptCode(t, status, body))
+
+	status, _, _ = callTask(t, receiptTestToken, settled.TaskID, "?require=terminal")
+	assert.Equal(t, http.StatusOK, status)
+
+	status, body, _ = callTask(t, receiptTestToken, unsettled.TaskID, "?require=settled")
+	assert.Equal(t, http.StatusConflict, status, "terminal but not yet settled")
+	assert.Equal(t, service.ReceiptErrTaskNotSettled, receiptCode(t, status, body))
+
+	status, _, _ = callTask(t, receiptTestToken, settled.TaskID, "?require=settled")
+	assert.Equal(t, http.StatusOK, status)
+
+	status, body, _ = callTask(t, receiptTestToken, settled.TaskID, "?require=paid")
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, service.ReceiptErrInvalidRequest, receiptCode(t, status, body))
+
+	status, body, _ = callRequest(t, "bad request id!", "")
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, service.ReceiptErrInvalidRequest, receiptCode(t, status, body))
+}
+
+// §2.10：可能让调用方误判「已结清」的情形，逐条钉住回执必须给出的结果。
+// 标了「service」的条目在 service/task_settlement_test.go 里经回执组装函数断言。
+func TestTaskReceipt_MisjudgmentCases(t *testing.T) {
+	reviewReceipt := func(t *testing.T, task *model.Task) *service.TaskReceipt {
+		t.Helper()
+		_, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+		return decodeReceipt(t, body)
+	}
+	toReview := func(t *testing.T, task *model.Task, kind string) {
+		t.Helper()
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, task.Quota)
+		require.NoError(t, err)
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal, Kind: kind, PreQuota: task.Quota, FinalQuota: task.Quota}
+		_, err = model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonUsageResultLost, []string{model.BillingStatePending}, plan, common.GetTimestamp())
+		require.NoError(t, err)
+	}
+
+	t.Run("1 terminal before the money step is pending", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		_, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStatePending, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+	})
+
+	t.Run("4 consume log unavailable keeps it final with no log id", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		previousConsume := common.LogConsumeEnabled
+		common.LogConsumeEnabled = false
+		t.Cleanup(func() { common.LogConsumeEnabled = previousConsume })
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+		f.settle(task, 80)
+		receipt := reviewReceipt(t, task)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Empty(t, receipt.Entries, "no log was written; the ledger alone decides")
+	})
+
+	t.Run("5 hold reclaimed before settlement is settled with a warning", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusSuccess, 80, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.StrictQuotaCap = true
+			task.PrivateData.BillingContext = &model.TaskBillingContext{PerCallBilling: true}
+		})
+		f.hold(t, task.TaskID, receiptTestToken, 80, model.TokenQuotaHoldSourceTask, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedByReclaim, task.PrivateData.SubmitRequestId)
+		f.settle(task, 0)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.True(t, receipt.Hold.ReleasedBeforeSettle)
+		assert.Equal(t, model.TokenQuotaHoldReleasedByReclaim, receipt.Hold.ReleasedBy)
+		assert.Equal(t, []string{service.ReceiptWarnHoldReclaimed}, receipt.Warnings)
+	})
+
+	t.Run("6 hold record removed after retention is absent, not unreleased", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.StrictQuotaCap = true
+		})
+		f.settle(task, 50)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptHoldAbsent, receipt.Hold.Status)
+		assert.True(t, receipt.Settlement.Final, "final looks at the ledger only")
+	})
+
+	t.Run("8 settled at submit while another task is not terminal", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusInProgress, 50, receiptTestToken)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateNotTerminal, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+	})
+
+	t.Run("9 bulk failed task is pending until the sweep refunds it", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusInProgress, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		ageReceiptLedger(t, ledger.ID, taskTerminalSettleGraceForTest+1)
+		// 批量更新只改状态、不经 CAS：进程在它之后、结算之前退出，台账行停在 pending。
+		require.NoError(t, model.TaskBulkUpdateByID([]int64{task.ID}, map[string]any{"status": "FAILURE", "progress": "100%"}))
+		assert.Equal(t, service.ReceiptStatePending, reviewReceipt(t, task).Settlement.State)
+
+		summary, err := service.RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp())
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+	})
+
+	t.Run("10 a funding step that keeps failing ends in manual review", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.BillingSource, task.PrivateData.SubscriptionId = service.BillingSourceSubscription, 9999
+		})
+		require.NoError(t, f.db.Save(task).Error)
+		f.settle(task, 0)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStatePending, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+		assert.Equal(t, 1, receipt.Settlement.Attempts)
+
+		toReview(t, task, model.TaskTerminalKindRefund)
+		receipt = reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateManualReview, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.NeedsReview)
+		assert.False(t, receipt.Settlement.Final)
+	})
+
+	t.Run("11 expression error keeps the reserve and is settled", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.BillingContext = &model.TaskBillingContext{TieredSnapshot: &billingexpr.BillingSnapshot{
+				ExprString: `tier("broken",`, ExprHash: billingexpr.ExprHashString(`tier("broken",`),
+				GroupRatio: 1, QuotaPerUnit: 1, ExprVersion: 1, TaskUsageBilling: true,
+			}}
+		})
+		require.NoError(t, f.db.Save(task).Error)
+		f.settle(task, 0)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Equal(t, service.ReceiptKindNone, receipt.Settlement.Kind)
+		assert.Equal(t, "expression_error", receipt.Settlement.Reason)
+	})
+
+	t.Run("12 subscription shortfall is settled at the recorded amount", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		mustCreate(t, f.db, &model.UserSubscription{Id: 8101, UserId: receiptTestUser, AmountTotal: 60, AmountUsed: 50, Status: "active",
+			StartTime: common.GetTimestamp(), EndTime: common.GetTimestamp() + 3600})
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.BillingSource, task.PrivateData.SubscriptionId = service.BillingSourceSubscription, 8101
+		})
+		require.NoError(t, f.db.Save(task).Error)
+		f.settle(task, 80)
+
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Equal(t, 80, quotaValue(receipt.Settlement.NetChargedQuota), "the receipt shows what new-api recorded")
+		var stored model.UserSubscription
+		require.NoError(t, f.db.First(&stored, 8101).Error)
+		assert.EqualValues(t, 60, stored.AmountUsed, "only the remaining 10 were absorbed (current behaviour)")
+	})
+
+	t.Run("15 task settled by the previous version stays derived and not final", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.SettlementVersion = 0
+		})
+		require.NoError(t, f.db.Save(task).Error)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateLegacyDerived, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Authoritative)
+		assert.False(t, receipt.Settlement.Final)
+	})
+
+	t.Run("18 task before the refund waiver cutoff carries the waiver warning", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.SettlementVersion = 0
+			task.SubmitTime = model.TaskRefundLegacyCutoff - 60
+		})
+		require.NoError(t, f.db.Save(task).Error)
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateLegacyDerived, receipt.Settlement.State)
+		assert.Equal(t, []string{service.ReceiptWarnRefundWaivedLegacy}, receipt.Warnings)
+	})
+
+	t.Run("19 strict usage above the reserve is clamped", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.StrictQuotaCap = true
+		})
+		f.settle(task, 500)
+		receipt := reviewReceipt(t, task)
+		assert.True(t, receipt.Settlement.Clamped)
+		assert.Equal(t, 50, quotaValue(receipt.Settlement.NetChargedQuota))
+		assert.True(t, receipt.Settlement.Final)
+	})
+
+	t.Run("22 free task is final with a zero net", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusFailure, 0, receiptTestToken)
+		f.settle(task, 0)
+		receipt := reviewReceipt(t, task)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Equal(t, 0, quotaValue(receipt.Settlement.NetChargedQuota))
+		assert.Equal(t, 0, quotaValue(receipt.Settlement.PreQuota))
+	})
+
+	t.Run("23 a charge without a task row has no receipt", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		// C05：任务行落库失败但响应已写出，留下扣款与日志、没有任务行。
+		f.log(t, receiptTestUser, model.LogTypeConsume, 50, "req_orphan", `{"is_task":true,"task_id":"task_receipt_never_stored"}`)
+		status, body, _ := callTask(t, receiptTestToken, "task_receipt_never_stored", "")
+		assert.Equal(t, http.StatusNotFound, status)
+		assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body), "known gap: this charge can only be reconciled by hand")
+	})
+
+	t.Run("21 an error status is a real non-200 with a stable code", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+		toReview(t, task, "")
+		receipt := reviewReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateManualReview, receipt.Settlement.State)
+		assert.Equal(t, model.TaskTerminalReasonUsageResultLost, receipt.Settlement.Reason)
+		status, body, _ := callTask(t, receiptTestToken, task.TaskID, "?require=settled")
+		assert.Equal(t, http.StatusConflict, status, "require=settled on a review item is a non-200 the caller treats as undecided")
+		assert.Equal(t, service.ReceiptErrTaskNotSettled, receiptCode(t, status, body))
+	})
+}
+
+// 同步调用回执（§2.6）：由在途预占与消费日志推导。
+func TestRequestReceipt(t *testing.T) {
+	const requestID = "20261220120000000000000000req00001"
+
+	t.Run("13 response sent, settlement not done", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.hold(t, requestID, receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusActive, "", requestID)
+		status, body, _ := callRequest(t, requestID, "")
+		require.Equal(t, http.StatusOK, status)
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStatePending, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+		assert.Equal(t, service.ReceiptHoldActive, receipt.Hold.Status)
+		assert.Equal(t, service.ReceiptSubjectRequest, receipt.Subject.Kind)
+		assert.Equal(t, requestID, receipt.Subject.RequestID)
+		assert.Nil(t, receipt.Task)
+	})
+
+	t.Run("36 settled with the logged amount and stable entry ids", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.hold(t, requestID, receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedBySettle, requestID)
+		f.log(t, receiptTestUser, model.LogTypeConsume, 42, requestID, `{}`)
+		// C39：违规费在同一请求 ID 下追加一条消费日志。
+		f.log(t, receiptTestUser, model.LogTypeConsume, 7, requestID, `{"violation_fee":true}`)
+		status, body, _ := callRequest(t, requestID, "")
+		require.Equal(t, http.StatusOK, status)
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Equal(t, 49, quotaValue(receipt.Settlement.NetChargedQuota))
+		assert.Equal(t, service.ReceiptKindCharge, receipt.Settlement.Kind)
+		require.Len(t, receipt.Entries, 2)
+		assert.Equal(t, requestID+"#request", receipt.Entries[0].EntryID)
+		assert.Equal(t, requestID+"#violation_fee", receipt.Entries[1].EntryID, "the violation fee is one of the entries")
+		assert.Equal(t, "consume", receipt.Entries[1].Type)
+		assert.Equal(t, 7, receipt.Entries[1].Quota)
+		assert.NotNil(t, receipt.Entries[0].LogID)
+	})
+
+	t.Run("14 hold reclaimed by the orphan sweep is unknown", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.hold(t, requestID, receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedByReclaim, requestID)
+		_, body, _ := callRequest(t, requestID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateUnknown, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+	})
+
+	t.Run("hold released by settle without a consume log is settled with no amount", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.hold(t, requestID, receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedBySettle, requestID)
+		_, body, _ := callRequest(t, requestID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.Nil(t, receipt.Settlement.FinalQuota)
+		assert.Equal(t, service.ReceiptAmountUnavailable, receipt.Settlement.AmountSource)
+		assert.Contains(t, receipt.Warnings, service.ReceiptWarnAmountUnavailable)
+	})
+
+	t.Run("24 hold released by refund reports refunded even if the funding refund failed", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.hold(t, requestID, receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedByRefund, requestID)
+		_, body, _ := callRequest(t, requestID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final, "known gap: the funding refund result cannot be read back")
+	})
+
+	t.Run("C26 a task hold sharing the request id does not answer for the call", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.hold(t, "task_public_id", receiptTestToken, 50, model.TokenQuotaHoldSourceTask, model.TokenQuotaHoldStatusActive, "", requestID)
+		status, body, _ := callRequest(t, requestID, "")
+		assert.Equal(t, http.StatusNotFound, status)
+		assert.Equal(t, service.ReceiptErrRequestNotFound, receiptCode(t, status, body))
+	})
+
+	t.Run("unknown request id is 404", func(t *testing.T) {
+		setupReceiptTest(t)
+		status, body, _ := callRequest(t, "20261220120000000000000000unknown1", "")
+		assert.Equal(t, http.StatusNotFound, status)
+		assert.Equal(t, service.ReceiptErrRequestNotFound, receiptCode(t, status, body))
+	})
+}
+
+// 提交回执（§2.7）：用幂等键定位提交，含提交结果未知的提交。
+func TestTaskSubmitReceipt(t *testing.T) {
+	t.Run("7 unknown submission keeps the hold and needs review", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.intent(t, receiptTestUser, receiptTestToken, "key/unknown", model.TaskSubmitIntentStateUnknown, "task_public_unknown")
+		f.hold(t, "task_public_unknown", receiptTestToken, 50, model.TokenQuotaHoldSourceTask, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedBySettle, "")
+		status, body, _ := callSubmit(t, receiptTestUser, receiptTestToken, "key/unknown", "")
+		require.Equal(t, http.StatusOK, status)
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateSubmitUnknown, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Authoritative)
+		assert.False(t, receipt.Settlement.Final)
+		assert.True(t, receipt.Settlement.NeedsReview)
+		assert.Equal(t, 50, quotaValue(receipt.Settlement.PreQuota))
+		assert.Equal(t, service.ReceiptHoldReleased, receipt.Hold.Status)
+		assert.Equal(t, model.TokenQuotaHoldReleasedBySettle, receipt.Hold.ReleasedBy)
+		assert.Equal(t, service.ReceiptSubjectSubmitIntent, receipt.Subject.Kind)
+		assert.Equal(t, "key/unknown", receipt.Subject.ID)
+		assert.Equal(t, "key/unknown", receipt.Subject.IdempotencyKey)
+		assert.Nil(t, receipt.Task)
+	})
+
+	t.Run("provider rejected is not an unknown submission", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.intent(t, receiptTestUser, receiptTestToken, "key-rejected", model.TaskSubmitIntentStateRejected, "")
+		_, body, _ := callSubmit(t, receiptTestUser, receiptTestToken, "key-rejected", "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
+		assert.NotEqual(t, service.ReceiptStateSubmitUnknown, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final, "the refund ran inside the submit request and is not tracked")
+		assert.False(t, receipt.Settlement.Authoritative)
+		assert.Equal(t, service.ReceiptReasonSubmitRejected, receipt.Settlement.Reason)
+	})
+
+	t.Run("recording submission is pending and not authoritative", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.intent(t, receiptTestUser, receiptTestToken, "key-recording", model.TaskSubmitIntentStateRecording, "")
+		_, body, _ := callSubmit(t, receiptTestUser, receiptTestToken, "key-recording", "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStatePending, receipt.Settlement.State)
+		assert.False(t, receipt.Settlement.Final)
+		assert.False(t, receipt.Settlement.Authoritative)
+	})
+
+	t.Run("accepted submission points at the task receipt", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+		f.settle(task, 50)
+		f.intent(t, receiptTestUser, receiptTestToken, "key/accepted", model.TaskSubmitIntentStateAccepted, task.TaskID)
+		status, body, _ := callSubmit(t, receiptTestUser, receiptTestToken, "key/accepted", "")
+		require.Equal(t, http.StatusOK, status)
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptSubjectTask, receipt.Subject.Kind, "the caller switches to the task receipt")
+		assert.Equal(t, task.TaskID, receipt.Subject.ID)
+		assert.Equal(t, "key/accepted", receipt.Subject.IdempotencyKey)
+		assert.True(t, receipt.Settlement.Final)
+
+		status, body, _ = callSubmit(t, receiptTestUser, receiptTestOtherToken, "key/accepted", "")
+		assert.Equal(t, http.StatusForbidden, status, "another token of the same user cannot read it")
+		assert.Equal(t, service.ReceiptErrTaskNotOwnedByToken, receiptCode(t, status, body))
+	})
+
+	t.Run("ownership ambiguity and validation", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		f.intent(t, receiptTestUser, receiptTestOtherToken, "key-foreign", model.TaskSubmitIntentStateUnknown, "")
+		f.intent(t, receiptTestUser, 0, "key-legacy", model.TaskSubmitIntentStateUnknown, "")
+		f.intentFor(t, receiptTestUser, receiptTestToken, "op-a", "key-ambiguous", model.TaskSubmitIntentStateUnknown, "")
+		f.intentFor(t, receiptTestUser, receiptTestToken, "op-b", "key-ambiguous", model.TaskSubmitIntentStateRejected, "")
+
+		status, body, _ := callSubmit(t, receiptTestUser, receiptTestToken, "key-foreign", "")
+		assert.Equal(t, http.StatusForbidden, status)
+		assert.Equal(t, service.ReceiptErrTaskNotOwnedByToken, receiptCode(t, status, body))
+
+		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, "key-legacy", "")
+		assert.Equal(t, http.StatusNotFound, status, "an intent written before the token column belongs to no token")
+		assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body))
+
+		status, body, _ = callSubmit(t, receiptTestOtherUser, receiptTestOtherUserT, "key-foreign", "")
+		assert.Equal(t, http.StatusNotFound, status, "another user's intents are invisible")
+
+		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, "key-ambiguous", "")
+		assert.Equal(t, http.StatusConflict, status)
+		assert.Equal(t, service.ReceiptErrIdempotencyKeyAmbiguous, receiptCode(t, status, body))
+
+		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, "", "")
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Equal(t, service.ReceiptErrInvalidRequest, receiptCode(t, status, body))
+
+		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, strings.Repeat("k", 192), "")
+		assert.Equal(t, http.StatusBadRequest, status)
+
+		status, body, _ = callSubmit(t, receiptTestUser, receiptTestToken, "key-missing", "?require=settled")
+		assert.Equal(t, http.StatusNotFound, status, "a missing subject is 404, not a require conflict")
+		assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body))
+	})
+}
+
+// manual_review 的处置入口：只记录人工结论，不自动动钱；操作写审计。
+func TestTaskSettlementReviewEndpoints(t *testing.T) {
+	callAdmin := func(t *testing.T, handler gin.HandlerFunc, method, target, body string, params gin.Params) (int, string, *gin.Context) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		c.Params = params
+		c.Request = httptest.NewRequest(method, target, strings.NewReader(body))
+		handler(c)
+		return recorder.Code, recorder.Body.String(), c
+	}
+	resolutionPath := func(ledgerID int64) (string, gin.Params) {
+		return fmt.Sprintf("/api/task-settlement-reviews/%d/resolutions", ledgerID),
+			gin.Params{{Key: "id", Value: fmt.Sprint(ledgerID)}}
+	}
+	reviewedRow := func(t *testing.T, f *receiptFixture, kind string) (*model.Task, *model.TaskBillingLedger) {
+		t.Helper()
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal, Kind: kind, PreQuota: 50, FinalQuota: 50}
+		_, err = model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonRollbackUnverified, []string{model.BillingStatePending}, plan, common.GetTimestamp())
+		require.NoError(t, err)
+		return task, ledger
+	}
+
+	t.Run("list shows what the operator needs", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task, _ := reviewedRow(t, f, "")
+		code, body, _ := callAdmin(t, ListTaskSettlementReviews, http.MethodGet, "/api/task-settlement-reviews?page=1&pageSize=20", "", nil)
+		require.Equal(t, http.StatusOK, code)
+		var listed struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Page     int              `json:"page"`
+				PageSize int              `json:"pageSize"`
+				Total    int              `json:"total"`
+				Items    []map[string]any `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(body, &listed))
+		assert.True(t, listed.Success)
+		assert.Equal(t, 1, listed.Data.Total)
+		assert.Equal(t, 20, listed.Data.PageSize)
+		require.Len(t, listed.Data.Items, 1)
+		item := listed.Data.Items[0]
+		for _, key := range []string{"ledgerId", "taskDbId", "taskId", "userId", "username", "quota", "reason", "lastError", "attempts", "createdAt", "updatedAt"} {
+			assert.Contains(t, item, key)
+		}
+		assert.Equal(t, float64(task.ID), item["taskDbId"])
+		assert.Equal(t, task.TaskID, item["taskId"])
+		assert.Equal(t, float64(receiptTestUser), item["userId"])
+		assert.Equal(t, "receipt-user", item["username"])
+		assert.Equal(t, float64(50), item["quota"])
+		assert.Equal(t, model.TaskTerminalReasonRollbackUnverified, item["reason"])
+	})
+
+	t.Run("funds untouched hands the row back to the sweep", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task, ledger := reviewedRow(t, f, "")
+		wallet := f.wallet(t)
+
+		target, params := resolutionPath(ledger.ID)
+		code, _, c := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_untouched","note":"wallet shows the reserve"}`, params)
+		require.Equal(t, http.StatusOK, code)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyAuditLogged), "the resolution is audited")
+		assert.Equal(t, wallet, f.wallet(t), "the endpoint itself moves no money")
+
+		ageReceiptLedger(t, ledger.ID, taskTerminalSettleGraceForTest+1)
+		summary, err := service.RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp())
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.Applied)
+		assert.Equal(t, wallet+50, f.wallet(t), "the sweep refunds exactly once")
+		_, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+	})
+
+	t.Run("funds handled closes the row as applied", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		task, ledger := reviewedRow(t, f, model.TaskTerminalKindRefund)
+		wallet := f.wallet(t)
+
+		target, params := resolutionPath(ledger.ID)
+		code, body, c := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target,
+			`{"decision":"funds_handled","note":"refunded by hand"}`, params)
+		require.Equal(t, http.StatusOK, code)
+		assert.Contains(t, body, `"state":"applied"`)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyAuditLogged))
+		assert.Equal(t, wallet, f.wallet(t), "recording a conclusion moves no money")
+		_, body, _ = callTask(t, receiptTestToken, task.TaskID, "")
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateRefunded, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final, "the receipt follows the manual conclusion")
+		ageReceiptLedger(t, ledger.ID, taskTerminalSettleGraceForTest+1)
+		summary, err := service.RunTaskSettlementSweepOnce(context.Background(), common.GetTimestamp())
+		require.NoError(t, err)
+		assert.Zero(t, summary.Applied+summary.SentToReview, "a resolved row is never replayed")
+
+		// 已经处置过的行不能重复处置。
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled"}`, params)
+		assert.Equal(t, http.StatusConflict, code)
+	})
+
+	t.Run("invalid input is rejected", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		_, pending := reviewedRow(t, f, "")
+		// 让这一行回到 pending：不在待处理状态的行不能被处置。
+		ok, err := model.ResolveTaskTerminalLedgerReview(pending.ID, model.TaskTerminalReviewDecisionFundsUntouched, nil, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		target, params := resolutionPath(pending.ID)
+		code, _, _ := callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_untouched"}`, params)
+		assert.Equal(t, http.StatusConflict, code, "only a manual_review row can be resolved")
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"refund_now"}`, params)
+		assert.Equal(t, http.StatusBadRequest, code)
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{"decision":"funds_handled","note":"`+strings.Repeat("n", 501)+`"}`, params)
+		assert.Equal(t, http.StatusBadRequest, code)
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, target, `{broken`, params)
+		assert.Equal(t, http.StatusBadRequest, code)
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, "/api/task-settlement-reviews/999999/resolutions",
+			`{"decision":"funds_handled"}`, gin.Params{{Key: "id", Value: "999999"}})
+		assert.Equal(t, http.StatusNotFound, code)
+
+		code, _, _ = callAdmin(t, ResolveTaskSettlementReview, http.MethodPost, "/api/task-settlement-reviews/x/resolutions",
+			`{"decision":"funds_handled"}`, gin.Params{{Key: "id", Value: "x"}})
+		assert.Equal(t, http.StatusBadRequest, code)
+	})
+}
+
+// fee-read 明细（§2.9）带 log_id、task_id、request_id；客户侧 self 接口在线上不回请求链路 ID（WIS-514）。
+func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	db, _ := openTaskDialectDatabase(t, &model.Log{}, &model.Token{})
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() { model.DB, model.LOG_DB = previousDB, previousLogDB })
+	base := int64(1_700_000_900)
+	// submit 阶段的链路 ID 取日志顶层列；settle / refund 阶段复用提交快照。
+	const attribution = `"internal_function":true,"source_service":"content-workstation","feature_code":"image_creation","operation_code":"image_creation.transcribe","biz_task_id":"biz-fee","account_id":"acct","app_user_id":"app-fee"`
+	mustCreate(t, db, &model.Log{UserId: receiptTestUser, CreatedAt: base + 5, Type: model.LogTypeConsume, ModelName: "test-model", Quota: 90, RequestId: "req-fee",
+		Other: `{"task_id":"task_fee_read","wischoicer":{` + attribution + `,"billing_stage":"submit"}}`})
+	mustCreate(t, db, &model.Log{UserId: receiptTestUser, CreatedAt: base + 6, Type: model.LogTypeRefund, ModelName: "test-model", Quota: 30, RequestId: "req-fee",
+		Other: `{"task_id":"task_fee_read","wischoicer":{` + attribution + `,"request_id":"req-fee","billing_stage":"refund"}}`})
+	mustCreate(t, db, &model.Log{UserId: receiptTestUser, CreatedAt: base + 7, Type: model.LogTypeConsume, ModelName: "test-model", Quota: 12, RequestId: "req-image",
+		Other: `{"wischoicer":{` + attribution + `,"billing_stage":"request"}}`})
+
+	type item struct {
+		model.FeatureUsageDetailItem
+		RequestID         *string `json:"request_id"`
+		UpstreamRequestID *string `json:"upstream_request_id"`
+	}
+	type envelope struct {
+		Success bool                   `json:"success"`
+		Data    struct{ Items []item } `json:"data"`
+	}
+	find := func(t *testing.T, items []item, stage string) item {
+		t.Helper()
+		for _, it := range items {
+			if it.BillingStage == stage {
+				return it
+			}
+		}
+		require.FailNow(t, "no detail item for stage "+stage)
+		return item{}
+	}
+	read := func(t *testing.T, handler gin.HandlerFunc) []item {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("id", receiptTestUser)
+		c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/details?start_timestamp=%d&end_timestamp=%d", base, base+1000), nil)
+		handler(c)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var parsed envelope
+		require.NoError(t, common.UnmarshalJsonStr(recorder.Body.String(), &parsed))
+		assert.True(t, parsed.Success)
+		return parsed.Data.Items
+	}
+
+	feeRead := read(t, GetManagedFeatureUsageDetails)
+	require.Len(t, feeRead, 3)
+	submit := find(t, feeRead, "submit")
+	assert.Equal(t, "task_fee_read", *submit.TaskID)
+	assert.NotZero(t, submit.LogID)
+	assert.Equal(t, "req-fee", *submit.RequestID)
+	refund := find(t, feeRead, "refund")
+	assert.Equal(t, "task_fee_read", *refund.TaskID)
+	assert.Equal(t, "req-fee", *refund.RequestID, "a settle / refund log reuses the submit request id")
+	request := find(t, feeRead, "request")
+	assert.Nil(t, request.TaskID, "a synchronous call has no task")
+	assert.Equal(t, "req-image", *request.RequestID)
+
+	self := read(t, GetFeatureUsageDetails)
+	require.Len(t, self, 3)
+	selfSubmit := find(t, self, "submit")
+	assert.Equal(t, "task_fee_read", *selfSubmit.TaskID, "the task id is additive and appears on the self endpoint too")
+	assert.Nil(t, selfSubmit.RequestID, "the self response keeps request_id off the wire")
+	assert.Nil(t, selfSubmit.UpstreamRequestID)
+}
+
+// 提交路径上的适配（C01、C04、C08、C25）：回执要读的东西都在提交时写好。
+// setupSubmissionDatabaseWithLogs also points the log database at the fixture:
+// the submit path writes its consume log through model.LOG_DB.
+func setupSubmissionDatabaseWithLogs(t *testing.T, events *[]string) *gorm.DB {
+	t.Helper()
+	database := setupTaskSubmissionDatabase(t, true, events)
+	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	previousLogDB := model.LOG_DB
+	model.LOG_DB = database
+	t.Cleanup(func() { model.LOG_DB = previousLogDB })
+	return database
+}
+
+func TestTaskSubmission_RecordsWhatTheReceiptsNeed(t *testing.T) {
+	previousRedis, previousMemory := common.RedisEnabled, common.MemoryCacheEnabled
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	t.Cleanup(func() { common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory })
+	submitOK := func(quota int, immediate *relaycommon.TaskInfo) taskSubmitAttempt {
+		return func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+			return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_receipt", Platform: constant.TaskPlatform("plugin"), Quota: quota, Immediate: immediate}, nil
+		}
+	}
+
+	t.Run("C04 a stored task carries the marker and its intent the token", func(t *testing.T) {
+		events := make([]string, 0, 3)
+		database := setupSubmissionDatabaseWithLogs(t, &events)
+		billing := &taskSubmissionTestBilling{events: &events}
+		c := taskSubmissionTestContext()
+		c.Request.Header.Set("Idempotency-Key", "marker-key")
+		info := taskSubmissionRelayInfo(billing)
+		info.Action, info.TokenId = "submit", receiptTestToken
+
+		outcome, taskErr := executeTaskSubmissionWith(c, info, submitOK(7, nil))
+
+		require.Nil(t, taskErr)
+		require.NotNil(t, outcome)
+		assert.Equal(t, model.TaskSettlementVersion, outcome.Task.PrivateData.SettlementVersion)
+		var stored model.Task
+		require.NoError(t, database.Where("task_id = ?", outcome.Task.TaskID).First(&stored).Error)
+		assert.True(t, stored.TracksSettlement(), "the marker survives the insert")
+		ledger, err := model.GetTaskTerminalLedger(stored.ID)
+		require.NoError(t, err)
+		assert.Nil(t, ledger, "a running task has no terminal row yet")
+		var intent model.TaskSubmitIntent
+		require.NoError(t, database.Where("idempotency_key = ?", "marker-key").First(&intent).Error)
+		assert.Equal(t, model.TaskSubmitIntentStateAccepted, intent.State)
+		assert.Equal(t, receiptTestToken, intent.TokenId, "the submit receipt resolves the key to this token")
+	})
+
+	t.Run("C08 an unknown submission keeps the hold reference on its intent", func(t *testing.T) {
+		events := make([]string, 0, 3)
+		database := setupSubmissionDatabaseWithLogs(t, &events)
+		billing := &taskSubmissionTestBilling{events: &events}
+		c := taskSubmissionTestContext()
+		c.Request.Header.Set("Idempotency-Key", "unknown-key")
+		info := taskSubmissionRelayInfo(billing)
+		info.Action, info.TokenId, info.StrictQuotaHoldID = "submit", receiptTestToken, "task_public"
+
+		_, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+			return nil, service.TaskErrorWrapper(errors.New("connection reset"), "do_request_failed", http.StatusBadGateway)
+		})
+
+		require.NotNil(t, taskErr)
+		assert.Zero(t, billing.refunds, "an unknown submission keeps the reservation for review")
+		var intent model.TaskSubmitIntent
+		require.NoError(t, database.Where("idempotency_key = ?", "unknown-key").First(&intent).Error)
+		assert.Equal(t, model.TaskSubmitIntentStateUnknown, intent.State)
+		assert.Equal(t, "task_public", intent.PublicTaskID, "the receipt reads the hold through this reference")
+		assert.Equal(t, receiptTestToken, intent.TokenId)
+	})
+
+	t.Run("a provider rejection is recorded as rejected, never as unknown", func(t *testing.T) {
+		events := make([]string, 0, 3)
+		database := setupSubmissionDatabaseWithLogs(t, &events)
+		billing := &taskSubmissionTestBilling{events: &events}
+		c := taskSubmissionTestContext()
+		c.Request.Header.Set("Idempotency-Key", "rejected-key")
+		info := taskSubmissionRelayInfo(billing)
+		info.Action, info.TokenId, info.StrictQuotaHoldID = "submit", receiptTestToken, "task_public"
+
+		_, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+			return nil, &taskdto.TaskError{Code: "fail_to_fetch_task", StatusCode: http.StatusBadRequest,
+				Error: errors.New("task submission returned HTTP 400"), ProviderRejected: true}
+		})
+
+		require.NotNil(t, taskErr)
+		assert.Equal(t, 1, billing.refunds, "a definitive refusal refunds the reservation")
+		var intent model.TaskSubmitIntent
+		require.NoError(t, database.Where("idempotency_key = ?", "rejected-key").First(&intent).Error)
+		assert.Equal(t, model.TaskSubmitIntentStateRejected, intent.State)
+		assert.Empty(t, intent.PublicTaskID, "a rejection holds no reservation to read back")
+	})
+
+	t.Run("C25 an immediate terminal submit closes its ledger row", func(t *testing.T) {
+		events := make([]string, 0, 4)
+		database := setupSubmissionDatabaseWithLogs(t, &events)
+		billing := &taskSubmissionTestBilling{events: &events}
+		c := taskSubmissionTestContext()
+		info := taskSubmissionRelayInfo(billing)
+		info.Action = "submit"
+
+		outcome, taskErr := executeTaskSubmissionWith(c, info, submitOK(7, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: "100%"}))
+
+		require.Nil(t, taskErr)
+		ledger, err := model.GetTaskTerminalLedger(outcome.Task.ID)
+		require.NoError(t, err)
+		require.NotNil(t, ledger, "the row is stored with the task, in the same transaction")
+		assert.Equal(t, model.BillingStateApplied, ledger.State)
+		plan, err := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+		require.NoError(t, err)
+		assert.Equal(t, model.TaskTerminalPhaseSubmit, plan.Phase)
+		assert.Equal(t, model.TaskTerminalAppliedBySubmit, plan.AppliedBy)
+		assert.Equal(t, 7, plan.NetQuota)
+		var rows int64
+		require.NoError(t, database.Model(&model.TaskBillingLedger{}).Where("task_db_id = ?", outcome.Task.ID).Count(&rows).Error)
+		assert.EqualValues(t, 1, rows, "exactly one ledger row per task")
+		status, body, _ := call(t, GetTaskReceipt, outcome.Task.UserId, outcome.Task.PrivateData.TokenId,
+			gin.Params{{Key: "key", Value: outcome.Task.TaskID}}, "/v1/tasks/"+outcome.Task.TaskID+"/receipt")
+		require.Equal(t, http.StatusOK, status, body)
+		receipt := decodeReceipt(t, body)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final, "the receipt is final as soon as the submit responds")
+	})
+
+	t.Run("C25 a failed submit settlement goes to review", func(t *testing.T) {
+		events := make([]string, 0, 4)
+		database := setupSubmissionDatabaseWithLogs(t, &events)
+		billing := &taskSubmissionTestBilling{events: &events, settleErr: errors.New("settlement failed")}
+		c := taskSubmissionTestContext()
+		info := taskSubmissionRelayInfo(billing)
+		info.Action = "submit"
+
+		_, taskErr := executeTaskSubmissionWith(c, info, submitOK(7, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: "100%"}))
+
+		require.NotNil(t, taskErr)
+		assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+		var stored model.Task
+		require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+		ledger, err := model.GetTaskTerminalLedger(stored.ID)
+		require.NoError(t, err)
+		require.NotNil(t, ledger)
+		assert.Equal(t, model.BillingStateManualReview, ledger.State, "not left pending, where it could be read as reconciled")
+	})
+}

@@ -1,0 +1,752 @@
+package service
+
+import (
+	"fmt"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+)
+
+// 回执读取侧（WIS #83 / #88 N2）。三条回执路由共用一个响应结构，用 subject.kind 区分：
+// task（异步任务）、request（同步调用）、submit_intent（用幂等键定位的提交）。
+// 回执只读已有数据：结算台账、在途预占、消费日志、提交意向。同步调用路径不为此
+// 增加任何数据库写入。金额全部是 new-api 内部额度单位的整数，不换算。
+
+const (
+	ReceiptSubjectTask         = "task"
+	ReceiptSubjectRequest      = "request"
+	ReceiptSubjectSubmitIntent = "submit_intent"
+)
+
+// Receipt settlement states.
+const (
+	ReceiptStateNotTerminal     = "not_terminal"
+	ReceiptStateSettled         = "settled"
+	ReceiptStateRefunded        = "refunded"
+	ReceiptStatePartialRefunded = "partial_refunded"
+	ReceiptStatePending         = "pending"
+	ReceiptStateManualReview    = "manual_review"
+	ReceiptStateLegacyDerived   = "legacy_derived"
+	ReceiptStateSubmitUnknown   = "submit_unknown"
+	ReceiptStateUnknown         = "unknown"
+)
+
+// Receipt settlement kinds.
+const (
+	ReceiptKindNone          = "none"
+	ReceiptKindCharge        = "charge"
+	ReceiptKindRefund        = "refund"
+	ReceiptKindPartialRefund = "partial_refunded"
+)
+
+// Receipt hold statuses.
+const (
+	ReceiptHoldActive   = "active"
+	ReceiptHoldReleased = "released"
+	ReceiptHoldAbsent   = "absent"
+)
+
+// Where the receipt's amounts come from.
+const (
+	ReceiptAmountLedger      = "ledger"
+	ReceiptAmountLog         = "log"
+	ReceiptAmountHold        = "hold"
+	ReceiptAmountTask        = "task"
+	ReceiptAmountDerived     = "derived"
+	ReceiptAmountUnavailable = "unavailable"
+)
+
+// Receipt warnings. Each one marks a case a caller could mistake for "settled".
+const (
+	ReceiptWarnHoldReclaimed           = "hold_reclaimed_before_settle"
+	ReceiptWarnHoldStillActive         = "hold_still_active"
+	ReceiptWarnRefundWaivedLegacy      = "refund_waived_legacy"
+	ReceiptWarnFailedTaskQuotaRetained = "failed_task_quota_retained"
+	ReceiptWarnSettlementLedgerMissing = "settlement_ledger_missing"
+	ReceiptWarnAmountUnavailable       = "amount_unavailable"
+	ReceiptWarnLogsUnavailable         = "logs_unavailable"
+	ReceiptWarnDuplicateStageEntries   = "duplicate_stage_entries"
+	ReceiptWarnSubmitNeedsReview       = "submit_needs_review"
+	ReceiptWarnSubmitRefundUntracked   = "submit_rejection_refund_untracked"
+	ReceiptWarnSubmitOutcomeUnrecorded = "submit_outcome_unrecorded"
+)
+
+// Receipt error codes, the error.code of a non-200 receipt response.
+const (
+	ReceiptErrTaskNotFound            = "task_not_found"
+	ReceiptErrTaskNotOwnedByToken     = "task_not_owned_by_token"
+	ReceiptErrTaskNotTerminal         = "task_not_terminal"
+	ReceiptErrTaskNotSettled          = "task_not_settled"
+	ReceiptErrRequestNotFound         = "request_not_found"
+	ReceiptErrReceiptUnavailable      = "receipt_unavailable"
+	ReceiptErrInvalidRequest          = "invalid_request"
+	ReceiptErrIdempotencyKeyAmbiguous = "idempotency_key_ambiguous"
+	// ReceiptErrQueryFailed accompanies a database error; the route answers 500.
+	ReceiptErrQueryFailed = "receipt_query_failed"
+)
+
+// Receipt reasons of submit receipts and of derived states.
+const (
+	ReceiptReasonSubmitRejected       = "submit_rejected"
+	ReceiptReasonSubmissionInProgress = "submission_in_progress"
+	ReceiptReasonManualConfirmed      = "manual_confirmed"
+	ReceiptReasonApplyingStuck        = model.TaskTerminalReasonApplyingStuck
+	ReceiptReasonRetryScheduled       = "retry_scheduled"
+)
+
+// TaskReceipt is the response of the three receipt routes.
+type TaskReceipt struct {
+	Object      string              `json:"object"`
+	Subject     ReceiptSubject      `json:"subject"`
+	Task        *ReceiptTask        `json:"task"`
+	Settlement  ReceiptSettlement   `json:"settlement"`
+	Hold        *ReceiptHold        `json:"hold"`
+	Entries     []ReceiptEntry      `json:"entries"`
+	Attribution *ReceiptAttribution `json:"attribution"`
+	Warnings    []string            `json:"warnings"`
+}
+
+// ReceiptSubject names what the receipt is about. RequestID is the
+// X-Oneapi-Request-Id of the request that created the subject, never the id of
+// the receipt request itself.
+type ReceiptSubject struct {
+	Kind           string `json:"kind"`
+	ID             string `json:"id"`
+	RequestID      string `json:"request_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+type ReceiptTask struct {
+	Platform   string `json:"platform"`
+	Action     string `json:"action"`
+	Status     string `json:"status"`
+	Terminal   bool   `json:"terminal"`
+	FinishedAt int64  `json:"finished_at"`
+}
+
+// ReceiptSettlement answers whether the money of the subject is settled.
+// Final is the only field a caller should use to decide that; it is true only
+// for a settled, refunded or partial_refunded state that is authoritative.
+type ReceiptSettlement struct {
+	State           string `json:"state"`
+	Final           bool   `json:"final"`
+	Authoritative   bool   `json:"authoritative"`
+	Kind            string `json:"kind"`
+	PreQuota        *int   `json:"pre_quota"`
+	FinalQuota      *int   `json:"final_quota"`
+	RefundQuota     *int   `json:"refund_quota"`
+	NetChargedQuota *int   `json:"net_charged_quota"`
+	Clamped         bool   `json:"clamped"`
+	SettledAt       int64  `json:"settled_at"`
+	Reason          string `json:"reason"`
+	RecordID        int64  `json:"record_id"`
+	Revision        int    `json:"revision"`
+	NeedsReview     bool   `json:"needs_review"`
+	AmountSource    string `json:"amount_source"`
+	Attempts        int    `json:"attempts"`
+	NextRetryAt     int64  `json:"next_retry_at"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
+// ReceiptHold is the strict sub-key in-flight reservation of the subject.
+// Absent means the hold record is gone (released holds are kept for 7 days);
+// it does not mean the hold was never released.
+type ReceiptHold struct {
+	HoldID               string `json:"hold_id"`
+	Status               string `json:"status"`
+	ReleasedBy           string `json:"released_by"`
+	ReleasedAt           int64  `json:"released_at"`
+	Quota                int    `json:"quota"`
+	ReleasedBeforeSettle bool   `json:"released_before_settle"`
+}
+
+// ReceiptEntry is one usage log of the subject. EntryID is stable and does not
+// depend on the database: it is "{subject id}#{stage}". LogID is null when the
+// consume log was not written or was already cleaned up.
+type ReceiptEntry struct {
+	EntryID           string `json:"entry_id"`
+	LogID             *int   `json:"log_id"`
+	Stage             string `json:"stage"`
+	Type              string `json:"type"`
+	Quota             int    `json:"quota"`
+	CreatedAt         int64  `json:"created_at"`
+	RequestID         string `json:"request_id,omitempty"`
+	UpstreamRequestID string `json:"upstream_request_id,omitempty"`
+}
+
+// ReceiptAttribution is the business attribution frozen at submit.
+type ReceiptAttribution struct {
+	AccountID     string `json:"account_id"`
+	BizTaskID     string `json:"biz_task_id"`
+	SubTaskID     string `json:"sub_task_id"`
+	FeatureCode   string `json:"feature_code"`
+	OperationCode string `json:"operation_code"`
+}
+
+func quotaPtr(quota int) *int { return &quota }
+
+func receiptTaskTerminal(status model.TaskStatus) bool {
+	return status == model.TaskStatusSuccess || status == model.TaskStatusFailure
+}
+
+// ---------------------------------------------------------------------------
+// 任务回执
+// ---------------------------------------------------------------------------
+
+// BuildTaskReceipt builds the receipt of one task. The caller has already
+// checked that the task belongs to the calling token. A non-empty code is the
+// error code of a non-200 response (the task type has no receipt).
+func BuildTaskReceipt(task *model.Task, idempotencyKey string) (*TaskReceipt, string, error) {
+	now := common.GetTimestamp()
+	receipt := &TaskReceipt{
+		Object: "task_receipt",
+		Subject: ReceiptSubject{
+			Kind: ReceiptSubjectTask, ID: task.TaskID,
+			RequestID: task.PrivateData.SubmitRequestId, IdempotencyKey: idempotencyKey,
+		},
+		Task: &ReceiptTask{
+			Platform: string(task.Platform), Action: constant.NormalizeTaskAction(task.Action),
+			Status: string(task.Status), Terminal: receiptTaskTerminal(task.Status), FinishedAt: task.FinishTime,
+		},
+		Entries:  []ReceiptEntry{},
+		Warnings: []string{},
+	}
+	if attr := task.PrivateData.Wischoicer; attr != nil && attr.IsAttributed() {
+		receipt.Attribution = receiptAttributionOf(attr)
+	}
+	logs, err := model.GetTaskBillingLogs(task)
+	if err != nil {
+		// 日志读不到不影响最终性：final 只看台账。
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnLogsUnavailable)
+	}
+	if task.PrivateData.StrictQuotaCap {
+		receipt.Hold = receiptHoldOf(strictTaskHoldID(task))
+	}
+	if constant.IsImageTaskPlatform(task.Platform) {
+		settlement, code := imagePipelineSettlement(task, now)
+		if code != "" {
+			return nil, code, nil
+		}
+		receipt.Settlement = settlement
+	} else {
+		receipt.Settlement = terminalSettlement(task, logs, now, &receipt.Warnings)
+	}
+	receipt.Entries = buildReceiptEntries(task.TaskID, logs, taskLogStage, &receipt.Warnings)
+	receipt.noteHoldAgainstSettlement()
+	return receipt, "", nil
+}
+
+func receiptAttributionOf(attr *common.WischoicerAttribution) *ReceiptAttribution {
+	return &ReceiptAttribution{
+		AccountID: attr.AccountID, BizTaskID: attr.BizTaskID, SubTaskID: attr.SubTaskID,
+		FeatureCode: attr.FeatureCode, OperationCode: attr.OperationCode,
+	}
+}
+
+func receiptHoldOf(holdID string) *ReceiptHold {
+	hold, err := model.FindTokenQuotaHold(holdID)
+	if err != nil || hold == nil {
+		return &ReceiptHold{HoldID: holdID, Status: ReceiptHoldAbsent}
+	}
+	view := &ReceiptHold{HoldID: hold.HoldID, Quota: hold.Quota, Status: ReceiptHoldActive}
+	if hold.Status == model.TokenQuotaHoldStatusReleased {
+		view.Status, view.ReleasedBy, view.ReleasedAt = ReceiptHoldReleased, hold.ReleasedBy, hold.ReleasedAt
+		// 孤儿回收只发生在结算之前：结算之后 hold 已经释放，没有可回收的。
+		view.ReleasedBeforeSettle = hold.ReleasedBy == model.TokenQuotaHoldReleasedByReclaim
+	}
+	return view
+}
+
+// noteHoldAgainstSettlement marks the two hold states a caller could read
+// wrongly: a hold reclaimed before the task settled, and a hold still in
+// flight after the settlement is final.
+func (r *TaskReceipt) noteHoldAgainstSettlement() {
+	if r.Hold == nil {
+		return
+	}
+	switch {
+	case r.Hold.ReleasedBeforeSettle:
+		r.Warnings = append(r.Warnings, ReceiptWarnHoldReclaimed)
+	case r.Settlement.Final && r.Hold.Status == ReceiptHoldActive:
+		r.Warnings = append(r.Warnings, ReceiptWarnHoldStillActive)
+	}
+}
+
+// terminalSettlement derives the settlement of a generic relay task from its
+// terminal ledger row. A task without the tracking marker and without a row is
+// legacy_derived: the values are read off tasks.quota and the logs and NA does
+// not guarantee them.
+func terminalSettlement(task *model.Task, logs []*model.Log, now int64, warnings *[]string) ReceiptSettlement {
+	tracked := task.TracksSettlement()
+	ledger, err := model.GetTaskTerminalLedger(task.ID)
+	if err == nil && ledger != nil {
+		tracked = true
+	}
+	terminal := receiptTaskTerminal(task.Status)
+	if !terminal {
+		settlement := ReceiptSettlement{
+			State: ReceiptStateNotTerminal, Authoritative: tracked,
+			Kind: ReceiptKindNone, PreQuota: quotaPtr(task.Quota), AmountSource: ReceiptAmountTask,
+		}
+		if ledger != nil {
+			settlement.RecordID, settlement.Revision, settlement.UpdatedAt = ledger.ID, ledger.AttemptCount, ledger.UpdatedAt
+		}
+		return settlement
+	}
+	if ledger == nil {
+		if tracked {
+			// 带标记却没有台账行：扫描找不到它，不给出任何保证。
+			*warnings = append(*warnings, ReceiptWarnSettlementLedgerMissing)
+			return ReceiptSettlement{State: ReceiptStatePending, Kind: ReceiptKindNone, PreQuota: quotaPtr(task.Quota), AmountSource: ReceiptAmountTask}
+		}
+		return legacyDerivedSettlement(task, logs, warnings)
+	}
+	plan, _ := model.DecodeTaskTerminalPlan(ledger.BillingSnapshot)
+	settlement := ReceiptSettlement{
+		Kind: ReceiptKindNone, Authoritative: true, AmountSource: ReceiptAmountLedger,
+		RecordID: ledger.ID, Revision: ledger.AttemptCount, UpdatedAt: ledger.UpdatedAt,
+		Attempts: ledger.AttemptCount, NextRetryAt: ledger.NextRunAt, Reason: plan.Reason, Clamped: plan.Clamped,
+	}
+	preQuota := plan.PreQuota
+	if preQuota == 0 {
+		preQuota = ledger.QuotaAmount
+	}
+	settlement.PreQuota = quotaPtr(preQuota)
+	switch ledger.State {
+	case model.BillingStateApplied:
+		settlement.Final = true
+		settlement.Kind, settlement.FinalQuota, settlement.RefundQuota = receiptPlanAmounts(plan)
+		settlement.NetChargedQuota = quotaPtr(plan.NetQuota)
+		settlement.SettledAt = plan.SettledAt
+		if plan.AppliedBy == model.TaskTerminalAppliedByManual && plan.Reason == "" {
+			settlement.Reason = ReceiptReasonManualConfirmed
+		}
+		switch plan.Kind {
+		case model.TaskTerminalKindRefund:
+			settlement.State = ReceiptStateRefunded
+		case model.TaskTerminalKindRecalc:
+			settlement.State = ReceiptStateSettled
+			if plan.FinalQuota < preQuota {
+				settlement.State = ReceiptStatePartialRefunded
+			}
+		default:
+			settlement.State = ReceiptStateSettled
+		}
+	case model.BillingStateManualReview:
+		settlement.State, settlement.NeedsReview, settlement.Reason = ReceiptStateManualReview, true, plan.ReviewReason
+	case model.BillingStateApplying:
+		if now-ledger.UpdatedAt > taskTerminalApplyingGraceSeconds {
+			settlement.State, settlement.NeedsReview, settlement.Reason = ReceiptStateManualReview, true, ReceiptReasonApplyingStuck
+		} else {
+			settlement.State = ReceiptStatePending
+		}
+	default:
+		settlement.State = ReceiptStatePending
+		if ledger.AttemptCount > 0 {
+			settlement.Reason = ReceiptReasonRetryScheduled
+		}
+	}
+	return settlement
+}
+
+// receiptPlanAmounts maps a plan to the public kind and amounts.
+func receiptPlanAmounts(plan *model.TaskTerminalPlan) (kind string, finalQuota, refundQuota *int) {
+	switch plan.Kind {
+	case model.TaskTerminalKindRefund:
+		return ReceiptKindRefund, quotaPtr(0), quotaPtr(plan.PreQuota)
+	case model.TaskTerminalKindRecalc:
+		final := plan.FinalQuota
+		if plan.Clamped {
+			final = plan.PreQuota
+		}
+		switch {
+		case final > plan.PreQuota:
+			return ReceiptKindCharge, quotaPtr(final), quotaPtr(0)
+		case final < plan.PreQuota:
+			return ReceiptKindPartialRefund, quotaPtr(final), quotaPtr(plan.PreQuota - final)
+		default:
+			return ReceiptKindNone, quotaPtr(final), quotaPtr(0)
+		}
+	default:
+		return ReceiptKindNone, quotaPtr(plan.PreQuota), quotaPtr(0)
+	}
+}
+
+// legacyDerivedSettlement describes a task that predates the settlement
+// ledger from tasks.quota and the logs. It is a reference, never final.
+func legacyDerivedSettlement(task *model.Task, logs []*model.Log, warnings *[]string) ReceiptSettlement {
+	settlement := ReceiptSettlement{
+		State: ReceiptStateLegacyDerived, Kind: ReceiptKindNone, AmountSource: ReceiptAmountDerived,
+	}
+	submitQuota, refundQuota := taskLogTotals(logs)
+	if submitQuota > 0 {
+		settlement.PreQuota = quotaPtr(submitQuota)
+	}
+	settlement.FinalQuota, settlement.NetChargedQuota = quotaPtr(task.Quota), quotaPtr(task.Quota)
+	if refundQuota > 0 {
+		settlement.RefundQuota = quotaPtr(refundQuota)
+		settlement.Kind = ReceiptKindPartialRefund
+		if task.Quota == 0 {
+			settlement.Kind = ReceiptKindRefund
+		}
+	}
+	if task.Status == model.TaskStatusFailure && task.Quota > 0 {
+		if task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff {
+			// 旧系统的任务明确不退款。
+			*warnings = append(*warnings, ReceiptWarnRefundWaivedLegacy)
+		} else {
+			*warnings = append(*warnings, ReceiptWarnFailedTaskQuotaRetained)
+		}
+	}
+	return settlement
+}
+
+// imagePipelineSettlement reads the ledger of the image task processor
+// (pipeline I): its terminal state and its settle / refund ledger rows are
+// written in one transaction, so an applied reserve row on a terminal task is
+// the settlement.
+func imagePipelineSettlement(task *model.Task, now int64) (ReceiptSettlement, string) {
+	ledgers, err := model.GetTaskBillingStageLedgers(task.ID)
+	if err != nil {
+		return ReceiptSettlement{}, ReceiptErrQueryFailed
+	}
+	stages := map[model.TaskBillingStage]*model.TaskBillingLedger{}
+	for _, ledger := range ledgers {
+		if _, seen := stages[ledger.Stage]; !seen {
+			stages[ledger.Stage] = ledger
+		}
+	}
+	reserve := stages[model.TaskBillingReserve]
+	if reserve == nil || reserve.State != model.BillingStateApplied {
+		if !receiptTaskTerminal(task.Status) {
+			return ReceiptSettlement{State: ReceiptStateNotTerminal, Kind: ReceiptKindNone, PreQuota: quotaPtr(task.Quota), AmountSource: ReceiptAmountTask}, ""
+		}
+		// 这类任务的计费不走台账，回执无从给出。
+		return ReceiptSettlement{}, ReceiptErrReceiptUnavailable
+	}
+	settlement := ReceiptSettlement{
+		Authoritative: true, Final: true, Kind: ReceiptKindNone, AmountSource: ReceiptAmountLedger,
+		PreQuota: quotaPtr(reserve.QuotaAmount), FinalQuota: quotaPtr(reserve.QuotaAmount),
+		RefundQuota: quotaPtr(0), NetChargedQuota: quotaPtr(reserve.QuotaAmount), RecordID: reserve.ID,
+	}
+	if !receiptTaskTerminal(task.Status) {
+		settlement.State = ReceiptStateNotTerminal
+		settlement.NetChargedQuota = nil
+		return settlement, ""
+	}
+	settlement.State = ReceiptStateSettled
+	if refund := stages[model.TaskBillingRefund]; refund != nil && refund.State == model.BillingStateApplied {
+		net := reserve.QuotaAmount - refund.QuotaAmount
+		settlement.NetChargedQuota, settlement.FinalQuota, settlement.RefundQuota = quotaPtr(net), quotaPtr(net), quotaPtr(refund.QuotaAmount)
+		settlement.Kind, settlement.SettledAt = ReceiptKindPartialRefund, refund.UpdatedAt
+		if net <= 0 {
+			settlement.Kind = ReceiptKindRefund
+		}
+	} else if settle := stages[model.TaskBillingSettle]; settle != nil && settle.State == model.BillingStateApplied {
+		net := reserve.QuotaAmount + settle.QuotaAmount
+		settlement.NetChargedQuota, settlement.FinalQuota, settlement.SettledAt = quotaPtr(net), quotaPtr(net), settle.UpdatedAt
+		if settle.QuotaAmount > 0 {
+			settlement.Kind = ReceiptKindCharge
+		}
+	}
+	return settlement, ""
+}
+
+// ---------------------------------------------------------------------------
+// 同步调用回执
+// ---------------------------------------------------------------------------
+
+// BuildRequestReceipt builds the receipt of one synchronous call from its
+// in-flight hold and its usage logs. Nothing is written for it.
+func BuildRequestReceipt(requestID string) (*TaskReceipt, string, error) {
+	receipt := &TaskReceipt{
+		Object:   "task_receipt",
+		Subject:  ReceiptSubject{Kind: ReceiptSubjectRequest, ID: requestID, RequestID: requestID},
+		Entries:  []ReceiptEntry{},
+		Warnings: []string{},
+	}
+	hold, err := model.FindSyncTokenQuotaHold(requestID)
+	if err != nil {
+		return nil, ReceiptErrQueryFailed, err
+	}
+	logs, err := model.GetBillingLogsByRequestID(requestID)
+	if err != nil {
+		return nil, ReceiptErrQueryFailed, err
+	}
+	if hold == nil && len(logs) == 0 {
+		return nil, ReceiptErrRequestNotFound, nil
+	}
+	if hold != nil {
+		view := &ReceiptHold{HoldID: hold.HoldID, Quota: hold.Quota, Status: ReceiptHoldActive}
+		if hold.Status == model.TokenQuotaHoldStatusReleased {
+			view.Status, view.ReleasedBy, view.ReleasedAt = ReceiptHoldReleased, hold.ReleasedBy, hold.ReleasedAt
+		}
+		receipt.Hold = view
+	}
+	consumeQuota, refundQuota, consumedAt := requestLogTotals(logs)
+	receipt.Attribution = receiptAttributionFromLogs(logs)
+	receipt.Settlement = ReceiptSettlement{Kind: ReceiptKindNone, AmountSource: ReceiptAmountLog}
+	if hold != nil {
+		receipt.Settlement.RecordID = int64(hold.Id)
+	}
+	switch {
+	case consumeQuota > 0 || consumedAt > 0:
+		// 消费日志在结算之后写：日志在，资金结算就已完成。
+		receipt.Settlement.State, receipt.Settlement.Authoritative, receipt.Settlement.Final = ReceiptStateSettled, true, true
+		receipt.Settlement.Kind, receipt.Settlement.FinalQuota = ReceiptKindCharge, quotaPtr(consumeQuota)
+		receipt.Settlement.RefundQuota, receipt.Settlement.NetChargedQuota, receipt.Settlement.SettledAt = quotaPtr(refundQuota), quotaPtr(consumeQuota-refundQuota), consumedAt
+		if refundQuota > 0 && consumeQuota == 0 {
+			receipt.Settlement.State, receipt.Settlement.Kind = ReceiptStateRefunded, ReceiptKindRefund
+		}
+	case hold != nil && hold.Status == model.TokenQuotaHoldStatusReleased && hold.ReleasedBy == model.TokenQuotaHoldReleasedByRefund:
+		// 先以 refund 释放 hold、再退资金来源，且资金来源退款失败只记日志：
+		// 这是现行代码能给出的最强证据，回执识别不了资金来源未退（已知缺口）。
+		receipt.Settlement.State, receipt.Settlement.Authoritative, receipt.Settlement.Final = ReceiptStateRefunded, true, true
+		receipt.Settlement.Kind, receipt.Settlement.AmountSource, receipt.Settlement.SettledAt = ReceiptKindRefund, ReceiptAmountUnavailable, hold.ReleasedAt
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnAmountUnavailable)
+	case hold != nil && hold.Status == model.TokenQuotaHoldStatusReleased && hold.ReleasedBy == model.TokenQuotaHoldReleasedBySettle:
+		// hold 以 settle 释放说明资金已结，但实扣金额只能来自消费日志。
+		receipt.Settlement.State, receipt.Settlement.Authoritative, receipt.Settlement.Final = ReceiptStateSettled, true, true
+		receipt.Settlement.AmountSource, receipt.Settlement.SettledAt = ReceiptAmountUnavailable, hold.ReleasedAt
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnAmountUnavailable)
+	case hold != nil && hold.Status == model.TokenQuotaHoldStatusReleased:
+		// 孤儿回收不是结算：两小时超时后回补，结果未知。
+		receipt.Settlement.State, receipt.Settlement.Kind, receipt.Settlement.AmountSource = ReceiptStateUnknown, ReceiptKindNone, ReceiptAmountUnavailable
+	case hold != nil:
+		receipt.Settlement.State, receipt.Settlement.Kind, receipt.Settlement.AmountSource = ReceiptStatePending, ReceiptKindNone, ReceiptAmountHold
+	default:
+		receipt.Settlement.State, receipt.Settlement.Kind, receipt.Settlement.AmountSource = ReceiptStateUnknown, ReceiptKindNone, ReceiptAmountUnavailable
+	}
+	if receipt.Hold != nil && receipt.Hold.ReleasedBy == model.TokenQuotaHoldReleasedByReclaim && receipt.Settlement.State == ReceiptStateSettled {
+		receipt.Hold.ReleasedBeforeSettle = true
+	}
+	receipt.Entries = buildReceiptEntries(requestID, logs, requestLogStage, &receipt.Warnings)
+	receipt.noteHoldAgainstSettlement()
+	return receipt, "", nil
+}
+
+// ---------------------------------------------------------------------------
+// 提交回执
+// ---------------------------------------------------------------------------
+
+// BuildSubmitReceipt locates a submission by its idempotency key for the
+// calling token and builds its receipt. The key is looked up among the intents
+// of the token's user from the last 7 days.
+func BuildSubmitReceipt(userID, tokenID int, idempotencyKey string, now int64) (*TaskReceipt, string, error) {
+	intents, err := model.FindTaskSubmitIntentsByIdempotencyKey(userID, idempotencyKey, now-model.TaskSubmitIntentReceiptLookbackSeconds)
+	if err != nil {
+		return nil, ReceiptErrQueryFailed, err
+	}
+	var owned, foreign []*model.TaskSubmitIntent
+	for _, intent := range intents {
+		// token_id 为 0 的行是这一列出现之前写入的，不归属任何令牌，对谁都按不存在处理。
+		switch {
+		case intent.TokenId == tokenID:
+			owned = append(owned, intent)
+		case intent.TokenId != 0:
+			foreign = append(foreign, intent)
+		}
+	}
+	if len(owned) == 0 {
+		if len(foreign) > 0 {
+			return nil, ReceiptErrTaskNotOwnedByToken, nil
+		}
+		return nil, ReceiptErrTaskNotFound, nil
+	}
+	if len(owned) > 1 {
+		return nil, ReceiptErrIdempotencyKeyAmbiguous, nil
+	}
+	intent := owned[0]
+	if intent.State == model.TaskSubmitIntentStateAccepted && intent.PublicTaskID != "" {
+		task, exists, err := model.GetByTaskId(userID, intent.PublicTaskID)
+		if err != nil {
+			return nil, ReceiptErrQueryFailed, err
+		}
+		if !exists || task == nil || task.PrivateData.TokenId != tokenID {
+			return nil, ReceiptErrTaskNotFound, nil
+		}
+		// 提交已被接受：回执指向任务本身，调用方改用任务回执。
+		return BuildTaskReceipt(task, idempotencyKey)
+	}
+	receipt := &TaskReceipt{
+		Object: "task_receipt",
+		Subject: ReceiptSubject{
+			Kind: ReceiptSubjectSubmitIntent, ID: idempotencyKey, IdempotencyKey: idempotencyKey,
+		},
+		Entries:  []ReceiptEntry{},
+		Warnings: []string{},
+		Settlement: ReceiptSettlement{
+			Kind: ReceiptKindNone, RecordID: intent.ID, UpdatedAt: intent.UpdatedAt,
+		},
+	}
+	switch intent.State {
+	case model.TaskSubmitIntentStateUnknown:
+		// 上游可能已接收、应答丢失：钱包保留预扣等人工核对，没有任务行也没有日志。
+		receipt.Settlement.State, receipt.Settlement.Authoritative = ReceiptStateSubmitUnknown, true
+		receipt.Settlement.NeedsReview, receipt.Settlement.Reason = true, ReceiptStateSubmitUnknown
+		receipt.Settlement.AmountSource = ReceiptAmountUnavailable
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnSubmitNeedsReview)
+		if intent.PublicTaskID != "" {
+			receipt.Hold = receiptHoldOf(intent.PublicTaskID)
+			if receipt.Hold.Status != ReceiptHoldAbsent {
+				receipt.Settlement.PreQuota, receipt.Settlement.AmountSource = quotaPtr(receipt.Hold.Quota), ReceiptAmountHold
+			}
+		}
+	case model.TaskSubmitIntentStateRejected:
+		// 上游明确拒绝：预扣在提交请求里退回，但退款不在台账里，NA 不为它背书。
+		receipt.Settlement.State, receipt.Settlement.Reason = ReceiptStateRefunded, ReceiptReasonSubmitRejected
+		receipt.Settlement.AmountSource = ReceiptAmountUnavailable
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnSubmitRefundUntracked)
+	default:
+		// recording：提交仍在进行，或进程在记下结果之前退出；没有谁会再推进它。
+		receipt.Settlement.State, receipt.Settlement.Reason = ReceiptStatePending, ReceiptReasonSubmissionInProgress
+		receipt.Settlement.AmountSource = ReceiptAmountUnavailable
+		receipt.Warnings = append(receipt.Warnings, ReceiptWarnSubmitOutcomeUnrecorded)
+	}
+	return receipt, "", nil
+}
+
+// ---------------------------------------------------------------------------
+// 回执条目
+// ---------------------------------------------------------------------------
+
+// buildReceiptEntries turns usage logs into entries. Entry ids are
+// "{subject id}#{stage}" and stay readable across log cleanup; a stage that
+// has more than one log (which a tracked subject never has) gets an ordinal.
+func buildReceiptEntries(subjectID string, logs []*model.Log, stageOf func(lg *model.Log, firstConsume bool) string, warnings *[]string) []ReceiptEntry {
+	entries := make([]ReceiptEntry, 0, len(logs))
+	stageCount := map[string]int{}
+	consumeSeen, duplicated := false, false
+	for _, lg := range logs {
+		if lg == nil || lg.Type != model.LogTypeConsume && lg.Type != model.LogTypeRefund {
+			continue
+		}
+		stage := stageOf(lg, !consumeSeen)
+		if lg.Type == model.LogTypeConsume {
+			consumeSeen = true
+		}
+		stageCount[stage]++
+		entryID := subjectID + "#" + stage
+		if stageCount[stage] > 1 {
+			entryID += fmt.Sprintf(":%d", stageCount[stage])
+			duplicated = true
+		}
+		entry := ReceiptEntry{
+			EntryID: entryID, Stage: stage, Type: "consume",
+			Quota: lg.Quota, CreatedAt: lg.CreatedAt,
+			RequestID: lg.RequestId, UpstreamRequestID: lg.UpstreamRequestId,
+		}
+		if lg.Type == model.LogTypeRefund {
+			entry.Type = "refund"
+		}
+		if lg.Id != 0 {
+			entry.LogID = quotaPtr(lg.Id)
+		}
+		entries = append(entries, entry)
+	}
+	if duplicated {
+		*warnings = append(*warnings, ReceiptWarnDuplicateStageEntries)
+	}
+	return entries
+}
+
+func logOtherMap(lg *model.Log) map[string]any {
+	otherMap, _ := common.StrToMap(lg.Other)
+	return otherMap
+}
+
+// logBillingStage reads the WIS-499 stage stamped on attributed logs.
+func logBillingStage(lg *model.Log) string {
+	otherMap := logOtherMap(lg)
+	w, _ := otherMap["wischoicer"].(map[string]any)
+	if w == nil {
+		return ""
+	}
+	return common.WischoicerMapString(w, "billing_stage")
+}
+
+// taskLogStage names the stage of a task's usage log. Attributed logs carry
+// their stage; otherwise the first consume log is the submission and any later
+// consume log is a difference settlement.
+func taskLogStage(lg *model.Log, firstConsume bool) string {
+	if lg.Type == model.LogTypeRefund {
+		return common.WischoicerStageRefund
+	}
+	if logBillingStage(lg) == common.WischoicerStageSubmit || firstConsume {
+		return common.WischoicerStageSubmit
+	}
+	return common.WischoicerStageSettle
+}
+
+// requestLogStage names the stage of a synchronous call's usage log.
+func requestLogStage(lg *model.Log, _ bool) string {
+	switch {
+	case lg.Type == model.LogTypeRefund:
+		return "refund"
+	case logOtherMap(lg)["violation_fee"] == true:
+		return "violation_fee"
+	}
+	return "request"
+}
+
+func taskLogTotals(logs []*model.Log) (submitQuota, refundQuota int) {
+	consumeSeen := false
+	for _, lg := range logs {
+		if lg == nil {
+			continue
+		}
+		switch {
+		case lg.Type == model.LogTypeRefund:
+			refundQuota += lg.Quota
+		case lg.Type == model.LogTypeConsume && !consumeSeen:
+			// 预扣额取提交那一条消费日志。
+			submitQuota = lg.Quota
+			consumeSeen = true
+		}
+	}
+	return submitQuota, refundQuota
+}
+
+func requestLogTotals(logs []*model.Log) (consumeQuota, refundQuota int, consumedAt int64) {
+	for _, lg := range logs {
+		if lg == nil {
+			continue
+		}
+		switch lg.Type {
+		case model.LogTypeConsume:
+			consumeQuota += lg.Quota
+			if consumedAt == 0 || lg.CreatedAt < consumedAt {
+				consumedAt = lg.CreatedAt
+			}
+		case model.LogTypeRefund:
+			refundQuota += lg.Quota
+		}
+	}
+	return consumeQuota, refundQuota, consumedAt
+}
+
+func receiptAttributionFromLogs(logs []*model.Log) *ReceiptAttribution {
+	for _, lg := range logs {
+		if lg == nil {
+			continue
+		}
+		w, _ := logOtherMap(lg)["wischoicer"].(map[string]any)
+		if attr := common.WischoicerAttributionFromMap(w); attr != nil && attr.IsAttributed() {
+			return receiptAttributionOf(attr)
+		}
+	}
+	return nil
+}
+
+// ReceiptIsTerminal reports whether the receipt's subject reached a final
+// outcome; require=terminal is answered with it.
+func ReceiptIsTerminal(receipt *TaskReceipt) bool {
+	if receipt.Task != nil {
+		return receipt.Task.Terminal
+	}
+	if receipt.Subject.Kind == ReceiptSubjectSubmitIntent {
+		return receipt.Settlement.State == ReceiptStateRefunded
+	}
+	return receipt.Settlement.Final
+}

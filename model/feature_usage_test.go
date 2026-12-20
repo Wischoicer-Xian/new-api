@@ -582,3 +582,50 @@ func TestFeatureUsageAnalytics_UnknownFeatureAutoEnters(t *testing.T) {
 	}
 	assert.True(t, hasFuturePoint, "未知 feature 必须出现在 points，无需改前端枚举")
 }
+
+// WIS #83 / #88（§2.9）：明细带 log_id 与 task_id（other.task_id），fee-read 才能按提供方回执 ID 去重。
+// 两个字段是增量：request 阶段没有任务，task_id 为 null。
+func TestFeatureUsageDetails_CarriesLogIDAndTaskID(t *testing.T) {
+	baseTs := int64(1_700_000_600)
+	seedFeatureUsageLogs(t, 7137, baseTs)
+	require.NoError(t, LOG_DB.Create(&Log{
+		UserId: 7137, CreatedAt: baseTs + 70, Type: LogTypeRefund, ModelName: "doubao-seedance", Quota: 30,
+		RequestId: "req-submit",
+		Other: common.MapToJsonStr(map[string]any{
+			"task_id": "task_fee_dedup", "provider_task_id": "upstream-task-2",
+			"wischoicer": map[string]any{
+				"schema_version": 1, "source_service": "content-workstation", "internal_function": true,
+				"feature_code": "merch_video_clone", "operation_code": "step", "biz_task_id": "biz-1",
+				"account_id": "acct-1", "app_user_id": "acct-1", "billing_stage": common.WischoicerStageRefund,
+			},
+		}),
+	}).Error)
+
+	res, err := GetFeatureUsageDetails(7137, baseTs, baseTs+1000, FeatureUsageDetailsFilter{}, 1, 100)
+	require.NoError(t, err)
+
+	var withTask, withoutTask int
+	for _, item := range res.Items {
+		assert.NotZero(t, item.LogID, "every detail item names its usage log")
+		if item.TaskID != nil {
+			assert.Equal(t, "task_fee_dedup", *item.TaskID)
+			withTask++
+		} else {
+			withoutTask++
+		}
+	}
+	assert.Equal(t, 1, withTask)
+	assert.Equal(t, 5, withoutTask, "logs without other.task_id report no task")
+
+	wire, err := json.Marshal(res)
+	require.NoError(t, err)
+	var parsed struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(wire, &parsed))
+	require.Len(t, parsed.Items, 6)
+	for i, item := range parsed.Items {
+		assert.Contains(t, item, "log_id", "items[%d]", i)
+		assert.Contains(t, item, "task_id", "items[%d]", i)
+	}
+}
