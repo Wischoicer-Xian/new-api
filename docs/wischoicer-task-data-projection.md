@@ -90,7 +90,7 @@
   - 缺少 `download_url`、值为非字符串，或不符合 URL 规则（非绝对地址、scheme 不是 `http`/`https`、host 为空、含空白或控制字符、无法解析），记为 `invalid_url`；
   - URL 超过 4096 字节，记为 `overlong_url`；
   - 通过校验但超出大小预算，或在编码后截断时被丢弃，记为 `oversize`。
-  过滤比宿主无凭据下载校验更严（例如含原始空格的 `download_url` 合并前可取，合并后被丢弃）。任务仍按上游结果成功，只是该条没有产物；每次有丢弃时记一条固定结构的 Warn，不记录任何 URL 原文：`task <id> image task data dropped entries: detail_invalid_url=<n> detail_overlong_url=<n> detail_oversize=<n> images_invalid_url=<n> images_overlong_url=<n> images_oversize=<n> original_bytes=<n> kept_bytes=<n>`。
+  过滤比宿主无凭据下载校验更严（例如含原始空格的 `download_url` 合并前可取，合并后被丢弃）。任务仍按上游结果成功，只是该条没有产物；插件侧 `minimalTaskData` 使用同样的严格白名单过滤提交响应里的 URL，但插件运行环境没有日志接口，服务端兜底投影的 Warn 覆盖轮询写入。每次有丢弃时记一条固定结构的 Warn，不记录任何 URL 原文：`task <id> image task data dropped entries: detail_invalid_url=<n> detail_overlong_url=<n> detail_oversize=<n> images_invalid_url=<n> images_overlong_url=<n> images_oversize=<n> original_bytes=<n> kept_bytes=<n>`。
 - **大小上限**：投影后的 JSON 不超过 64 KiB（Go 侧编码口径；MySQL JSON 列回读会重排键并加空格，文本可能略大于 64 KiB，语义不变）。超限时丢弃尾部条目：先保证 `detail.data`（异步产物）的前缀，再截 `images`，单个条目仍超限时保留能放下的前缀；截断同样计入上面的 `detail_oversize` / `images_oversize` 并记同一条 Warn。无丢弃时不记 Warn，只记 Debug。
 - **异常输入**：不是 JSON 对象（含数组、裸字符串、解析失败）时存 `{}` 并记 Warn（`task <id> image task data is not a JSON object; dropped <n> bytes`）；`null` 与空值原样保留。投影函数不返回错误，任务状态与结算不受影响。
 - **未投影的读取路径**：`BuildTaskPluginView`、`taskArtifactContext`、`queryContext`、任务上报等读路径不改，存量形状的数据照常可读。
