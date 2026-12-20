@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaykitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
@@ -1113,4 +1114,74 @@ func TestTaskSubmission_RecordsWhatTheReceiptsNeed(t *testing.T) {
 		require.NotNil(t, ledger)
 		assert.Equal(t, model.BillingStateManualReview, ledger.State, "not left pending, where it could be read as reconciled")
 	})
+}
+
+// C02、C03：钱包与订阅两种资金来源提交后，回执的 pre_quota 等于实际预扣，含提交阶段补扣后的额度。
+// 提交阶段的结算不等于任务结清：任务未到终态，回执是 not_terminal。
+func TestTaskReceipt_PreQuotaEqualsTheReservedQuota(t *testing.T) {
+	previousRedis, previousMemory := common.RedisEnabled, common.MemoryCacheEnabled
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	t.Cleanup(func() { common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory })
+	for i, tc := range []struct {
+		name, preference string
+		subscription     bool
+	}{
+		{name: "wallet", preference: "wallet_only"},
+		{name: "subscription", preference: "subscription_only", subscription: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make([]string, 0, 4)
+			database := setupSubmissionDatabaseWithLogs(t, &events)
+			require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}, &model.User{}, &model.Token{}, &model.Log{},
+				&model.WischoicerRechargeCredit{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+			t.Cleanup(func() { _ = model.PurgeSubscriptionPlanCache() })
+			const initialReserve, finalQuota = 80, 120
+			userID, tokenID, key := 6300+i, 7300+i, fmt.Sprintf("prequotatokenkey%d", i)
+			mustCreate(t, database, &model.User{Id: userID, Username: "pre-quota-user", AffCode: fmt.Sprintf("pq%d", i), Role: common.RoleCommonUser,
+				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: 1000})
+			mustCreate(t, database, &model.Token{Id: tokenID, UserId: userID, Key: key, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000})
+			var subscription model.UserSubscription
+			if tc.subscription {
+				plan := &model.SubscriptionPlan{Title: "Pre-quota plan", DurationUnit: model.SubscriptionDurationDay, DurationValue: 1,
+					TotalAmount: 1000, QuotaResetPeriod: model.SubscriptionResetNever, AllowWalletOverflow: common.GetPointer(false), Enabled: true}
+				mustCreate(t, database, plan)
+				subscription = model.UserSubscription{UserId: userID, PlanId: plan.Id, AmountTotal: 1000, AllowWalletOverflow: false,
+					Status: "active", StartTime: common.GetTimestamp(), EndTime: common.GetTimestamp() + 3600}
+				mustCreate(t, database, &subscription)
+			}
+			info := taskSubmissionRelayInfo(nil)
+			info.UserId, info.TokenId, info.TokenKey = userID, tokenID, key
+			info.RequestId = fmt.Sprintf("req:pre-quota-%d", i)
+			info.UserSetting = relaykitdto.UserSetting{BillingPreference: tc.preference}
+			c := taskSubmissionTestContext()
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			session, apiErr := service.NewBillingSession(c, info, initialReserve)
+			require.Nil(t, apiErr)
+			info.Billing = session
+
+			// 上游报出的费用高于估算：提交阶段把预扣补到最终额度。
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+				return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_pre_quota", Platform: constant.TaskPlatform("plugin"), Quota: finalQuota}, nil
+			})
+			require.Nil(t, taskErr)
+
+			if tc.subscription {
+				var stored model.UserSubscription
+				require.NoError(t, database.First(&stored, subscription.Id).Error)
+				assert.EqualValues(t, finalQuota, stored.AmountUsed)
+			} else {
+				var quota int
+				require.NoError(t, database.Model(&model.User{}).Where("id = ?", userID).Select("quota").Scan(&quota).Error)
+				assert.Equal(t, 1000-finalQuota, quota)
+			}
+			status, body, _ := call(t, GetTaskReceipt, userID, tokenID, gin.Params{{Key: "key", Value: outcome.Task.TaskID}},
+				"/v1/tasks/"+outcome.Task.TaskID+"/receipt")
+			require.Equal(t, http.StatusOK, status, body)
+			receipt := decodeReceipt(t, body)
+			assert.Equal(t, service.ReceiptStateNotTerminal, receipt.Settlement.State)
+			assert.False(t, receipt.Settlement.Final)
+			assert.Equal(t, finalQuota, quotaValue(receipt.Settlement.PreQuota), "pre_quota is what was actually reserved")
+			assert.Nil(t, receipt.Settlement.NetChargedQuota)
+		})
+	}
 }

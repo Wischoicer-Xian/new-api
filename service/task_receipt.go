@@ -558,7 +558,11 @@ func BuildSubmitReceipt(userID, tokenID int, idempotencyKey string, now int64) (
 		return nil, ReceiptErrIdempotencyKeyAmbiguous, nil
 	}
 	intent := owned[0]
-	if intent.State == model.TaskSubmitIntentStateAccepted && intent.PublicTaskID != "" {
+	if intent.State == model.TaskSubmitIntentStateAccepted {
+		if intent.PublicTaskID == "" {
+			// 已被接受却没有任务 ID 的意向行无法指向任何任务。
+			return nil, ReceiptErrTaskNotFound, nil
+		}
 		task, exists, err := model.GetByTaskId(userID, intent.PublicTaskID)
 		if err != nil {
 			return nil, ReceiptErrQueryFailed, err
