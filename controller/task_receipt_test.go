@@ -123,7 +123,7 @@ func (f *receiptFixture) settle(task *model.Task, adjust int) {
 
 func (f *receiptFixture) log(t *testing.T, userID, logType, quota int, requestID, other string) *model.Log {
 	t.Helper()
-	lg := &model.Log{UserId: userID, CreatedAt: common.GetTimestamp(), Type: logType, ModelName: "test-model",
+	lg := &model.Log{UserId: userID, TokenId: receiptTestToken, CreatedAt: common.GetTimestamp(), Type: logType, ModelName: "test-model",
 		Quota: quota, RequestId: requestID, Other: other}
 	mustCreate(t, f.db, lg)
 	return lg
@@ -661,6 +661,31 @@ func TestRequestReceipt(t *testing.T) {
 		status, body, _ := callRequest(t, "20261220120000000000000000unknown1", "")
 		assert.Equal(t, http.StatusNotFound, status)
 		assert.Equal(t, service.ReceiptErrRequestNotFound, receiptCode(t, status, body))
+	})
+
+	t.Run("ownership is by token", func(t *testing.T) {
+		f := setupReceiptTest(t)
+		// 同用户的另一个令牌发起的调用：403，不给出任何金额。
+		f.hold(t, requestID, receiptTestOtherToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusActive, "", requestID)
+		status, body, _ := callRequest(t, requestID, "")
+		assert.Equal(t, http.StatusForbidden, status)
+		assert.Equal(t, service.ReceiptErrTaskNotOwnedByToken, receiptCode(t, status, body))
+
+		// 别的用户的调用：与不存在统一为 404。
+		mustCreate(t, f.db, &model.TokenQuotaHold{HoldID: "req_foreign", UserId: receiptTestOtherUser, TokenId: receiptTestOtherUserT,
+			Quota: 50, Source: model.TokenQuotaHoldSourceSync, Status: model.TokenQuotaHoldStatusActive, ReservedAt: common.GetTimestamp(), RequestId: "req_foreign"})
+		status, body, _ = callRequest(t, "req_foreign", "")
+		assert.Equal(t, http.StatusNotFound, status)
+		assert.Equal(t, service.ReceiptErrTaskNotFound, receiptCode(t, status, body))
+
+		// hold 是本令牌的，同一请求 ID 下的日志却记着别的令牌：同样拒绝。
+		f.hold(t, "req_mixed", receiptTestToken, 50, model.TokenQuotaHoldSourceSync, model.TokenQuotaHoldStatusReleased,
+			model.TokenQuotaHoldReleasedBySettle, "req_mixed")
+		mustCreate(t, f.db, &model.Log{UserId: receiptTestUser, TokenId: receiptTestOtherToken, CreatedAt: common.GetTimestamp(),
+			Type: model.LogTypeConsume, ModelName: "test-model", Quota: 42, RequestId: "req_mixed", Other: `{}`})
+		status, body, _ = callRequest(t, "req_mixed", "")
+		assert.Equal(t, http.StatusForbidden, status)
+		assert.Equal(t, service.ReceiptErrTaskNotOwnedByToken, receiptCode(t, status, body))
 	})
 }
 

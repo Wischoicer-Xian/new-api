@@ -20,8 +20,8 @@
 | `GET /v1/task-submits/receipt?idempotency_key=<key>` | 提交（`submit_intent`） | 当前令牌所属用户下、同一幂等键、近 7 天的意向 |
 
 - 幂等键走查询串：它可以含 `/`。
-- 令牌归属：任务与提交意向只认提交它的令牌。别的用户与不存在统一为 404；同用户的别的令牌是 403。
-  没有记录令牌 ID 的任务（`private_data.token_id` 为空）不归属任何令牌。
+- 令牌归属：任务、同步调用与提交意向都只认发起它的令牌。别的用户与不存在统一为 404；同用户的别的令牌是 403。
+  同步调用按它在途预占与消费日志里记下的令牌判定。没有记录令牌 ID 的记录（如任务的 `private_data.token_id` 为空）不归属任何令牌。
 - `require=terminal|settled`：不满足时返回 409，而不是 200 加一个未决状态。不带 `require` 时，已存在的主体恒返回 200。
 - 响应带 `Cache-Control: no-store`。回执响应上的 `X-Oneapi-Request-Id` 是这次回执请求自己的 ID，
   被查询对象的 ID 在响应体的 `subject.request_id`。

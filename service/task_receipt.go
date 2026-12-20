@@ -463,8 +463,10 @@ func imagePipelineSettlement(task *model.Task, now int64) (ReceiptSettlement, st
 // ---------------------------------------------------------------------------
 
 // BuildRequestReceipt builds the receipt of one synchronous call from its
-// in-flight hold and its usage logs. Nothing is written for it.
-func BuildRequestReceipt(requestID string) (*TaskReceipt, string, error) {
+// in-flight hold and its usage logs. Nothing is written for it. The call must
+// belong to the calling token: both the hold and the logs record the user and
+// the token that made the call.
+func BuildRequestReceipt(userID, tokenID int, requestID string) (*TaskReceipt, string, error) {
 	receipt := &TaskReceipt{
 		Object:   "task_receipt",
 		Subject:  ReceiptSubject{Kind: ReceiptSubjectRequest, ID: requestID, RequestID: requestID},
@@ -481,6 +483,20 @@ func BuildRequestReceipt(requestID string) (*TaskReceipt, string, error) {
 	}
 	if hold == nil && len(logs) == 0 {
 		return nil, ReceiptErrRequestNotFound, nil
+	}
+	// 归属按令牌：别的用户的调用与不存在统一为 404，同用户别的令牌是 403。
+	if hold != nil {
+		if code := receiptOwnerCode(userID, tokenID, hold.UserId, hold.TokenId); code != "" {
+			return nil, code, nil
+		}
+	}
+	for _, lg := range logs {
+		if lg == nil {
+			continue
+		}
+		if code := receiptOwnerCode(userID, tokenID, lg.UserId, lg.TokenId); code != "" {
+			return nil, code, nil
+		}
 	}
 	if hold != nil {
 		view := &ReceiptHold{HoldID: hold.HoldID, Quota: hold.Quota, Status: ReceiptHoldActive}
@@ -529,6 +545,19 @@ func BuildRequestReceipt(requestID string) (*TaskReceipt, string, error) {
 	receipt.Entries = buildReceiptEntries(requestID, logs, requestLogStage, &receipt.Warnings)
 	receipt.noteHoldAgainstSettlement()
 	return receipt, "", nil
+}
+
+// receiptOwnerCode answers whether a row that records a user id and a token id
+// belongs to the calling token: "" when it does, the error code when it does
+// not. A row that recorded no token id belongs to no token.
+func receiptOwnerCode(userID, tokenID, ownerUserID, ownerTokenID int) string {
+	if ownerUserID != userID {
+		return ReceiptErrTaskNotFound
+	}
+	if ownerTokenID != tokenID {
+		return ReceiptErrTaskNotOwnedByToken
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@ import (
 //	GET /v1/task-submits/receipt?idempotency_key=…   提交结果未知的提交
 //
 // 都支持 ?require=terminal|settled：不满足时返回 409，而不是 200 加一个未决的状态。
-// 归属按令牌校验：任务与提交意向只认提交它的令牌。
+// 归属按令牌校验：任务、同步调用与提交意向都只认发起它的令牌。
 
 const (
 	receiptRequireTerminal = "terminal"
@@ -95,7 +95,7 @@ func GetRequestReceipt(c *gin.Context) {
 		writeReceiptError(c, service.ReceiptErrInvalidRequest)
 		return
 	}
-	receipt, code, err := service.BuildRequestReceipt(requestID)
+	receipt, code, err := service.BuildRequestReceipt(c.GetInt("id"), c.GetInt("token_id"), requestID)
 	presentReceipt(c, receipt, code, err, require)
 }
 
