@@ -58,7 +58,7 @@ func asMap(t *testing.T, value any) map[string]any {
 
 func TestPluginManifestAndRelayRoutes(t *testing.T) {
 	plugin := loadPlugin(t)
-	assert.Equal(t, "2.1.0", plugin.Meta.Version)
+	assert.Equal(t, "2.2.0", plugin.Meta.Version)
 	assert.Equal(t, "https://apinebula.cc", plugin.Meta.BaseURL)
 	assert.Contains(t, plugin.Meta.AllowedHosts, "apinebula.cc")
 	assert.Contains(t, plugin.Meta.AllowedHosts, "img-api.apinebula.cc")
@@ -95,9 +95,29 @@ func TestOneKilobyteModelUsesAsyncTaskWithAspectSize(t *testing.T) {
 	usage := asMap(t, call(t, plugin, "extractUsage", ctx))
 	assert.Equal(t, int64(1), usage["image_count"])
 	parsed := asMap(t, call(t, plugin, "parseSubmitResponse", ctx, map[string]any{
-		"body": map[string]any{"task_id": "vendor-1", "status": "queued"},
+		"body": map[string]any{
+			"task_id": "vendor-1", "id": "vendor-1", "object": "image.task", "status": "queued",
+			"prompt": "private prompt echo", "created_at": 1, "extra": "raw-upstream-field",
+			"images": []any{"data:image/png;base64,aGVsbG8=", "https://cdn.example/inline.png"},
+			"detail": map[string]any{"response_format": "url", "data": []any{
+				map[string]any{"download_url": "https://cdn.example/1.png", "b64_json": "aGVsbG8="},
+				map[string]any{"download_url": "data:image/png;base64,aGVsbG8="},
+			}},
+		},
 	}))
 	assert.Equal(t, "vendor-1", parsed["taskId"])
+	asyncTaskData := asMap(t, parsed["taskData"])
+	assert.Equal(t, map[string]any{
+		"model":  "gpt-image-2.6",
+		"images": []any{"https://cdn.example/inline.png"},
+		"detail": map[string]any{"data": []any{map[string]any{"download_url": "https://cdn.example/1.png"}}},
+	}, asyncTaskData)
+	encodedTaskData, err := json.Marshal(asyncTaskData)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encodedTaskData), "private prompt echo")
+	assert.NotContains(t, string(encodedTaskData), "data:image")
+	assert.NotContains(t, string(encodedTaskData), "raw-upstream-field")
+	assert.NotContains(t, string(encodedTaskData), "b64_json")
 	assert.Equal(t, "IN_PROGRESS", asMap(t, call(t, plugin, "parseTaskResult", ctx, map[string]any{"status": "running"}))["status"])
 	assert.Equal(t, "SUCCESS", asMap(t, call(t, plugin, "parseTaskResult", ctx, map[string]any{
 		"status": "completed", "detail": map[string]any{"data": []any{map[string]any{"download_url": "https://cdn.example/1.png"}}},
@@ -148,6 +168,13 @@ func TestGeminiNativeSubmitAndImmediateArtifact(t *testing.T) {
 	}
 	parsed := asMap(t, call(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": reply}))
 	assert.Equal(t, "task_public", parsed["taskId"])
+	assert.Equal(t, map[string]any{
+		"storedImage": true, "requestId": "vendor-gemini-1", "model": "gemini-3.1-flash-image",
+	}, asMap(t, parsed["taskData"]))
+	encodedTaskData, err := json.Marshal(parsed["taskData"])
+	require.NoError(t, err)
+	assert.NotContains(t, string(encodedTaskData), "aGVsbG8")
+	assert.NotContains(t, string(encodedTaskData), "a lake")
 	immediate := asMap(t, parsed["immediate"])
 	assert.Equal(t, "SUCCESS", immediate["status"])
 	assert.Equal(t, "data:image/png;base64,aGVsbG8=", immediate["url"])

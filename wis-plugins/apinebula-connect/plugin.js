@@ -6,7 +6,7 @@ export const meta = {
     en: "ApiNebula image generation and editing",
     zh: "ApiNebula 图片生成与编辑",
   },
-  version: "2.1.0",
+  version: "2.2.0",
   author: { name: "Wischoicer" },
   baseUrl: "https://apinebula.cc",
   // Provider channels may fetch models and relay synchronous images from the
@@ -259,6 +259,43 @@ function artifactKey(index) {
   return index === 0 ? "image" : "image-" + (index + 1);
 }
 
+// Task data keeps only the fields polling and artifact retrieval read.
+// Everything else from the upstream response (prompt echoes, inline base64 and
+// data: URLs, status envelopes) stays out of tasks.data.
+const TASK_DATA_URL_LIMIT = 4096;
+const TASK_DATA_SCALAR_LIMIT = 256;
+
+function taskDataURL(value) {
+  const url = trimmed(value);
+  if (!url || url.length > TASK_DATA_URL_LIMIT || /\s/.test(url)) return "";
+  return /^https?:\/\/\S+$/i.test(url) ? url : "";
+}
+
+function taskDataScalar(value) {
+  const text = trimmed(value);
+  return text && text.length <= TASK_DATA_SCALAR_LIMIT ? text : "";
+}
+
+function minimalTaskData(body, fallbackModel) {
+  const source = objectValue(body);
+  const data = {};
+  const model = taskDataScalar(source.model) || taskDataScalar(fallbackModel);
+  if (model) data.model = model;
+  const requestId = taskDataScalar(source.requestId);
+  if (requestId) data.requestId = requestId;
+  if (source.storedImage === true) data.storedImage = true;
+  const images = Array.isArray(source.images)
+    ? source.images.map(taskDataURL).filter(function (url) { return url; })
+    : [];
+  if (images.length) data.images = images;
+  const entries = imageEntries(source).map(function (entry) {
+    const url = taskDataURL(entry.download_url);
+    return url ? { download_url: url } : null;
+  }).filter(function (entry) { return entry; });
+  if (entries.length) data.detail = { data: entries };
+  return data;
+}
+
 export function buildSubmitRequest(ctx) {
   const body = objectValue(ctx.requestBody);
   if (!ctx.model || body.model !== ctx.model) throw new Error("request model does not match the pinned model");
@@ -299,7 +336,7 @@ export function parseSubmitResponse(ctx, response) {
   if (status && !["queued", "waiting", "submitted", "running", "in_progress", "completed", "succeeded"].includes(status)) {
     throw new Error("upstream rejected the submission: " + (trimmed(objectValue(body.error).message) || status));
   }
-  return { taskId: taskID, taskData: body };
+  return { taskId: taskID, taskData: minimalTaskData(body, model) };
 }
 
 export function extractUsage(ctx) {

@@ -936,7 +936,7 @@ func executeTaskSubmissionWith(
 	}
 	// 受限子 Key 的提交额按预扣封顶，任务行记的才是实际留下的预扣额，终态差额以它为基准。
 	task.Quota = service.StrictSettleQuota(relayInfo, result.Quota)
-	task.Data = result.TaskData
+	task.Data = service.ProjectTaskPluginImageData(c.Request.Context(), task, relayInfo.Action, result.TaskData)
 	if len(result.PluginState) > 0 {
 		task.PrivateData.PluginState = result.PluginState
 	}
