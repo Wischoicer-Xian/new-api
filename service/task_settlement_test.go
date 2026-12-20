@@ -2127,7 +2127,7 @@ func TestTrackedTerminalSettlement_FencingAttemptIsReadBackAfterClaim(t *testing
 		const callback = "test:task_terminal_claim_readback_failure"
 		require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
 			if atomic.LoadInt32(&failing) == 1 && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "task_billing_ledgers" {
-				tx.AddError(errors.New("injected ledger read-back failure"))
+				_ = tx.AddError(errors.New("injected ledger read-back failure"))
 			}
 		}))
 		t.Cleanup(func() { _ = model.DB.Callback().Query().Remove(callback) })
