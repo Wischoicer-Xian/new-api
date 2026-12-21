@@ -214,7 +214,9 @@ it('shows credited balance and discounted payment in the QR dialog', () => {
   expect(screen.getByText('充值余额')).toBeVisible()
   expect(screen.getByText('优惠后实付')).toBeVisible()
   expect(screen.getByText('¥45.00')).toBeVisible()
-  expect(screen.getByText('¥50.00')).toBeVisible()
+  // 面值只在「充值余额」出现一次：重复的面值行已按展示稿移除。
+  expect(screen.getAllByText('¥50.00')).toHaveLength(1)
+  expect(screen.queryByText(/^金额/)).toBeNull()
 })
 
 it('shows the actual payment line only for discounted history orders and never a recharge source', async () => {

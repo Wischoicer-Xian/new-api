@@ -34,7 +34,6 @@ import {
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 
 import {
-  formatCentsAsYuan,
   formatCountdown,
   type WischoicerRechargePhase,
   type WischoicerWalletRechargeView,
@@ -145,9 +144,7 @@ export function WischoicerRechargeQrDialog(
         <DialogHeader>
           <DialogTitle>{t('WeChat Recharge')}</DialogTitle>
           <DialogDescription>
-            {props.order
-              ? `${t('Amount')}: ¥${formatCentsAsYuan(props.order.amountCents)}`
-              : t('Scan the QR code with WeChat to pay')}
+            {t('Scan the QR code with WeChat to pay')}
           </DialogDescription>
         </DialogHeader>
 
