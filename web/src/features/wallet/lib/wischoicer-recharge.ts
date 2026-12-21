@@ -362,6 +362,9 @@ export interface WischoicerWalletRechargeView {
   codeUrl?: string
   expireTime?: number
   paidTime?: number
+  /** 订单真实创建时间（Unix 秒，#99）。充值记录一律按它显示创建时间；
+   * 未支付关闭单也有时间，二维码过期时间绝不冒充创建时间。 */
+  createTime?: number
   /** 服务端冻结的权威实付（人民币分）；缺省时按充值金额显示。 */
   payAmountCents?: number
   /** 服务端冻结的折扣基点（10000 = 无折扣）；只供展示，不用于计算实付。 */
@@ -387,6 +390,9 @@ export function toSafeRechargeView(raw: unknown): WischoicerWalletRechargeView {
   }
   if (typeof o.paidTime === 'number') {
     view.paidTime = o.paidTime
+  }
+  if (typeof o.createTime === 'number' && Number.isFinite(o.createTime)) {
+    view.createTime = o.createTime
   }
   // 权威实付与折扣：只投影服务端订单响应里的字段，浏览器绝不自行推算折扣。
   if (typeof o.payAmountCents === 'number' && Number.isFinite(o.payAmountCents)) {
@@ -417,6 +423,7 @@ export const SAFE_RECHARGE_VIEW_KEYS = [
   'codeUrl',
   'expireTime',
   'paidTime',
+  'createTime',
   'payAmountCents',
   'discountBasisPoints',
 ] as const

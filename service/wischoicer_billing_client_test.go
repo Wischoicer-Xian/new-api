@@ -390,3 +390,38 @@ func TestBillingClient_GetRechargePromotion_BillingUnavailable_MapsEnvelope(t *t
 	assert.Equal(t, BillingErrPromotionUnavailable, berr.Code)
 	assert.True(t, berr.Retryable)
 }
+
+// #99：列表契约贯通真实创建时间，游标原样透传；工作台单与 API 单混合解码时
+// createTime 必须落地，而 quota/来源等 billing 即便误返也不会进入结构体。
+func TestBillingClient_ListOrder_DecodesCreateTimeAndPassesCursorVerbatim(t *testing.T) {
+	var seenRawQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"data":{"items":[
+			{"orderNo":"API-1","amountCents":5000,"currency":"CNY","status":"PENDING_PAYMENT","codeUrl":"weixin://x","expireTime":1700000900,"createTime":1700000000},
+			{"orderNo":"WB-1","amountCents":10000,"currency":"CNY","status":"SUCCESS","paidTime":1700000500,"createTime":1700000100,"quota":123},
+			{"orderNo":"WB-2","amountCents":5000,"currency":"CNY","status":"CLOSED","createTime":1700000200,"source":"workbench"}
+		],"nextCursor":"WB-2"}}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL, "token-A")
+	// 游标含需转义字符也必须原样透传（billing 按订单号精确匹配）。
+	cursor := "01JG/+= &x"
+	result, err := c.ListRechargeOrders(context.Background(), 42, cursor, 3)
+	require.NoError(t, err)
+	require.Len(t, result.Items, 3)
+	assert.Equal(t, "WB-2", result.NextCursor)
+	assert.Equal(t, int64(1700000000), result.Items[0].CreateTime)
+	assert.Equal(t, int64(1700000100), result.Items[1].CreateTime)
+	assert.Equal(t, int64(1700000200), result.Items[2].CreateTime)
+	assert.Equal(t, int64(1700000500), result.Items[1].PaidTime)
+	assert.Equal(t, "", result.Items[1].CodeURL, "workbench order carries no QR in API history")
+	assert.Contains(t, seenRawQuery, "cursor=01JG%2F%2B%3D+%26x")
+	assert.Contains(t, seenRawQuery, "limit=3")
+	b, err := json.Marshal(result.Items[2])
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), "source")
+	assert.NotContains(t, string(b), "quota")
+}

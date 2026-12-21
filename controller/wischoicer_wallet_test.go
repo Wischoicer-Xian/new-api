@@ -32,6 +32,7 @@ type mockBillingClient struct {
 	lastGetUser    int
 	lastListUser   int
 	lastListLimit  int
+	lastListCursor string
 	promotionCalls int
 	order          *service.BillingRechargeOrder
 	listResult     *service.BillingListResult
@@ -52,6 +53,7 @@ func (m *mockBillingClient) GetRechargeOrder(ctx context.Context, orderNo string
 func (m *mockBillingClient) ListRechargeOrders(ctx context.Context, newApiUserID int, cursor string, limit int) (*service.BillingListResult, error) {
 	m.lastListUser = newApiUserID
 	m.lastListLimit = limit
+	m.lastListCursor = cursor
 	return m.listResult, m.err
 }
 func (m *mockBillingClient) GetRechargePromotion(ctx context.Context) (*service.BillingRechargePromotion, error) {
@@ -298,6 +300,8 @@ func TestWalletList_PassesOwnerAndLimit(t *testing.T) {
 	require.Equal(t, 200, w.Code, w.Body.String())
 	assert.Equal(t, 42, mock.lastListUser)
 	assert.Equal(t, 5, mock.lastListLimit)
+	// #99：游标原样透传给 billing（按订单号精确匹配，不被 façade 改写或解码）。
+	assert.Equal(t, "abc", mock.lastListCursor)
 
 	var resp struct {
 		Data struct {
@@ -1096,4 +1100,67 @@ func TestGetTokenInFlight_ReturnsOnlyOwnActiveHolds(t *testing.T) {
 	}
 	w = callWalletMachine(t, walletMachineCaller{}, "GET", "/api/token/1/in-flight", "", GetTokenInFlight)
 	assert.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
+}
+
+// #99：充值记录跨产品只读互通。façade 把 billing 的真实 createTime 投影给浏览器，
+// 工作台完成的充值与未支付关闭单都有时间；混合列表不标来源、不带 quota/内部字段，
+// 另一产品发起的在途单没有可续付二维码，本端在途单保留 codeUrl/expireTime 续付能力。
+func TestWalletList_MixedLinksProjectCreateTimeNoSourceNoCrossQR(t *testing.T) {
+	mock := &mockBillingClient{listResult: &service.BillingListResult{
+		Items: []service.BillingRechargeOrder{
+			// 本端（API 平台）在途单：保留二维码续付。
+			{OrderNo: "API-PEND", AmountCents: 5000, Currency: "CNY", Status: "PENDING_PAYMENT", CodeURL: "weixin://live", ExpireTime: 1700000900, CreateTime: 1700000000, PayAmountCents: 4500, DiscountBasisPoints: 9000},
+			// 工作台完成的充值（已支付）：有真实创建/支付时间，无二维码。
+			{OrderNo: "WB-PAID", AmountCents: 10000, Currency: "CNY", Status: "SUCCESS", PaidTime: 1700000500, CreateTime: 1700000100},
+			// 未支付关闭单：没有 paidTime/expireTime，仍必须有真实创建时间。
+			{OrderNo: "WB-CLOSED", AmountCents: 5000, Currency: "CNY", Status: "CLOSED", CreateTime: 1700000200},
+		},
+		NextCursor: "WB-CLOSED",
+	}}
+	injectMockBillingClient(t, mock)
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("id", 42)
+	c.Request = httptest.NewRequest("GET", "/api/wallet/recharges?cursor=01JG%2F%3D&limit=20", nil)
+	ListWischoicerWalletRecharges(c)
+
+	require.Equal(t, 200, w.Code, w.Body.String())
+	assert.Equal(t, "01JG/=", mock.lastListCursor, "cursor must reach billing verbatim")
+	assert.Equal(t, 20, mock.lastListLimit)
+
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items      []map[string]any `json:"items"`
+			NextCursor string           `json:"nextCursor"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Data.Items, 3)
+	assert.Equal(t, "WB-CLOSED", resp.Data.NextCursor)
+	byNo := map[string]map[string]any{}
+	for _, it := range resp.Data.Items {
+		byNo[it["orderNo"].(string)] = it
+	}
+	assert.Equal(t, float64(1700000000), byNo["API-PEND"]["createTime"])
+	assert.Equal(t, "weixin://live", byNo["API-PEND"]["codeUrl"])
+	assert.Equal(t, float64(1700000100), byNo["WB-PAID"]["createTime"])
+	assert.Equal(t, float64(1700000500), byNo["WB-PAID"]["paidTime"])
+	assert.Equal(t, float64(1700000200), byNo["WB-CLOSED"]["createTime"])
+	for no, it := range byNo {
+		if no != "API-PEND" {
+			assert.Nil(t, it["codeUrl"], "%s must not carry a resumable QR in API history", no)
+			assert.Nil(t, it["expireTime"], "%s must not carry a QR window in API history", no)
+		}
+		for _, unsafe := range []string{"quota", "source", "userId", "newApiUserId", "user_id", "serviceName", "token", "paymentStatus", "creditStatus"} {
+			assert.NotContains(t, it, unsafe, "%s leaked %q", no, unsafe)
+		}
+	}
+	lower := strings.ToLower(w.Body.String())
+	for _, unsafe := range []string{"quota", "source", "来源", "newapiuserid", "servicetoken", "paymentstatus"} {
+		assert.NotContains(t, lower, unsafe)
+	}
+	assert.Equal(t, float64(4500), byNo["API-PEND"]["payAmountCents"])
 }

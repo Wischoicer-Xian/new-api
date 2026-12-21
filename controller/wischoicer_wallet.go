@@ -68,6 +68,10 @@ type walletRechargeView struct {
 	// PaidTime 是订单支付时间（Unix 秒），billing 已支付订单才带；契约 §1 允许的安全
 	// 字段，供钱包前端展示「支付时间」。未支付为 0，omitempty 自动省略。
 	PaidTime int64 `json:"paidTime,omitempty"`
+	// CreateTime 是订单真实创建时间（Unix 秒，#99）：充值记录（含工作台完成的充值）
+	// 一律有真实时间，未支付关闭单不再因为没有 paidTime/expireTime 而无时间可显示；
+	// 过期时间绝不冒充创建时间。不含来源、quota 或内部字段。
+	CreateTime int64 `json:"createTime,omitempty"`
 	// PayAmountCents / DiscountBasisPoints 是含活动的实付金额与折扣基点，仍是人民币口径。
 	PayAmountCents      uint64 `json:"payAmountCents,omitempty"`
 	DiscountBasisPoints uint32 `json:"discountBasisPoints,omitempty"`
@@ -85,6 +89,7 @@ func projectWalletRechargeView(o *service.BillingRechargeOrder) walletRechargeVi
 		CodeURL:             o.CodeURL,
 		ExpireTime:          o.ExpireTime,
 		PaidTime:            o.PaidTime,
+		CreateTime:          o.CreateTime,
 		PayAmountCents:      o.PayAmountCents,
 		DiscountBasisPoints: o.DiscountBasisPoints,
 	}

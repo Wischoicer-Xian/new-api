@@ -395,6 +395,28 @@ describe('wischoicer recharge — no-leak projection', () => {
     ).toBe(1_700_000_200)
   })
 
+  it('projects createTime (#99) so every history row has a real creation time', () => {
+    const closed = toSafeRechargeView({
+      orderNo: 'WB-CLOSED',
+      amountCents: 5000,
+      currency: 'CNY',
+      status: 'CLOSED',
+      createTime: 1_700_000_200,
+      source: 'workbench',
+      quota: 1,
+    })
+    expect(closed.createTime).toBe(1_700_000_200)
+    expect(closed).not.toHaveProperty('source')
+    expect(closed).not.toHaveProperty('quota')
+    // Non-finite / non-number values are dropped rather than leaking NaN.
+    expect(
+      toSafeRechargeView({ orderNo: 'X', createTime: 'nope' }).createTime
+    ).toBeUndefined()
+    expect(
+      toSafeRechargeView({ orderNo: 'Y', createTime: Number.NaN }).createTime
+    ).toBeUndefined()
+  })
+
   it('toSafeRechargeList projects every item and strips internals on the list path', () => {
     const items = toSafeRechargeList([
       {
@@ -420,6 +442,17 @@ describe('wischoicer recharge — no-leak projection', () => {
     expect(items[0]).not.toHaveProperty('quota')
     expect(items[0]).not.toHaveProperty('token')
     expect(items[1]).not.toHaveProperty('internalTrace')
+    // Mixed workbench + API orders (#99): createTime survives, source never does.
+    const mixed = toSafeRechargeList([
+      { orderNo: 'W', amountCents: 1, status: 'SUCCESS', createTime: 10, paidTime: 11, source: 'workbench' },
+      { orderNo: 'A', amountCents: 1, status: 'PENDING_PAYMENT', createTime: 12, codeUrl: 'weixin://x' },
+    ])
+    expect(mixed.map((m) => m.createTime)).toEqual([10, 12])
+    for (const m of mixed) {
+      expect(m).not.toHaveProperty('source')
+      const allowed = new Set<string>(SAFE_RECHARGE_VIEW_KEYS)
+      for (const key of Object.keys(m)) expect(allowed.has(key)).toBe(true)
+    }
     // Non-array inputs collapse to an empty list, never throw.
     expect(toSafeRechargeList(null)).toEqual([])
     expect(toSafeRechargeList('nope')).toEqual([])
