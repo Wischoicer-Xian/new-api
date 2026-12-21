@@ -71,10 +71,6 @@ type walletRechargeView struct {
 	// PayAmountCents / DiscountBasisPoints 是含活动的实付金额与折扣基点，仍是人民币口径。
 	PayAmountCents      uint64 `json:"payAmountCents,omitempty"`
 	DiscountBasisPoints uint32 `json:"discountBasisPoints,omitempty"`
-	// PromotionName / PromotionEndAt 是下单时冻结的活动名与截止时间（Unix 秒），
-	// 只作只读投影：历史记录据此标出当时下单口径，不改既有字段语义。
-	PromotionName  string `json:"promotionName,omitempty"`
-	PromotionEndAt int64  `json:"promotionEndAt,omitempty"`
 }
 
 func projectWalletRechargeView(o *service.BillingRechargeOrder) walletRechargeView {
