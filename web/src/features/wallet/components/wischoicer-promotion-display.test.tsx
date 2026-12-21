@@ -79,6 +79,7 @@ const hookState = {
   creating: false,
   error: null as string | null,
   promotion: null as Record<string, unknown> | null,
+  promotionLoading: false,
   promotionUnavailable: false,
   createOrder: vi.fn(async () => false),
   reset: vi.fn(),
@@ -96,6 +97,7 @@ beforeEach(() => {
   hookState.creating = false
   hookState.error = null
   hookState.promotion = null
+  hookState.promotionLoading = false
   hookState.promotionUnavailable = false
   hookState.createOrder = vi.fn(async () => false)
   vi.spyOn(api, 'get').mockResolvedValue({
@@ -177,6 +179,24 @@ it('shows price unavailable and disables ordering without creating an order', as
     tier.click()
   })
   expect(hookState.createOrder).not.toHaveBeenCalled()
+})
+
+it('keeps ordering disabled while the promotion config is in flight, then orderable on a full-price config', async () => {
+  hookState.promotionLoading = true
+  const first = renderWithI18n(<WischoicerRechargeCard onRechargeSuccess={vi.fn()} />)
+  const tier = screen.getByRole('button', { name: '¥50' })
+  expect(tier).toBeDisabled()
+  await act(async () => {
+    tier.click()
+  })
+  expect(hookState.createOrder).not.toHaveBeenCalled()
+  first.unmount()
+
+  // Config lands with no active campaign: ordering must be available again.
+  hookState.promotionLoading = false
+  hookState.promotion = { currency: 'CNY', discountBasisPoints: 10000, active: false }
+  renderWithI18n(<WischoicerRechargeCard onRechargeSuccess={vi.fn()} />)
+  expect(screen.getByRole('button', { name: '¥50' })).toBeEnabled()
 })
 
 it('shows credited balance and discounted payment in the QR dialog', () => {

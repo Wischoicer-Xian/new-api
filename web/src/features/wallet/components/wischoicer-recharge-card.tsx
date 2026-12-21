@@ -71,7 +71,8 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
   const amountLines = recharge.order
     ? getWischoicerRechargeAmountLines(recharge.order)
     : null
-  const orderingDisabled = recharge.creating || recharge.promotionUnavailable
+  const orderingDisabled =
+    recharge.creating || recharge.promotionUnavailable || recharge.promotionLoading
   const hasActiveOrder =
     !!recharge.order && !isWischoicerRechargeTerminal(recharge.phase)
   const status = recharge.order

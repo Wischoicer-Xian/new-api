@@ -132,6 +132,12 @@ describe('useWischoicerRecharge — idempotency wiring', () => {
       useWischoicerRecharge(onSuccess)
     )
 
+    // The promotion-config probe must settle before ordering is unblocked
+    // (fail-closed #98); these tests exercise the idempotency wiring below it.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
     let ok = true
     await act(async () => {
       ok = await result.current.createOrder(5000)
@@ -155,16 +161,6 @@ describe('useWischoicerRecharge — idempotency wiring', () => {
 
   it('fires onRechargeSuccess exactly once when a create/retry returns an immediate SUCCESS', async () => {
     const now = Math.floor(Date.now() / 1000)
-    // A prior create dropped (no orderNo); retrying with the same id gets back an
-    // order that has already been paid/credited.
-    globalThis.localStorage.setItem(
-      PENDING_KEY,
-      JSON.stringify({
-        clientRequestId: 'rc-immediate',
-        amountCents: 5000,
-        uid: 'U1',
-      })
-    )
     api.available.mockResolvedValue(true)
     api.create.mockResolvedValue({
       success: true,
@@ -180,6 +176,22 @@ describe('useWischoicerRecharge — idempotency wiring', () => {
     const onSuccess = mock()
     const { result, unmount } = renderHook(() =>
       useWischoicerRecharge(onSuccess)
+    )
+
+    // Let the promotion-config probe settle first, then seed the dropped-create
+    // intent (no orderNo). Seeding after mount keeps the mount-recovery path out
+    // of the way so this test exercises the explicit retry (createOrder) path:
+    // retrying with the same id gets back an order that is already paid/credited.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    globalThis.localStorage.setItem(
+      PENDING_KEY,
+      JSON.stringify({
+        clientRequestId: 'rc-immediate',
+        amountCents: 5000,
+        uid: 'U1',
+      })
     )
 
     let ok = false
@@ -316,6 +328,60 @@ describe('useWischoicerRecharge — promotion config fail-closed (#98)', () => {
     // 权威实付字段随订单投影进 state；hook 不自行推算折扣。
     expect(result.current.order?.payAmountCents).toBe(5000)
     expect(result.current.order?.discountBasisPoints).toBe(10000)
+    unmount()
+  })
+})
+
+describe('useWischoicerRecharge — promotion config in flight (#98 O1)', () => {
+  it('blocks createOrder while the config is in flight and unblocks once it lands at full price', async () => {
+    let resolvePromotion!: (value: unknown) => void
+    api.available.mockResolvedValue(true)
+    api.promotion.mockImplementation(
+      () => new Promise((resolve) => { resolvePromotion = resolve })
+    )
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(result.current.promotionLoading).toBe(true)
+    expect(result.current.promotionUnavailable).toBe(false)
+
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.create).not.toHaveBeenCalled()
+    expect(readPending()).toBeNull()
+
+    await act(async () => {
+      resolvePromotion({
+        success: true,
+        data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(result.current.promotionLoading).toBe(false)
+    expect(result.current.promotionUnavailable).toBe(false)
+
+    // 无活动配置正常返回（active=false）时必须恢复可下单。
+    api.create.mockResolvedValue({
+      success: true,
+      data: {
+        orderNo: 'ORD-LOAD',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        payAmountCents: 5000,
+        discountBasisPoints: 10000,
+      },
+    })
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(true)
+    expect(api.create).toHaveBeenCalledTimes(1)
     unmount()
   })
 })

@@ -63,9 +63,12 @@ export interface UseWischoicerRechargeResult {
   creating: boolean
   /** Safe, user-facing error message (never an internal code). */
   error: string | null
-  /** Read-only promotion config; null while probing, false-ish unavailable
-   * state is represented by `promotionUnavailable`. */
+  /** Read-only promotion config; null while probing or when unavailable
+   * (availability gated by `promotionUnavailable`). */
   promotion: WischoicerRechargePromotion | null
+  /** True while the promotion config request is still in flight: the price is
+   * not yet confirmed, so ordering stays disabled (fail-closed). */
+  promotionLoading: boolean
   /** True when the promotion config could not be read: ordering is disabled. */
   promotionUnavailable: boolean
   /** Create an order for a tier (amountCents). Returns true on success. */
@@ -103,6 +106,9 @@ export function useWischoicerRecharge(
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [promotion, setPromotion] = useState<WischoicerRechargePromotion | null>(null)
+  // Start as loading: until the config lands, the price is unconfirmed and no
+  // order may be created (#98 acceptance ④).
+  const [promotionLoading, setPromotionLoading] = useState(true)
   const [promotionUnavailable, setPromotionUnavailable] = useState(false)
 
   // Latest order without re-subscribing the polling effect on every poll tick.
@@ -196,13 +202,17 @@ export function useWischoicerRecharge(
       try {
         const res = await getWischoicerRechargePromotion()
         if (cancelled || !mountedRef.current) return
+        setPromotionLoading(false)
         if (res?.success && res.data) {
           setPromotion(toSafePromotion(res.data))
         } else {
           setPromotionUnavailable(true)
         }
       } catch {
-        if (!cancelled && mountedRef.current) setPromotionUnavailable(true)
+        if (!cancelled && mountedRef.current) {
+          setPromotionLoading(false)
+          setPromotionUnavailable(true)
+        }
       }
 
       if (!pending) return
@@ -295,6 +305,11 @@ export function useWischoicerRecharge(
         toast.error(msg)
         return false
       }
+      // Still in flight: the price is not confirmed yet, so silently refuse
+      // (the disabled tier buttons make this a backstop for direct calls).
+      if (promotionLoading) {
+        return false
+      }
 
       // UI guard only — the server still authoritatively enforces the tiers.
       if (!isWischoicerRechargeTier(amountCents)) {
@@ -379,7 +394,7 @@ export function useWischoicerRecharge(
         if (mountedRef.current) setCreating(false)
       }
     },
-    [applyOrder, handleTerminalPhase, promotionUnavailable, tickCountdown]
+    [applyOrder, handleTerminalPhase, promotionLoading, promotionUnavailable, tickCountdown]
   )
 
   const reset = useCallback(() => {
@@ -405,6 +420,7 @@ export function useWischoicerRecharge(
     creating,
     error,
     promotion,
+    promotionLoading,
     promotionUnavailable,
     createOrder,
     reset,
