@@ -46,11 +46,11 @@
 | `relay/relay_task.go:780-802`（`TaskModel2Dto`） | 读 | `TaskDto.Data`：视频取件 `relay/relay_task.go:633-636` 与任务列表 `controller/task.go:479`；列表查询本身省略 `data` 列（`model/task.go:425,470`） |
 | `controller/relay.go:671` | 读 | 幂等重放把已落库的 `task.Data` 作为 `TaskData` 返回 |
 | `controller/task.go:128` | 读 | 仅 Suno 的旧音频片段 |
-| `service/image_task_processor_steps.go:63`、`model/image_task_processor_state.go:286-298` | 读 | 管线 I（图片任务处理器）用 `data` 重建上游请求，**不投影** |
+| `service/image_task_processor_steps.go:63`、`model/image_task_processor_state.go:286-298` | 读 | 管线 I（图片任务处理器）用 `data` 重建上游请求，**不投影**；其创建路径把客户端 RawBody 存 `tasks.data`（见 §2.3，不在本投影范围） |
 
 ### 2.3 `data.images` 内联图片的来源
 
-- new-api 核心没有生产代码往 `tasks.data` 写 `images` 字段。基线 `56964c143` 上 `git grep -n '"images"' 56964c143 -- '*.go' | grep -v _test` 命中的 8 处都是请求 DTO、字段白名单、表单解析或上游请求拼装（`dto/image_task.go:67`、`dto/image_task_edit.go:27,40`、`relay/channel/openai/helper.go:37`、`relay/common/relay_utils.go:182,276`、`service/image_adapter_apinebula.go:288`、`service/image_provider_core.go:169`），没有一处写 `tasks.data`；写 `tasks.data` 的只有 §2.2 的四个写入点。它来自**插件历史版本**：v1.3.0（commit `171761d9f`，`plugins/tasks/apinebula-connect/plugin.js:223-224`）的同步对话图片分支返回 `taskData: { images: images }`，元素是 `data:` URL；v1.4.0（commit `331802eeb:238`）改成最小对象 `{storedImage, requestId, model}`，但保留了 `data.images` 的读取以兼容旧行。
+- 走任务插件管线的 `tasks.data` 写入点没有生产代码写 `images` 字段：基线 `56964c143` 上 `git grep -n '"images"' 56964c143 -- '*.go' | grep -v _test` 命中的 8 处都是请求 DTO、字段白名单、表单解析或上游请求拼装（`dto/image_task.go:67`、`dto/image_task_edit.go:27,40`、`relay/channel/openai/helper.go:37`、`relay/common/relay_utils.go:182,276`、`service/image_adapter_apinebula.go:288`、`service/image_provider_core.go:169`），没有一处写 `tasks.data`；走任务插件管线的提交/轮询写入点只有 §2.2 的四个。另有管线 I（`wis_image`）的创建路径把客户端请求体原样存进 `tasks.data`：`controller/image_task.go:86-97` 读 `RawBody` → `service/image_task_create_orchestration.go:124` 存 `RequestData` → `model/image_task_billing_aggregate.go:197-208` 建 Task 落库；edit 请求体可含 `images[].image_url`（仅绝对 https URL，见 `dto/image_task.go:309-328`，不是内联 data URL）。该路径不在本投影范围，由管线 I 自身链路处理。apinebula-connect 数据里的 `data.images` 来自**插件历史版本**：v1.3.0（commit `171761d9f`，`plugins/tasks/apinebula-connect/plugin.js:223-224`）的同步对话图片分支返回 `taskData: { images: images }`，元素是 `data:` URL；v1.4.0（commit `331802eeb:238`）改成最小对象 `{storedImage, requestId, model}`，但保留了 `data.images` 的读取以兼容旧行。
 - 测试环境那 1 行（`data.images` 单元素、581,239 字符的 `data:` URL，且没有 `model` 键）与 v1.3.0 的形态一致，是旧版本插件留下的终态任务，不是现行代码写入。
 - `private_data.result_url` 的 581,237 字符同源：v1.3.0 时期提交阶段直接把 `immediate.url`（`data:` URL）写进 `ResultURL`；`331802eeb` 之后同步图片先经 `service.PrepareInlineImage` 落 `task_artifact_blobs`，`ResultURL` 改为代理地址（`controller/relay.go:974-985`），且同步图片模型在产物存储未开启时直接拒单（`relay/channel/task/jsplugin/adaptor.go:540,1531`）。**新任务不会再产生内联副本。**
 
@@ -73,7 +73,7 @@
 
 | 字段 | 来源 | 保留条件 | 读取方 |
 |---|---|---|---|
-| `detail.data[].download_url` | 上游轮询响应 | 绝对 `http(s)` URL（scheme 仅 `http`/`https`，host 非空），≤ 4096 字节，无空白/控制字符，可被 URL 解析 | 插件 `listArtifacts` / `buildContentRequest`（必需） |
+| `detail.data[].download_url` | 上游轮询响应 | 绝对 `http(s)` URL（scheme 仅 `http`/`https`，host 非空），≤ 4096 字节，去除首尾空白后无内部控制/空白字符，可被 URL 解析 | 插件 `listArtifacts` / `buildContentRequest`（必需） |
 | `images[]` | 上游响应 | 同上；`data:` URL、base64、非字符串丢弃 | 插件内联产物读取（旧形态兼容） |
 | `storedImage` | 同步分支 | 仅 `true` | 插件同步产物标记（必需） |
 | `requestId` | 同步分支 | 字符串，≤ 256 字节 | 现有同步最小对象保持不变；核心与插件都不读，待后续收缩 |
@@ -87,10 +87,10 @@
 - **写入点**：提交落库 `controller/relay.go:939`；批量轮询 `service/task_polling.go:535-536`；单任务轮询 `:761` 与 `:776`。插件执行快照只由任务插件提交写入，管线 I（`wis_image`）和旧视频/音频任务不受影响。
 - **只保留白名单字段**：先按第 3 节重建一个新对象，而不是在原响应上做删除，所以未知键不会残留。
 - **URL 过滤与丢弃原因**：`detail.data[]` 与 `images[]` 的每个条目都按第 3 节规则校验。以下形态会被丢弃，且该条不会产生产物：
-  - 缺少 `download_url`、值为非字符串，或不符合 URL 规则（非绝对地址、scheme 不是 `http`/`https`、host 为空、含空白或控制字符、无法解析），记为 `invalid_url`；
+  - 缺少 `download_url`、值为非字符串，或不符合 URL 规则（非绝对地址、scheme 不是 `http`/`https`、host 为空、去除首尾空白后仍含空白或控制字符、无法解析），记为 `invalid_url`；
   - URL 超过 4096 字节，记为 `overlong_url`；
   - 通过校验但超出大小预算，或在编码后截断时被丢弃，记为 `oversize`。
-  过滤比宿主无凭据下载校验更严（例如含原始空格的 `download_url` 合并前可取，合并后被丢弃）。任务仍按上游结果成功，只是该条没有产物；插件侧 `minimalTaskData` 使用同样的严格白名单过滤提交响应里的 URL，但插件运行环境没有日志接口，服务端兜底投影的 Warn 覆盖轮询写入。每次有丢弃时记一条固定结构的 Warn，不记录任何 URL 原文：`task <id> image task data dropped entries: detail_invalid_url=<n> detail_overlong_url=<n> detail_oversize=<n> images_invalid_url=<n> images_overlong_url=<n> images_oversize=<n> original_bytes=<n> kept_bytes=<n>`。
+  过滤比宿主无凭据下载校验更严（例如含原始空格的 `download_url` 合并前可取，合并后被丢弃）。任务仍按上游结果成功，只是该条没有产物；插件侧 `minimalTaskData` 用同类白名单规则（JS 正则与 UTF-16 码元长度口径，比核心略宽：`http:///path` 这类 host 为空的地址能过插件正则但被核心丢弃）过滤提交响应里的 URL；插件没有可产出 Warn 级的日志接口（`console` 仅 debug 级，见 `pluginkit/engine.go` 的 console 桥接），提交写入点由核心投影兜底，服务端 Warn 覆盖轮询写入。每次有丢弃时记一条固定结构的 Warn，不记录任何 URL 原文：`task <id> image task data dropped entries: detail_invalid_url=<n> detail_overlong_url=<n> detail_oversize=<n> images_invalid_url=<n> images_overlong_url=<n> images_oversize=<n> original_bytes=<n> kept_bytes=<n>`。
 - **大小上限**：投影后的 JSON 不超过 64 KiB（Go 侧编码口径；MySQL JSON 列回读会重排键并加空格，文本可能略大于 64 KiB，语义不变）。超限时丢弃尾部条目：先保证 `detail.data`（异步产物）的前缀，再截 `images`，单个条目仍超限时保留能放下的前缀；截断同样计入上面的 `detail_oversize` / `images_oversize` 并记同一条 Warn。无丢弃时不记 Warn，只记 Debug。
 - **异常输入**：不是 JSON 对象（含数组、裸字符串、解析失败）时存 `{}` 并记 Warn（`task <id> image task data is not a JSON object; dropped <n> bytes`）；`null` 与空值原样保留。投影函数不返回错误，任务状态与结算不受影响。
 - **未投影的读取路径**：`BuildTaskPluginView`、`taskArtifactContext`、`queryContext`、任务上报等读路径不改，存量形状的数据照常可读。
