@@ -230,6 +230,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/wallet/recharges":                accessTokenScopeRule("wallet:write"),
 	"GET /api/wallet/recharges":                 accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/config":          accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharges/promotion":       accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/solvency":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo/credit": accessTokenScopeRule("wallet:read"),

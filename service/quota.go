@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -525,6 +526,31 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 	return result, nil
 }
 
+// quotaNotifyTasks makes the fire-and-forget quota reminder notifications
+// awaitable. Those tasks read process-wide state (model.DB,
+// common.RedisEnabled, common.BatchUpdateEnabled) that tests swap and restore
+// in t.Cleanup; a cleanup that restores it must drain them first through
+// WaitQuotaNotifyTasks, otherwise the race detector flags the async reads
+// against its writes (go test -race ./controller). The pinned gopool (v0.1.3)
+// has no TaskGroup, so this is the same Add/Go/Done shape on a WaitGroup.
+var quotaNotifyTasks sync.WaitGroup
+
+// goQuotaNotify schedules a fire-and-forget notification on the global gopool
+// and makes it awaitable through WaitQuotaNotifyTasks.
+func goQuotaNotify(f func()) {
+	quotaNotifyTasks.Add(1)
+	gopool.Go(func() {
+		defer quotaNotifyTasks.Done()
+		f()
+	})
+}
+
+// WaitQuotaNotifyTasks blocks until every in-flight quota / subscription
+// reminder notification has finished.
+func WaitQuotaNotifyTasks() {
+	quotaNotifyTasks.Wait()
+}
+
 func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 	if relayInfo == nil {
 		return
@@ -534,7 +560,7 @@ func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 	if !on {
 		return
 	}
-	gopool.Go(func() {
+	goQuotaNotify(func() {
 		balanceAfter, due := walletQuotaReminderDue(relayInfo.UserId, threshold)
 		if !due {
 			return
@@ -555,7 +581,7 @@ func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo) {
 }
 
 func checkAndSendSubscriptionQuotaNotify(relayInfo *relaycommon.RelayInfo) {
-	gopool.Go(func() {
+	goQuotaNotify(func() {
 		if relayInfo == nil {
 			return
 		}

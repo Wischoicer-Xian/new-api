@@ -7872,11 +7872,19 @@
     "History": "History",
     "Payment time": "Payment time",
     "Valid until": "Valid until",
-    "By clicking sign in, you agree to our": "En cliquant sur se connecter, vous acceptez nos",
-    "By creating an account, you agree to our": "En créant un compte, vous acceptez nos",
     "Plugin routes": "Routes du plugin",
     "{{on}} of {{total}} on": "{{on}} sur {{total}} activées",
     "List available models": "Lister les modèles disponibles",
-    "Read upstream resource": "Lire une ressource en amont"
+    "Read upstream resource": "Lire une ressource en amont",
+    "Promotion": "Promotion",
+    "Recharge promotion": "Recharge promotion",
+    "Promotion ends at {{time}}": "Promotion ends at {{time}}",
+    "Credited balance is never discounted": "Credited balance is never discounted",
+    "Credited balance": "Credited balance",
+    "WeChat payment": "WeChat payment",
+    "Discounted WeChat payment": "Discounted WeChat payment",
+    "You save this time": "You save this time",
+    "Actual payment": "Actual payment",
+    "Price unavailable, please try again later": "Price unavailable, please try again later"
   }
 }

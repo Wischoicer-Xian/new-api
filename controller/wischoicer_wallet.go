@@ -212,6 +212,54 @@ func ListWischoicerWalletRecharges(c *gin.Context) {
 	})
 }
 
+// walletPromotionView 是只读活动配置的安全投影：活动名、折扣基点、起止时间
+// 与人民币口径。10000 基点 = 无活动；active=false 时前端不显示优惠区块。
+// 绝不暴露 quota、内部状态码、服务名或 token。
+type walletPromotionView struct {
+	Currency            string `json:"currency"`
+	CampaignName        string `json:"campaignName,omitempty"`
+	DiscountBasisPoints uint32 `json:"discountBasisPoints"`
+	StartAt             int64  `json:"startAt,omitempty"`
+	EndAt               int64  `json:"endAt,omitempty"`
+	Active              bool   `json:"active"`
+}
+
+// GetWischoicerWalletRechargePromotion — GET /api/wallet/recharges/promotion
+//
+// 只读活动配置透出。用户身份只来自 UserAuth 上下文（numeric id 由中间件保证）；
+// billing 不可达、Token A 失败或配置读取失败时 fail-closed：返回「价格暂不可用，
+// 请稍后再试」，绝不返回默认折扣或 0 折扣。
+func GetWischoicerWalletRechargePromotion(c *gin.Context) {
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	promotion, err := getWischoicerBillingClient().GetRechargePromotion(c.Request.Context())
+	if err != nil {
+		// 统一的 billing 错误映射不透传内部 code；活动配置类故障统一升级为
+		// 「价格不可用」语义，前端据此禁用下单、绝不按错误价格收款。
+		common.SysError("wischoicer wallet promotion unavailable: user=" + strconv.Itoa(userID))
+		walletErrorResponse(c, http.StatusServiceUnavailable, "价格暂不可用，请稍后再试")
+		return
+	}
+	if promotion == nil {
+		walletErrorResponse(c, http.StatusServiceUnavailable, "价格暂不可用，请稍后再试")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": walletPromotionView{
+			Currency:            "CNY",
+			CampaignName:        promotion.CampaignName,
+			DiscountBasisPoints: promotion.DiscountBasisPoints,
+			StartAt:             promotion.StartAt,
+			EndAt:               promotion.EndAt,
+			Active:              promotion.Active,
+		},
+	})
+}
+
 // ---------------------------------------------------------------------------
 // 机器调用方端点（Scoped PAT）：返回 quota，浏览器会话一律 403
 // ---------------------------------------------------------------------------

@@ -34,12 +34,14 @@ import {
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 
 import {
-  formatCentsAsYuan,
   formatCountdown,
   type WischoicerRechargePhase,
   type WischoicerWalletRechargeView,
 } from '../../lib/wischoicer-recharge'
-import { getWischoicerPhaseStatus } from '../../lib/wischoicer-recharge-ui'
+import {
+  getWischoicerPhaseStatus,
+  getWischoicerRechargeAmountLines,
+} from '../../lib/wischoicer-recharge-ui'
 
 interface WischoicerRechargeQrDialogProps {
   open: boolean
@@ -62,6 +64,9 @@ export function WischoicerRechargeQrDialog(
   const awaitingPayment =
     props.phase === 'pending_payment' || props.phase === 'unknown'
   const showQr = awaitingPayment && !!props.order?.codeUrl && !props.expired
+  const amountLines = props.order
+    ? getWischoicerRechargeAmountLines(props.order)
+    : null
 
   const renderStatusBody = (): ReactNode => {
     if (showQr && props.order?.codeUrl) {
@@ -139,11 +144,32 @@ export function WischoicerRechargeQrDialog(
         <DialogHeader>
           <DialogTitle>{t('WeChat Recharge')}</DialogTitle>
           <DialogDescription>
-            {props.order
-              ? `${t('Amount')}: ¥${formatCentsAsYuan(props.order.amountCents)}`
-              : t('Scan the QR code with WeChat to pay')}
+            {t('Scan the QR code with WeChat to pay')}
           </DialogDescription>
         </DialogHeader>
+
+        {amountLines ? (
+          <div className='bg-muted/50 flex flex-col gap-1 rounded-lg px-3 py-2'>
+            <div className='flex items-center justify-between text-sm'>
+              <span className='text-muted-foreground'>
+                {t('Credited balance')}
+              </span>
+              <span className='font-semibold tabular-nums'>
+                ¥{amountLines.balanceYuan}
+              </span>
+            </div>
+            <div className='flex items-center justify-between text-sm'>
+              <span className='text-muted-foreground'>
+                {amountLines.hasSavings
+                  ? t('Discounted WeChat payment')
+                  : t('WeChat payment')}
+              </span>
+              <span className='font-semibold tabular-nums'>
+                ¥{amountLines.payYuan}
+              </span>
+            </div>
+          </div>
+        ) : null}
 
         <div className='flex flex-col items-center gap-4 py-2'>
           <StatusBadge

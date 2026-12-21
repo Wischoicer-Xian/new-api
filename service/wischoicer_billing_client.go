@@ -70,7 +70,20 @@ const (
 	BillingErrOrderConflict         = "ORDER_CONFLICT"
 	BillingErrQuotaCapacityExceeded = "QUOTA_CAPACITY_EXCEEDED"
 	BillingErrCreditUserUnavailable = "CREDIT_USER_UNAVAILABLE"
+	// 只读活动配置不可用（billing 侧的 PROMOTION_UNAVAILABLE 等），仅用于内部判定。
+	BillingErrPromotionUnavailable = "PROMOTION_UNAVAILABLE"
 )
+
+// BillingRechargePromotion 是 billing 只读活动配置透出的快照。10000 = 无折扣；
+// Active 为 false 时仍带 10000 基点，浏览器据此隐藏优惠区块。时间均为 Unix 秒，
+// 不含 quota、内部状态码、服务名或 token。
+type BillingRechargePromotion struct {
+	CampaignName        string `json:"campaignName"`
+	DiscountBasisPoints uint32 `json:"discountBasisPoints"`
+	StartAt             int64  `json:"startAt,omitempty"`
+	EndAt               int64  `json:"endAt,omitempty"`
+	Active              bool   `json:"active"`
+}
 
 // BillingRechargeError 是 billing 内部订单接口的业务/传输错误。
 //   - Code：billing 返回的稳定错误码（传输/解析错误时为空）。
@@ -96,6 +109,7 @@ type WischoicerBillingClient interface {
 	CreateRechargeOrder(ctx context.Context, req BillingCreateOrderRequest) (*BillingRechargeOrder, error)
 	GetRechargeOrder(ctx context.Context, orderNo string, newApiUserID int) (*BillingRechargeOrder, error)
 	ListRechargeOrders(ctx context.Context, newApiUserID int, cursor string, limit int) (*BillingListResult, error)
+	GetRechargePromotion(ctx context.Context) (*BillingRechargePromotion, error)
 }
 
 // httpBillingClient 是 WischoicerBillingClient 的 HTTP 实现。
@@ -143,6 +157,7 @@ func NewWischoicerBillingClient() WischoicerBillingClient {
 const (
 	billingInternalTokenHeader = "X-Internal-Service-Token"
 	billingCreateOrderPath     = "/internal/new-api/v1/recharge-orders"
+	billingPromotionPath       = "/internal/new-api/v1/recharge-promotion"
 	billingMaxClientRequestLen = 64
 )
 
@@ -210,6 +225,19 @@ func (c *httpBillingClient) ListRechargeOrders(ctx context.Context, newApiUserID
 		return nil, cErr
 	}
 	return result, nil
+}
+
+// GetRechargePromotion 只读拉取当前活动配置；配置不可用由 doWithRetry 的
+// 失败包络映射为 *BillingRechargeError，façade 再 fail-closed 成「价格不可用」。
+func (c *httpBillingClient) GetRechargePromotion(ctx context.Context) (*BillingRechargePromotion, error) {
+	var promotion *BillingRechargePromotion
+	if err := c.doWithRetry(ctx, true, "GET", billingPromotionPath, "", nil, &promotion); err != nil {
+		return nil, err
+	}
+	if promotion == nil || promotion.DiscountBasisPoints < 5000 || promotion.DiscountBasisPoints > 10000 {
+		return nil, &BillingRechargeError{HTTPStatus: http.StatusServiceUnavailable, Code: BillingErrPromotionUnavailable}
+	}
+	return promotion, nil
 }
 
 // billingEnvelope 是 billing 内部接口的统一包络。

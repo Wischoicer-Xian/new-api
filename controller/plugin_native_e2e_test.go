@@ -1081,6 +1081,9 @@ func TestApiNebulaConnectChatImageSubmitsAndStoresInlineArtifact(t *testing.T) {
 		"plugin_billing_expr": fmt.Sprintf(`{%q:"0.02"}`, billing_setting.PluginBillingExprKey(plugin.Meta.Key, "gemini-3.1-flash-image")),
 	})
 	t.Cleanup(func() {
+		// Drain the fire-and-forget quota notifications first (see
+		// service.WaitQuotaNotifyTasks): they read model.DB / common.*Enabled.
+		service.WaitQuotaNotifyTasks()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
 		encoded, err := common.Marshal(previousPluginExpr)

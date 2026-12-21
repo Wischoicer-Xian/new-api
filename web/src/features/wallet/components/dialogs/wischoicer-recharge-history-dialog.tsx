@@ -35,6 +35,7 @@ import { formatTimestampToDate } from '@/lib/format'
 
 import { listWischoicerRecharges } from '../../api'
 import {
+  authoritativePayAmountCents,
   formatCentsAsYuan,
   getWischoicerRechargePhase,
   toSafeRechargeList,
@@ -198,6 +199,14 @@ export function WischoicerRechargeHistoryDialog(
               {timeLabel ? (
                 <div className='text-muted-foreground mt-1 text-xs'>
                   {timeLabel.label}: {timeLabel.value}
+                </div>
+              ) : null}
+              {/* 有折扣订单补一行实付；无折扣订单不重复显示，且不标充值来源。 */}
+              {item.discountBasisPoints &&
+              item.discountBasisPoints !== 10000 ? (
+                <div className='text-muted-foreground mt-1 text-xs'>
+                  {t('Actual payment')}: ¥
+                  {formatCentsAsYuan(authoritativePayAmountCents(item))}
                 </div>
               ) : null}
             </div>

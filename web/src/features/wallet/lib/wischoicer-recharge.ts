@@ -29,7 +29,9 @@ For commercial licensing, please contact support@quantumnous.com
 //     and page refreshes never create a duplicate order,
 //   - projects ONLY browser-safe fields off any API response (defense in depth:
 //     quota / token / internal error codes / service names are dropped here and
-//     can never reach the UI, even if a downstream ever leaked them).
+//     can never reach the UI, even if a downstream ever leaked them),
+//   - reads the authoritative payAmountCents / discountBasisPoints frozen on
+//     the order response; never derives a payment amount from a discount.
 //
 // This file is dependency-free so it can be unit-tested directly with Bun.
 
@@ -360,6 +362,10 @@ export interface WischoicerWalletRechargeView {
   codeUrl?: string
   expireTime?: number
   paidTime?: number
+  /** 服务端冻结的权威实付（人民币分）；缺省时按充值金额显示。 */
+  payAmountCents?: number
+  /** 服务端冻结的折扣基点（10000 = 无折扣）；只供展示，不用于计算实付。 */
+  discountBasisPoints?: number
 }
 
 /** Project an arbitrary API payload down to browser-safe fields. Any extra key
@@ -381,6 +387,13 @@ export function toSafeRechargeView(raw: unknown): WischoicerWalletRechargeView {
   }
   if (typeof o.paidTime === 'number') {
     view.paidTime = o.paidTime
+  }
+  // 权威实付与折扣：只投影服务端订单响应里的字段，浏览器绝不自行推算折扣。
+  if (typeof o.payAmountCents === 'number' && Number.isFinite(o.payAmountCents)) {
+    view.payAmountCents = o.payAmountCents
+  }
+  if (typeof o.discountBasisPoints === 'number' && Number.isFinite(o.discountBasisPoints)) {
+    view.discountBasisPoints = o.discountBasisPoints
   }
   return view
 }
@@ -404,4 +417,81 @@ export const SAFE_RECHARGE_VIEW_KEYS = [
   'codeUrl',
   'expireTime',
   'paidTime',
+  'payAmountCents',
+  'discountBasisPoints',
 ] as const
+
+// ---------------------------------------------------------------------------
+// Read-only promotion config (#98)
+// ---------------------------------------------------------------------------
+
+/** 只读活动配置的安全投影（GET /api/wallet/recharges/promotion）。
+ * 10000 基点 = 无活动。绝不含 quota、内部状态码、服务名或 token。 */
+export interface WischoicerRechargePromotion {
+  currency: string
+  campaignName?: string
+  discountBasisPoints: number
+  startAt?: number
+  endAt?: number
+  active: boolean
+}
+
+export const SAFE_PROMOTION_KEYS = [
+  'currency',
+  'campaignName',
+  'discountBasisPoints',
+  'startAt',
+  'endAt',
+  'active',
+] as const
+
+/** Project an arbitrary promotion payload down to display-safe fields.
+ * Returns null when the config is invalid (missing / out-of-range discount
+ * basis points): that is an unreadable price, never "no promotion" — callers
+ * must disable ordering instead of assuming full price. */
+export function toSafePromotion(raw: unknown): WischoicerRechargePromotion | null {
+  const o = (raw ?? {}) as Record<string, unknown>
+  const basisPoints = o.discountBasisPoints
+  if (
+    typeof basisPoints !== 'number' ||
+    !Number.isFinite(basisPoints) ||
+    basisPoints < 5000 ||
+    basisPoints > 10000
+  ) {
+    return null
+  }
+  const view: WischoicerRechargePromotion = {
+    currency: typeof o.currency === 'string' ? o.currency : 'CNY',
+    discountBasisPoints: basisPoints,
+    active: o.active === true && basisPoints !== 10000,
+  }
+  if (typeof o.campaignName === 'string' && o.campaignName.length > 0) {
+    view.campaignName = o.campaignName
+  }
+  if (typeof o.startAt === 'number' && Number.isFinite(o.startAt)) {
+    view.startAt = o.startAt
+  }
+  if (typeof o.endAt === 'number' && Number.isFinite(o.endAt)) {
+    view.endAt = o.endAt
+  }
+  return view
+}
+
+/** 权威实付：只取订单响应的 payAmountCents，缺省回退到充值面值。
+ * 绝不拿 discountBasisPoints 或活动配置在前端折算。 */
+export function authoritativePayAmountCents(
+  order: WischoicerWalletRechargeView
+): number {
+  return typeof order.payAmountCents === 'number' &&
+    Number.isFinite(order.payAmountCents) &&
+    order.payAmountCents > 0
+    ? order.payAmountCents
+    : order.amountCents
+}
+
+/** 本次节省 = 充值面值 - 权威实付；无折扣时为 0（不显示节省字样）。 */
+export function rechargeSavingsCents(
+  order: WischoicerWalletRechargeView
+): number {
+  return Math.max(0, order.amountCents - authoritativePayAmountCents(order))
+}

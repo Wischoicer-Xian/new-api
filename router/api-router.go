@@ -121,6 +121,8 @@ func SetApiRouter(router *gin.Engine) {
 			walletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			{
 				walletRoute.GET("/recharges/config", middleware.DisableCache(), controller.GetWischoicerWalletRechargeConfig)
+				// 只读活动配置透出（浏览器会话可用；fail-closed 见 controller）。
+				walletRoute.GET("/recharges/promotion", middleware.DisableCache(), controller.GetWischoicerWalletRechargePromotion)
 				walletRoute.GET("/recharges/solvency", middleware.DisableCache(), controller.GetWischoicerWalletSolvency)
 				walletRoute.POST("/recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletRecharge)
 				walletRoute.GET("/recharges", controller.ListWischoicerWalletRecharges)

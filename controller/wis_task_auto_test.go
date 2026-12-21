@@ -66,6 +66,10 @@ func swapNativeTestDB(t *testing.T) *gorm.DB {
 	previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis := common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled
 	common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = false, false, false, false
 	t.Cleanup(func() {
+		// Drain the fire-and-forget quota notifications before swapping back the
+		// process-wide state they read (model.DB, common.*Enabled): otherwise the
+		// async reads race with these writes under -race.
+		service.WaitQuotaNotifyTasks()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
 	})

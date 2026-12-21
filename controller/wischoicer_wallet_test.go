@@ -32,9 +32,12 @@ type mockBillingClient struct {
 	lastGetUser    int
 	lastListUser   int
 	lastListLimit  int
+	promotionCalls int
 	order          *service.BillingRechargeOrder
 	listResult     *service.BillingListResult
+	promotion      *service.BillingRechargePromotion
 	err            error
+	promotionErr   error
 }
 
 func (m *mockBillingClient) CreateRechargeOrder(ctx context.Context, req service.BillingCreateOrderRequest) (*service.BillingRechargeOrder, error) {
@@ -50,6 +53,10 @@ func (m *mockBillingClient) ListRechargeOrders(ctx context.Context, newApiUserID
 	m.lastListUser = newApiUserID
 	m.lastListLimit = limit
 	return m.listResult, m.err
+}
+func (m *mockBillingClient) GetRechargePromotion(ctx context.Context) (*service.BillingRechargePromotion, error) {
+	m.promotionCalls++
+	return m.promotion, m.promotionErr
 }
 
 func injectMockBillingClient(t *testing.T, m service.WischoicerBillingClient) {
@@ -302,6 +309,118 @@ func TestWalletList_PassesOwnerAndLimit(t *testing.T) {
 	require.Len(t, resp.Data.Items, 1)
 	// 列表项同样只投影安全字段。
 	assert.NotContains(t, strings.ToLower(w.Body.String()), "quota")
+}
+
+// ---------------------------------------------------------------------------
+// 只读活动配置 handler 契约：安全字段投影、fail-closed、身份只来自上下文
+// ---------------------------------------------------------------------------
+
+func callPromotion(t *testing.T, userID int, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("id", userID)
+	c.Request = httptest.NewRequest("GET", "/api/wallet/recharges/promotion"+query, nil)
+	GetWischoicerWalletRechargePromotion(c)
+	return w
+}
+
+func TestWalletPromotion_ProjectsOnlySafeFields(t *testing.T) {
+	injectMockBillingClient(t, &mockBillingClient{promotion: &service.BillingRechargePromotion{
+		CampaignName: "九折活动", DiscountBasisPoints: 9000, StartAt: 1700000000, EndAt: 1700086400, Active: true,
+	}})
+
+	w := callPromotion(t, 42, "?newApiUserId=999")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Currency            string `json:"currency"`
+			CampaignName        string `json:"campaignName"`
+			DiscountBasisPoints uint32 `json:"discountBasisPoints"`
+			StartAt             int64  `json:"startAt"`
+			EndAt               int64  `json:"endAt"`
+			Active              bool   `json:"active"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.True(t, resp.Success)
+	assert.Equal(t, "CNY", resp.Data.Currency)
+	assert.Equal(t, "九折活动", resp.Data.CampaignName)
+	assert.Equal(t, uint32(9000), resp.Data.DiscountBasisPoints)
+	assert.Equal(t, int64(1700000000), resp.Data.StartAt)
+	assert.Equal(t, int64(1700086400), resp.Data.EndAt)
+	assert.True(t, resp.Data.Active)
+
+	// 精确投影：除上述字段外不允许任何额外 key（含 quota / code / 服务名 / token）。
+	var envelope struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &envelope))
+	assert.Len(t, envelope.Data, 6)
+	lower := strings.ToLower(w.Body.String())
+	for _, unsafe := range []string{"quota", "token", "billing", "999", "code"} {
+		assert.NotContains(t, lower, unsafe)
+	}
+}
+
+func TestWalletPromotion_NoPromotionIsFullPrice(t *testing.T) {
+	injectMockBillingClient(t, &mockBillingClient{promotion: &service.BillingRechargePromotion{DiscountBasisPoints: 10000}})
+
+	w := callPromotion(t, 42, "")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	var resp struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Contains(t, resp.Data, "discountBasisPoints")
+	assert.Equal(t, "10000", string(resp.Data["discountBasisPoints"]))
+	assert.NotContains(t, resp.Data, "campaignName")
+	assert.Equal(t, "false", string(resp.Data["active"]))
+}
+
+// fail-closed：billing 不可达 / Token A 失败 / 配置读取失败都不返回默认折扣或 0 折扣。
+func TestWalletPromotion_FailClosedOnBillingErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		mock *mockBillingClient
+	}{
+		{"transport", &mockBillingClient{promotionErr: &service.BillingRechargeError{HTTPStatus: 0, Retryable: true}}},
+		{"token_a_unauthorized", &mockBillingClient{promotionErr: &service.BillingRechargeError{HTTPStatus: 401, Code: service.BillingErrUnauthorized}}},
+		{"config_unavailable", &mockBillingClient{promotionErr: &service.BillingRechargeError{HTTPStatus: 503, Code: service.BillingErrPromotionUnavailable}}},
+		{"unexpected_error", &mockBillingClient{promotionErr: fmt.Errorf("upstream secret detail")}},
+		{"nil_promotion", &mockBillingClient{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			injectMockBillingClient(t, tc.mock)
+			w := callPromotion(t, 42, "")
+			require.Equal(t, 503, w.Code, w.Body.String())
+			var resp map[string]interface{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, false, resp["success"])
+			assert.Contains(t, w.Body.String(), "价格暂不可用")
+			// 无 code 字段、无内部错误码、无默认/0 折扣、无服务名或 token。
+			assert.NotContains(t, w.Body.String(), "discountBasisPoints")
+			_, hasCode := resp["code"]
+			assert.False(t, hasCode)
+			lower := strings.ToLower(w.Body.String())
+			for _, unsafe := range []string{"quota", "token", "billing", "promotion_unavailable", "unauthorized", "upstream secret"} {
+				assert.NotContains(t, lower, unsafe)
+			}
+		})
+	}
+}
+
+// 身份只来自 UserAuth context：缺 id 时下游根本不被调用。
+func TestWalletPromotion_IdentityOnlyFromContext(t *testing.T) {
+	m := &mockBillingClient{promotion: &service.BillingRechargePromotion{DiscountBasisPoints: 10000}}
+	injectMockBillingClient(t, m)
+
+	w := callPromotion(t, 0, "?newApiUserId=999")
+	require.Equal(t, 401, w.Code, w.Body.String())
+	assert.Equal(t, 0, m.promotionCalls, "unauthenticated request must not reach billing")
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,7 @@ import type {
   WischoicerCreateRechargeRequest,
   WischoicerRechargeResponse,
   WischoicerRechargeListResponse,
+  WischoicerRechargePromotionResponse,
 } from './types'
 
 // ============================================================================
@@ -304,6 +305,20 @@ export async function listWischoicerRecharges(
   params.set('limit', String(opts.limit ?? 20))
   const res = await api.get(`/api/wallet/recharges?${params.toString()}`, {
     skipBusinessError: true,
+    disableDuplicate: true,
+  } as Record<string, unknown>)
+  return res.data
+}
+
+/**
+ * Read the current recharge promotion config (read-only, fail-closed). A
+ * non-success response means pricing is unavailable: callers must disable
+ * ordering rather than assume a default discount.
+ */
+export async function getWischoicerRechargePromotion(): Promise<WischoicerRechargePromotionResponse> {
+  const res = await api.get('/api/wallet/recharges/promotion', {
+    skipBusinessError: true,
+    skipErrorHandler: true,
     disableDuplicate: true,
   } as Record<string, unknown>)
   return res.data
