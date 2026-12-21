@@ -1,0 +1,25 @@
+name: Restrict main merges to develop
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Require develop as source branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check head branch
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$HEAD_REF" != "develop" ]; then
+            echo "::error::PR into main must come from develop, got '$HEAD_REF'. Land the change on develop first."
+            exit 1
+          fi
+          echo "Source branch is develop."
