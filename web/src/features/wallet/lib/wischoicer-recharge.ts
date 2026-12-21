@@ -445,20 +445,25 @@ export const SAFE_PROMOTION_KEYS = [
   'active',
 ] as const
 
-/** Project an arbitrary promotion payload down to display-safe fields. */
-export function toSafePromotion(raw: unknown): WischoicerRechargePromotion {
+/** Project an arbitrary promotion payload down to display-safe fields.
+ * Returns null when the config is invalid (missing / out-of-range discount
+ * basis points): that is an unreadable price, never "no promotion" — callers
+ * must disable ordering instead of assuming full price. */
+export function toSafePromotion(raw: unknown): WischoicerRechargePromotion | null {
   const o = (raw ?? {}) as Record<string, unknown>
+  const basisPoints = o.discountBasisPoints
+  if (
+    typeof basisPoints !== 'number' ||
+    !Number.isFinite(basisPoints) ||
+    basisPoints < 5000 ||
+    basisPoints > 10000
+  ) {
+    return null
+  }
   const view: WischoicerRechargePromotion = {
     currency: typeof o.currency === 'string' ? o.currency : 'CNY',
-    // 配置不可用时绝不退化成默认折扣；调用方按 null 走 fail-closed 降级。
-    discountBasisPoints:
-      typeof o.discountBasisPoints === 'number' &&
-      Number.isFinite(o.discountBasisPoints) &&
-      o.discountBasisPoints >= 5000 &&
-      o.discountBasisPoints <= 10000
-        ? o.discountBasisPoints
-        : 10000,
-    active: o.active === true && o.discountBasisPoints !== 10000,
+    discountBasisPoints: basisPoints,
+    active: o.active === true && basisPoints !== 10000,
   }
   if (typeof o.campaignName === 'string' && o.campaignName.length > 0) {
     view.campaignName = o.campaignName

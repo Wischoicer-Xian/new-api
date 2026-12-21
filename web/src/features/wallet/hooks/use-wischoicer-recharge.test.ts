@@ -277,6 +277,7 @@ describe('useWischoicerRecharge — promotion config fail-closed (#98)', () => {
   it.each([
     { name: 'non-success response', value: { success: false, message: '价格暂不可用，请稍后再试' } },
     { name: 'empty response', value: undefined },
+    { name: 'invalid discount payload', value: { success: true, data: { campaignName: 'bad', discountBasisPoints: 0, active: true } } },
   ])('disables ordering on $name without creating an order', async ({ value }) => {
     api.available.mockResolvedValue(true)
     api.promotion.mockResolvedValue(value)

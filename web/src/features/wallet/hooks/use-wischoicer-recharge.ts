@@ -204,7 +204,14 @@ export function useWischoicerRecharge(
         if (cancelled || !mountedRef.current) return
         setPromotionLoading(false)
         if (res?.success && res.data) {
-          setPromotion(toSafePromotion(res.data))
+          const promotion = toSafePromotion(res.data)
+          if (promotion) {
+            setPromotion(promotion)
+          } else {
+            // Invalid config (e.g. out-of-range basis points on HTTP 200):
+            // fail closed instead of assuming full price.
+            setPromotionUnavailable(true)
+          }
         } else {
           setPromotionUnavailable(true)
         }

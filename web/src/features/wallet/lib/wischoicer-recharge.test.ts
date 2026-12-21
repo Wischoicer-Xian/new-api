@@ -489,9 +489,16 @@ describe('wischoicer recharge — authoritative payment & promotion config (#98)
       discountBasisPoints: 10000,
       active: false,
     })
-    // Missing / unsafe config never becomes a zero or default discount.
-    expect(toSafePromotion(null).discountBasisPoints).toBe(10000)
-    expect(toSafePromotion(null).active).toBe(false)
-    expect(toSafePromotion({ discountBasisPoints: 0, active: true }).discountBasisPoints).toBe(10000)
+  })
+
+  it('fail-closes on a 200 body with a missing or out-of-range discount (never a default discount)', () => {
+    // 无效配置一律返回 null，调用方据此禁用下单，绝不退化成默认折扣。
+    expect(toSafePromotion(null)).toBeNull()
+    expect(toSafePromotion(undefined)).toBeNull()
+    expect(toSafePromotion({ campaignName: 'bad', active: true })).toBeNull()
+    expect(toSafePromotion({ discountBasisPoints: 0, active: true })).toBeNull()
+    expect(toSafePromotion({ discountBasisPoints: 4999, active: true })).toBeNull()
+    expect(toSafePromotion({ discountBasisPoints: 10001, active: true })).toBeNull()
+    expect(toSafePromotion({ discountBasisPoints: Number.NaN })).toBeNull()
   })
 })
