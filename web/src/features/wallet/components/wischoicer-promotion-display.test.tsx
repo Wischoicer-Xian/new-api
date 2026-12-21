@@ -24,6 +24,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import en from '@/i18n/locales/en.json'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
+import { formatTimestampToDate } from '@/lib/format'
 
 import { WischoicerRechargeHistoryDialog } from '../components/dialogs/wischoicer-recharge-history-dialog'
 import { WischoicerRechargeQrDialog } from '../components/dialogs/wischoicer-recharge-qr-dialog'
@@ -40,6 +41,8 @@ beforeEach(async () => {
     interpolation: { escapeValue: false },
   })
 })
+
+const formatExpectedDate = (seconds: number) => formatTimestampToDate(seconds)
 
 const renderWithI18n = (ui: React.ReactNode) =>
   render(<I18nextProvider i18n={i18n}>{ui}</I18nextProvider>)
@@ -219,6 +222,94 @@ it('shows credited balance and discounted payment in the QR dialog', () => {
   expect(screen.queryByText(/^金额/)).toBeNull()
 })
 
+// #99：充值记录跨产品只读互通。工作台完成的充值与未支付关闭单按真实 createTime
+// 显示「创建时间」；已支付单再显示「支付时间」；另一产品发起的在途单没有可续付二维码，
+// 也不把二维码过期时间冒充创建时间；记录不标来源、不带内部字段。
+it('shows real creation time for mixed workbench/API history, never a source or a cross-product QR', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        items: [
+          {
+            ...order,
+            orderNo: 'API-PEND',
+            status: 'PENDING_PAYMENT',
+            createTime: 1_700_000_000,
+            expireTime: 1_700_000_900,
+            codeUrl: 'weixin://own',
+          },
+          {
+            ...order,
+            orderNo: 'WB-PAID',
+            status: 'SUCCESS',
+            amountCents: 10000,
+            payAmountCents: 10000,
+            discountBasisPoints: 10000,
+            createTime: 1_700_000_100,
+            paidTime: 1_700_000_500,
+            codeUrl: '',
+            expireTime: 0,
+          },
+          {
+            ...order,
+            orderNo: 'WB-CLOSED',
+            status: 'CLOSED',
+            createTime: 1_700_000_200,
+            paidTime: 0,
+            codeUrl: '',
+            expireTime: 0,
+            source: 'workbench',
+          },
+        ],
+        nextCursor: '',
+      },
+    },
+  } as never)
+  const { container } = renderWithI18n(
+    <WischoicerRechargeHistoryDialog open onOpenChange={vi.fn()} />
+  )
+
+  await screen.findByText('WB-CLOSED')
+  // Every row carries a real creation time; closed unpaid rows are no longer time-less.
+  const created = screen.getAllByText(/^创建时间:/)
+  expect(created).toHaveLength(3)
+  expect(created[0]).toHaveTextContent(formatExpectedDate(1_700_000_000))
+  expect(created[1]).toHaveTextContent(formatExpectedDate(1_700_000_100))
+  expect(created[2]).toHaveTextContent(formatExpectedDate(1_700_000_200))
+  // Paid orders additionally show the payment time; the QR window is never a
+  // stand-in for a create time once createTime exists.
+  expect(screen.getAllByText(/^支付时间:/)).toHaveLength(1)
+  expect(screen.queryByText(/^有效期至:/)).toBeNull()
+  // The closed unpaid row has a creation time but no payment time.
+  const closedRow = screen.getByText('WB-CLOSED').closest('.rounded-lg')
+  expect(closedRow).not.toBeNull()
+  expect(closedRow).toHaveTextContent('创建时间:')
+  expect(closedRow).not.toHaveTextContent('支付时间:')
+  const text = (container.textContent ?? '').toLowerCase()
+  for (const unsafe of ['quota', '123456', 'source', '来源', 'workbench', 'token']) {
+    expect(text).not.toContain(unsafe)
+  }
+})
+
+it('falls back to an honestly labelled validity window only when the façade has no createTime', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        items: [
+          { ...order, orderNo: 'LEGACY', createTime: 0, expireTime: 1_700_000_900 },
+        ],
+      },
+    },
+  } as never)
+  renderWithI18n(<WischoicerRechargeHistoryDialog open onOpenChange={vi.fn()} />)
+  await screen.findByText('LEGACY')
+  expect(screen.queryByText(/^创建时间:/)).toBeNull()
+  expect(screen.getByText(/^有效期至:/)).toBeVisible()
+})
+
+
 it('shows the actual payment line only for discounted history orders and never a recharge source', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
     data: {
@@ -253,4 +344,53 @@ it('shows the actual payment line only for discounted history orders and never a
   ]) {
     expect(text).not.toContain(unsafe)
   }
+})
+
+// #99 混合分页：工作台单与 API 单在同一资金归属下按游标拼接，不漏不重；
+// 跨页记录不标来源，内部字段仍被 toSafeRechargeList 白名单挡掉。
+it('appends a mixed cursor page without duplicates or internal fields', async () => {
+  const getSpy = vi.spyOn(api, 'get').mockImplementation((url: string) => {
+    const cursor = new URL(url, 'http://localhost').searchParams.get('cursor')
+    if (cursor === 'C1') {
+      return Promise.resolve({
+        data: {
+          success: true,
+          data: {
+            items: [
+              { ...order, orderNo: 'PAGE2-W', status: 'SUCCESS', createTime: 1_700_000_300, paidTime: 1_700_000_400, source: 'workbench', quota: 999 },
+            ],
+            nextCursor: '',
+          },
+        },
+      } as never)
+    }
+    return Promise.resolve({
+      data: {
+        success: true,
+        data: {
+          items: [
+            { ...order, orderNo: 'PAGE1-A', status: 'PENDING_PAYMENT', createTime: 1_700_000_000, codeUrl: 'weixin://own' },
+            { ...order, orderNo: 'PAGE1-W', status: 'SUCCESS', createTime: 1_700_000_100, paidTime: 1_700_000_200 },
+          ],
+          nextCursor: 'C1',
+        },
+      },
+    } as never)
+  })
+  const { container } = renderWithI18n(
+    <WischoicerRechargeHistoryDialog open onOpenChange={vi.fn()} />
+  )
+  await screen.findByText('PAGE1-A')
+  const loadMore = screen.getByRole('button', { name: '加载更多' })
+  await act(async () => { loadMore.click() })
+  await screen.findByText('PAGE2-W')
+  expect(getSpy).toHaveBeenCalledWith(expect.stringContaining('cursor=C1'), expect.anything())
+  const rows = container.querySelectorAll('.rounded-lg')
+  expect(screen.getAllByText(/^创建时间:/)).toHaveLength(3)
+  expect(screen.getAllByText(/^支付时间:/)).toHaveLength(2)
+  expect(screen.getAllByRole('code')).toHaveLength(3)
+  const text = (container.textContent ?? '').toLowerCase()
+  expect(text).not.toContain('quota')
+  expect(text).not.toContain('source')
+  expect(text).not.toContain('999')
 })

@@ -151,20 +151,31 @@ export function WischoicerRechargeHistoryDialog(
             getWischoicerRechargePhase(item.status),
             t
           )
-          // Label the timestamp by what it actually is — never pass the QR
-          // expiry off as a create/pay time. paidTime wins when the façade
-          // exposes it (PR#19); otherwise show the order's validity window.
-          let timeLabel: { label: string; value: string } | null = null
+          // Label each timestamp by what it actually is — never pass the QR
+          // expiry off as a create/pay time. createTime (#99) is the real
+          // creation instant every record carries (including unpaid closed
+          // orders and recharges completed on the other product); paidTime is
+          // shown only when the order was actually paid; the QR window is only
+          // meaningful for an in-flight order started on this product.
+          const timeLabels: { label: string; value: string }[] = []
+          if (item.createTime) {
+            timeLabels.push({
+              label: t('Created'),
+              value: formatTimestampToDate(item.createTime),
+            })
+          }
           if (item.paidTime) {
-            timeLabel = {
+            timeLabels.push({
               label: t('Payment time'),
               value: formatTimestampToDate(item.paidTime),
-            }
-          } else if (item.expireTime) {
-            timeLabel = {
+            })
+          } else if (!item.createTime && item.expireTime) {
+            // Legacy façade without createTime: keep the validity window but
+            // label it honestly, never as a create time.
+            timeLabels.push({
               label: t('Valid until'),
               value: formatTimestampToDate(item.expireTime),
-            }
+            })
           }
           return (
             <div key={item.orderNo} className='rounded-lg border p-3'>
@@ -196,11 +207,14 @@ export function WischoicerRechargeHistoryDialog(
                   copyable={false}
                 />
               </div>
-              {timeLabel ? (
-                <div className='text-muted-foreground mt-1 text-xs'>
+              {timeLabels.map((timeLabel) => (
+                <div
+                  key={timeLabel.label}
+                  className='text-muted-foreground mt-1 text-xs'
+                >
                   {timeLabel.label}: {timeLabel.value}
                 </div>
-              ) : null}
+              ))}
               {/* 有折扣订单补一行实付；无折扣订单不重复显示，且不标充值来源。 */}
               {item.discountBasisPoints &&
               item.discountBasisPoints !== 10000 ? (

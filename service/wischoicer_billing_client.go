@@ -42,6 +42,10 @@ type BillingRechargeOrder struct {
 	CodeURL     string `json:"codeUrl,omitempty"`
 	ExpireTime  int64  `json:"expireTime,omitempty"`
 	PaidTime    int64  `json:"paidTime,omitempty"`
+	// CreateTime 是订单真实创建时间（Unix 秒，#99）：未支付关闭单没有 paidTime，
+	// 历史记录仍要有时间；绝不能拿二维码 expireTime 冒充创建时间。只供展示，
+	// 不参与状态判断。
+	CreateTime int64 `json:"createTime,omitempty"`
 	// PayAmountCents / DiscountBasisPoints 是含活动的实付金额与折扣基点（10000 = 无折扣），
 	// 仍是人民币口径的安全字段；金额面值 AmountCents 才是入账依据。
 	PayAmountCents      uint64 `json:"payAmountCents,omitempty"`
