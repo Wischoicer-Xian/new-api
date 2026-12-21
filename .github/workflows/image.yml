@@ -56,6 +56,15 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Org-scoped GHCR packages default to private; the target servers pull
+      # anonymously, so make it public with the job's own token.
+      - name: Make package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method PATCH \
+            "/orgs/${OWNER}/packages/container/${PKG}" -f visibility=public
+
       # Every push adds a tag and leaves the old develop manifest untagged;
       # both count against the shared 500 MB Actions/Packages allowance. Keep
       # the three newest versions so the image stays promotable and rollbackable.
