@@ -147,27 +147,23 @@ const legacyTaskLogSlackSeconds = 60
 // without a request id: other.task_id still names the task. The match is a
 // LIKE on the JSON text inside a created_at window around the task's lifetime
 // (the index serves the range; the LIKE is evaluated only on those rows),
-// followed by an exact check. "_" is escaped so task_xxx ids do not match
-// one extra character per underscore; task ids with characters that would need
-// escaping beyond that skip the fallback lookup, and so does a task with no
-// submit time to bound the window with.
+// followed by an exact check. The LIKE goes through buildLogLikeCondition, the
+// convention every other LIKE on logs follows: the log database's dialect
+// decides the escaping (ClickHouse escapes "_" with a backslash and takes no
+// ESCAPE clause; the other engines use ESCAPE '!'), so task_xxx ids do not
+// match one extra character per underscore on any engine. Task ids with
+// characters that would need escaping beyond that skip the fallback lookup,
+// and so does a task with no submit time to bound the window with.
 func getTaskLogsWithoutRequestID(task *Task) ([]*Log, error) {
 	if task.TaskID == "" || task.SubmitTime <= 0 || strings.ContainsAny(task.TaskID, "%\\'\"!") {
 		return nil, nil
 	}
-	var until int64
-	if task.FinishTime > 0 {
-		until = max(task.FinishTime, task.SubmitTime) + legacyTaskLogFinishSlackSeconds
-	} else {
-		until = task.SubmitTime + legacyTaskLogWindowSeconds
-	}
-	since := task.SubmitTime - legacyTaskLogSlackSeconds
-	pattern := `%"task_id":"` + strings.ReplaceAll(task.TaskID, "_", "!_") + `"%`
-	var rows []*Log
-	err := LOG_DB.Where("type IN ? AND user_id = ? AND created_at >= ? AND created_at <= ? AND (request_id = '' OR request_id IS NULL) AND other LIKE ? ESCAPE '!'",
-		[]int{LogTypeConsume, LogTypeRefund}, task.UserId, since, until, pattern).
-		Order("created_at ASC").Order("id ASC").Limit(500).Find(&rows).Error
+	query, err := legacyTaskLogQuery(task)
 	if err != nil {
+		return nil, err
+	}
+	var rows []*Log
+	if err := query.Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	owned := make([]*Log, 0, len(rows))
@@ -177,6 +173,27 @@ func getTaskLogsWithoutRequestID(task *Task) ([]*Log, error) {
 		}
 	}
 	return owned, nil
+}
+
+// legacyTaskLogQuery is the fallback lookup of getTaskLogsWithoutRequestID
+// before it runs. The window starts at the submit time (the submit log is
+// written then) and ends ten minutes after a task with a finish_time wrote its
+// logs; a task without a finish_time is swept by the 72 h timeout pass.
+func legacyTaskLogQuery(task *Task) (*gorm.DB, error) {
+	var until int64
+	if task.FinishTime > 0 {
+		until = max(task.FinishTime, task.SubmitTime) + legacyTaskLogFinishSlackSeconds
+	} else {
+		until = task.SubmitTime + legacyTaskLogWindowSeconds
+	}
+	since := task.SubmitTime - legacyTaskLogSlackSeconds
+	condition, pattern, err := buildLogLikeCondition("other", `%"task_id":"`+task.TaskID+`"%`)
+	if err != nil {
+		return nil, err
+	}
+	return LOG_DB.Where("type IN ? AND user_id = ? AND created_at >= ? AND created_at <= ? AND (request_id = '' OR request_id IS NULL) AND "+condition,
+		[]int{LogTypeConsume, LogTypeRefund}, task.UserId, since, until, pattern).
+		Order("created_at ASC").Order("id ASC").Limit(500), nil
 }
 
 // GetTaskBillingStageLedgers returns every ledger row of a task, oldest first.

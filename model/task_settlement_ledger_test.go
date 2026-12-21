@@ -765,6 +765,58 @@ func TestGetTaskBillingLogs_FallbackIsWindowedAndSkippedWhenAddressed(t *testing
 	})
 }
 
+// 回退查询的 LIKE 沿用日志库的方言约定（model/log.go 的 buildLogLikeCondition）：ClickHouse 日志库用反斜杠
+// 转义且不带 ESCAPE 子句，其余引擎用 ESCAPE '!'。这里只桩日志库类型、取 DryRun 生成的 SQL，不依赖真实 ClickHouse。
+func TestLegacyTaskLogQueryFollowsLogDialectLikeConvention(t *testing.T) {
+	task := &Task{TaskID: "task_legacy_dialect", UserId: 4233, SubmitTime: 1_000_000, FinishTime: 1_000_100,
+		Status: TaskStatusFailure, Quota: 70, Group: "default"}
+	original := common.LogDatabaseType()
+	t.Cleanup(func() { common.SetLogDatabaseType(original) })
+
+	built := func(t *testing.T) (string, []any) {
+		t.Helper()
+		query, err := legacyTaskLogQuery(task)
+		require.NoError(t, err)
+		var rows []*Log
+		tx := query.Session(&gorm.Session{DryRun: true}).Find(&rows)
+		require.NoError(t, tx.Error)
+		return tx.Statement.SQL.String(), tx.Statement.Vars
+	}
+
+	t.Run("the other engines escape the underscore with ESCAPE '!'", func(t *testing.T) {
+		for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+			common.SetLogDatabaseType(dialect)
+			sql, vars := built(t)
+			assert.Contains(t, sql, `(request_id = '' OR request_id IS NULL) AND other LIKE ? ESCAPE '!'`, dialect)
+			// 既有清洗器转义整个模式，JSON 键里的下划线一并转义（匹配结果不变）。
+			assert.Contains(t, vars, `%"task!_id":"task!_legacy!_dialect"%`, dialect)
+			// 窗口：[submit-60s, max(finish, submit)+10min]。
+			assert.Contains(t, vars, int64(1_000_000-60), dialect)
+			assert.Contains(t, vars, int64(1_000_100+legacyTaskLogFinishSlackSeconds), dialect)
+		}
+	})
+
+	t.Run("a task without finish_time keeps the 73 h window", func(t *testing.T) {
+		common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+		noFinish := *task
+		noFinish.FinishTime = 0
+		query, err := legacyTaskLogQuery(&noFinish)
+		require.NoError(t, err)
+		var rows []*Log
+		tx := query.Session(&gorm.Session{DryRun: true}).Find(&rows)
+		require.NoError(t, tx.Error)
+		assert.Contains(t, tx.Statement.Vars, int64(1_000_000+legacyTaskLogWindowSeconds))
+	})
+
+	t.Run("ClickHouse escapes with backslashes and takes no ESCAPE clause", func(t *testing.T) {
+		common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+		sql, vars := built(t)
+		assert.Contains(t, sql, `(request_id = '' OR request_id IS NULL) AND other LIKE ? `)
+		assert.NotContains(t, sql, "ESCAPE", "ClickHouse does not accept the ESCAPE clause the other engines use")
+		assert.Contains(t, vars, `%"task\_id":"task\_legacy\_dialect"%`)
+	})
+}
+
 // 提交回执按用户、幂等键和时间窗定位意向行。
 func TestFindTaskSubmitIntentsByIdempotencyKey(t *testing.T) {
 	resetTaskTerminalLedger(t)

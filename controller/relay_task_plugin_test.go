@@ -210,7 +210,7 @@ func TestExecuteTaskSubmissionIdempotentReplaySkipsUpstreamAndRefund(t *testing.
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
 	events := make([]string, 0, 4)
 	database := setupTaskSubmissionDatabase(t, true, &events)
-	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	migrateTaskFixtureTables(t, database, &model.TaskSubmitIntent{})
 	billing := &taskSubmissionTestBilling{events: &events}
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
@@ -252,7 +252,7 @@ func TestExecuteTaskSubmissionIdempotencyConflictRejectsDifferentBody(t *testing
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
 	events := make([]string, 0, 4)
 	database := setupTaskSubmissionDatabase(t, true, &events)
-	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	migrateTaskFixtureTables(t, database, &model.TaskSubmitIntent{})
 	billing := &taskSubmissionTestBilling{events: &events}
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
@@ -289,7 +289,7 @@ func TestExecuteTaskSubmissionUnknownOutcomeBlocksReplay(t *testing.T) {
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
 	events := make([]string, 0, 4)
 	database := setupTaskSubmissionDatabase(t, true, &events)
-	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	migrateTaskFixtureTables(t, database, &model.TaskSubmitIntent{})
 	billing := &taskSubmissionTestBilling{events: &events}
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
@@ -330,7 +330,7 @@ func TestExecuteTaskSubmissionProviderRejectedRefunds(t *testing.T) {
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
 	events := make([]string, 0, 4)
 	database := setupTaskSubmissionDatabase(t, true, &events)
-	require.NoError(t, database.AutoMigrate(&model.TaskSubmitIntent{}))
+	migrateTaskFixtureTables(t, database, &model.TaskSubmitIntent{})
 	billing := &taskSubmissionTestBilling{events: &events}
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
@@ -788,7 +788,8 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	default:
 		t.Fatalf("unsupported test dialect %q", dialect)
 	}
-	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("tsubmit_%d_", time.Now().UnixNano())}})
+	prefix := fmt.Sprintf("tsubmit_%d_", time.Now().UnixNano())
+	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: prefix}})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
@@ -798,7 +799,10 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(models...))
-	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(models...)) })
+	t.Cleanup(func() {
+		require.NoError(t, db.Migrator().DropTable(models...))
+		assertNoDialectFixtureTablesLeft(t, db, prefix)
+	})
 	var version string
 	if dialect == common.DatabaseTypeSQLite {
 		require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
@@ -807,6 +811,26 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	}
 	t.Logf("database: %s %s", dialect, version)
 	return db, dialect
+}
+
+// assertNoDialectFixtureTablesLeft guards the cleanup of openTaskDialectDatabase.
+// Un-dropped prefixed tables are not just clutter: PostgreSQL index names are
+// schema-scoped, so a leftover table keeps the name of uk_task_submit_intent
+// and a later fixture's CREATE UNIQUE INDEX IF NOT EXISTS is silently skipped,
+// leaving TestTaskIntentAndBlobDatabase without its unique constraint. Extra
+// models migrated after openTaskDialectDatabase must go through
+// migrateTaskFixtureTables so their tables are dropped before this check.
+func assertNoDialectFixtureTablesLeft(t *testing.T, db *gorm.DB, prefix string) {
+	t.Helper()
+	tables, err := db.Migrator().GetTables()
+	require.NoError(t, err)
+	var left []string
+	for _, table := range tables {
+		if strings.HasPrefix(table, prefix) {
+			left = append(left, table)
+		}
+	}
+	require.Empty(t, left, "dialect fixture tables were left behind; migrate extra models through migrateTaskFixtureTables")
 }
 
 func TestTaskIntentAndBlobDatabase(t *testing.T) {

@@ -148,7 +148,8 @@
 
 同步回执的 `#request` 条目稳定存在：有消费日志时来自日志（`log_id`、金额取自日志）；hold 已知但日志不可得（读失败、关闭、清理、写失败，或还在途）时，
 由 hold 补一条 `entry_id={request_id}#request`、`stage=request`、`type=consume`、`quota=hold.Quota`、`created_at=hold` 的释放时间（未释放时取预约时间）、`log_id=null` 的条目。
-违规费与退款条目仍来自日志（`#violation_fee`、`#refund`）。
+违规费与退款条目仍来自日志（`#violation_fee`、`#refund`）。由 hold 补出的条目金额是预占额，同步调用的金额一律以 `settlement` 与
+`amount_source` 为准，不要对 `entries` 求和（边界与下游登记口径见 §9 第 12 条）。
 
 违规费在同一请求 ID 下追加一条消费日志，回执里是一条 `entry_id = {request_id}#violation_fee` 的独立条目。
 异步任务的提交、结算、退款日志也带着提交请求的 ID，而提交日志在任务结清之前就写了，所以同步回执不读它们：
@@ -415,10 +416,12 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `apply
    - 回滚窗口里 quota 回写失败的任务拿不到全额退款证据，按 `rollback_window_unverified` 转人工，不自动退款或记账。
 
    回退查询本身：按请求 ID 已经找到该任务任一条结算 / 退款日志时跳过；否则限定在 `created_at` 窗口里——有 `finish_time`
-   的任务是 `[finish_time − 60s, max(finish_time, submit_time) + 10min]`，没有 `finish_time` 的是 `[submit_time − 60s, submit_time + 73h]`
+   的任务是 `[submit_time − 60s, max(finish_time, submit_time) + 10min]`（下界取提交时间：提交日志写在提交时刻），没有 `finish_time` 的是 `[submit_time − 60s, submit_time + 73h]`
    （覆盖 72 小时超时扫描）。窗口供 `created_at` 索引使用（实测 PG 走 `idx_created_at_id (created_at, id)`，也可能选
-   `idx_created_at_type (created_at, type)`），`other LIKE` 只算窗内的行；任务 ID 里的 `_` 用 `ESCAPE '!'` 转义，
+   `idx_created_at_type (created_at, type)`），`other LIKE` 只算窗内的行。转义沿用仓库对日志 `LIKE` 的既有约定（`model/log.go` 的
+   `buildLogLikeCondition`）：日志库是 ClickHouse 时用反斜杠转义 `_`、不带 `ESCAPE` 子句，其余引擎用 `ESCAPE '!'`。
    含 `%`、`\`、引号、`!` 的任务 ID 跳过回退，`submit_time` 为 0 的任务不做回退——证据缺失时按「转人工」方向处理，不会自动动钱。
+   **ClickHouse 日志库未经实测**：只按约定对齐了转义，回退查询与按 `id` 排序在 ClickHouse 上的行为没有验证。
 8. **管线 I 早于本次改动写入的任务没有提交请求 ID 与归因。** `private_data.submit_request_id` / `wischoicer` 是本次补进投影的；
    那之前创建的图片任务回执 `subject.request_id` 为空、无 `attribution`，日志条目按 `other.task_id` 回退查找。
 9. **栅栏管不到资金调用本身。** 台账的每次推进都以认领轮次为条件，但资金函数是一次普通的数据库调用：原 worker 卡在资金调用里
@@ -431,8 +434,24 @@ master 节点每 60 秒一轮，防重入，每轮最多 200 行（超期 `apply
 11. **旧日志的 `entry_id` 仍有一条按顺序推断的兜底。** 带 `billing_stage` 的日志（本 PR 之后写的）不靠顺序；盖阶段之前写的差额
     结算日志按 `other.actual_quota` 识别为 `#settle`；两者都没有的 consume 日志按「第一条 consume 是提交」推断——提交日志被
     清理后条目名会变。只影响存量任务（回执 `legacy_derived`，`authoritative=false`）。
-12. **提交回执的 `entries` 为空。** 提交意向没有阶段日志；提交被接受后回执指向任务，条目改由任务台账给出。
-    同步回执在 hold 未知（连 hold 都没有）时按 404 处理；hold 仍在途时 `#request` 条目的 `quota` 是 hold 的预占额，不是最终实扣。
+12. **提交回执的 `entries` 为空；同步回执由 hold 补出的 `#request` 条目金额是预占额，不是实扣。** 提交意向没有阶段日志，
+    提交被接受后回执指向任务，条目改由任务台账给出。同步回执在 hold 未知（连 hold 都没有）时按 404 处理；hold 已知而消费日志
+    不可得时，回执补一条 `entry_id={request_id}#request`、`stage=request`、`type=consume`、`quota=hold` 预占额、`log_id=null` 的条目
+    （不带 `request_id` 字段）。它出现在这些情形里，**都与 `settlement` 不自洽**——不能像任务回执那样用 `#submit` / `#settle` /
+    `#refund` 加减出净额：
+
+    | 情形 | `settlement` | `#request` 条目 |
+    |---|---|---|
+    | hold 仍在途 | `pending`，`final=false` | `consume`、预占额 |
+    | hold 以 `refund` 释放、没有日志 | `refunded`，`final=true`，`amount_source=unavailable` | 仍是 `consume`、预占额；**不会**补 `#refund` |
+    | hold 以 `reclaim` 释放 | `unknown`，`final=false` | 仍是 `consume`、预占额 |
+    | 日志库瞬时不可读（日志实际存在） | 状态由 hold 给出，`amount_source=unavailable` | 暂时是预占额；日志恢复后**同一个 `entry_id`** 变成日志实扣并带上 `log_id` |
+    | 消费日志关闭 / 写失败 | 状态由 hold 给出，`amount_source=unavailable` | 一直是预占额 |
+
+    这类条目的用途只有两个：给出稳定的提供方回执 ID；表明这次调用存在过。同步调用的金额一律以 `settlement` 与 `amount_source`
+    为准，不要对 `entries` 求和。**下游登记口径**：`log_id=null`（即 `amount_source≠log`）的 `#request` 条目不得用它的 `quota`
+    登记或结算金额，等 `amount_source=log` 后按日志金额登记；`state=unknown`，或 `refunded` 且 `amount_source=unavailable` 时转人工核对，
+    不按条目金额入账——User 侧对同一个回执 ID 换金额登记会得到 409 `QUOTA_RECEIPT_CONFLICT`。
 
 ## 10. fee-read 明细
 
