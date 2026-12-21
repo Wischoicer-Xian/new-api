@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import { createInstance } from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -261,22 +261,31 @@ it('shows real creation time for mixed workbench/API history, never a source or 
             expireTime: 0,
             source: 'workbench',
           },
+          {
+            ...order,
+            orderNo: 'WB-PEND',
+            status: 'PENDING_PAYMENT',
+            createTime: 1_700_000_300,
+            codeUrl: 'weixin://cross-link-leak',
+            expireTime: 1_700_001_200,
+          },
         ],
         nextCursor: '',
       },
     },
   } as never)
-  const { container } = renderWithI18n(
+  renderWithI18n(
     <WischoicerRechargeHistoryDialog open onOpenChange={vi.fn()} />
   )
 
   await screen.findByText('WB-CLOSED')
   // Every row carries a real creation time; closed unpaid rows are no longer time-less.
   const created = screen.getAllByText(/^创建时间:/)
-  expect(created).toHaveLength(3)
+  expect(created).toHaveLength(4)
   expect(created[0]).toHaveTextContent(formatExpectedDate(1_700_000_000))
   expect(created[1]).toHaveTextContent(formatExpectedDate(1_700_000_100))
   expect(created[2]).toHaveTextContent(formatExpectedDate(1_700_000_200))
+  expect(created[3]).toHaveTextContent(formatExpectedDate(1_700_000_300))
   // Paid orders additionally show the payment time; the QR window is never a
   // stand-in for a create time once createTime exists.
   expect(screen.getAllByText(/^支付时间:/)).toHaveLength(1)
@@ -286,8 +295,19 @@ it('shows real creation time for mixed workbench/API history, never a source or 
   expect(closedRow).not.toBeNull()
   expect(closedRow).toHaveTextContent('创建时间:')
   expect(closedRow).not.toHaveTextContent('支付时间:')
-  const text = (container.textContent ?? '').toLowerCase()
-  for (const unsafe of ['quota', '123456', 'source', '来源', 'workbench', 'token']) {
+  // #99 跨端只读：工作台发起的在途单即使下游误带 codeUrl/expireTime，
+  // 历史弹窗也不渲染任何二维码或续付入口，且不拿过期时间当创建时间。
+  const crossLinkRow = screen.getByText('WB-PEND').closest('.rounded-lg')
+  expect(crossLinkRow).not.toBeNull()
+  expect(crossLinkRow).toHaveTextContent('创建时间:')
+  expect(crossLinkRow).not.toHaveTextContent('有效期至:')
+  expect(crossLinkRow?.querySelector('img, canvas, a')).toBeNull()
+  expect(within(crossLinkRow as HTMLElement).queryByRole('link')).toBeNull()
+  expect(within(crossLinkRow as HTMLElement).queryByRole('img')).toBeNull()
+  // Only the order-number copy button is present; no resume/QR action.
+  expect(within(crossLinkRow as HTMLElement).getAllByRole('button')).toHaveLength(1)
+  const text = (document.body.textContent ?? '').toLowerCase()
+  for (const unsafe of ['quota', '123456', 'source', '来源', 'workbench', 'token', 'weixin://', '二维码', '续付']) {
     expect(text).not.toContain(unsafe)
   }
 })
@@ -385,7 +405,10 @@ it('appends a mixed cursor page without duplicates or internal fields', async ()
   await act(async () => { loadMore.click() })
   await screen.findByText('PAGE2-W')
   expect(getSpy).toHaveBeenCalledWith(expect.stringContaining('cursor=C1'), expect.anything())
-  const rows = container.querySelectorAll('.rounded-lg')
+  // Rows render in the dialog portal; assert the mixed page actually appended
+  // exactly one new row instead of leaving an unused query behind.
+  const rows = document.querySelectorAll('.rounded-lg')
+  expect(rows).toHaveLength(3)
   expect(screen.getAllByText(/^创建时间:/)).toHaveLength(3)
   expect(screen.getAllByText(/^支付时间:/)).toHaveLength(2)
   expect(screen.getAllByRole('code')).toHaveLength(3)
