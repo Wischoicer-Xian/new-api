@@ -266,6 +266,7 @@ func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
 		"POST /api/wallet/recharges":                "wallet:write",
 		"GET /api/wallet/recharges":                 "wallet:read",
 		"GET /api/wallet/recharges/config":          "wallet:read",
+		"GET /api/wallet/recharges/promotion":       "wallet:read",
 		"GET /api/wallet/recharges/solvency":        "wallet:read",
 		"GET /api/wallet/recharges/:orderNo":        "wallet:read",
 		"GET /api/wallet/recharges/:orderNo/credit": "wallet:read",

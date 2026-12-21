@@ -7872,11 +7872,19 @@
     "History": "充值記錄",
     "Payment time": "付款時間",
     "Valid until": "有效期限",
-    "By clicking sign in, you agree to our": "點擊登入即表示您同意我們的",
-    "By creating an account, you agree to our": "建立帳戶即表示您同意我們的",
     "Plugin routes": "外掛路由",
     "{{on}} of {{total}} on": "已開啟 {{on}}/{{total}}",
     "List available models": "列出可用模型",
-    "Read upstream resource": "讀取上游資源"
+    "Read upstream resource": "讀取上游資源",
+    "Promotion": "活動",
+    "Recharge promotion": "充值優惠",
+    "Promotion ends at {{time}}": "活動截止 {{time}}",
+    "Credited balance is never discounted": "到帳餘額不打折",
+    "Credited balance": "充值餘額",
+    "WeChat payment": "微信實付",
+    "Discounted WeChat payment": "優惠後實付",
+    "You save this time": "本次節省",
+    "Actual payment": "實付",
+    "Price unavailable, please try again later": "價格暫不可用，請稍後再試"
   }
 }

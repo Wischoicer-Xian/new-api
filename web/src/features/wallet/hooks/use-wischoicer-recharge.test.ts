@@ -46,11 +46,13 @@ const api = {
   create: mock<(req: unknown) => Promise<unknown>>(),
   get: mock<(orderNo: string) => Promise<unknown>>(),
   available: mock<() => Promise<unknown>>(),
+  promotion: mock<() => Promise<unknown>>(),
 }
 
 await mock.module(apiPath, () => ({
   createWischoicerRecharge: (req: unknown) => api.create(req),
   getWischoicerRecharge: (orderNo: string) => api.get(orderNo),
+  getWischoicerRechargePromotion: () => api.promotion(),
   isWischoicerRechargeAvailable: () => api.available(),
 }))
 
@@ -98,6 +100,12 @@ beforeEach(() => {
   api.create.mockClear()
   api.get.mockClear()
   api.available.mockClear()
+  api.promotion.mockClear()
+  // 默认无活动；测试用 mockResolvedValueOnce 覆盖。
+  api.promotion.mockResolvedValue({
+    success: true,
+    data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
+  })
 })
 
 afterEach(() => {
@@ -249,6 +257,65 @@ describe('useWischoicerRecharge — recovery & cross-user ownership', () => {
     // The foreign intent is discarded so it can't bite a later recovery either.
     expect(readPending()).toBeNull()
 
+    unmount()
+  })
+})
+
+describe('useWischoicerRecharge — promotion config fail-closed (#98)', () => {
+  it.each([
+    { name: 'non-success response', value: { success: false, message: '价格暂不可用，请稍后再试' } },
+    { name: 'empty response', value: undefined },
+  ])('disables ordering on $name without creating an order', async ({ value }) => {
+    api.available.mockResolvedValue(true)
+    api.promotion.mockResolvedValue(value)
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    expect(result.current.promotionUnavailable).toBe(true)
+    expect(result.current.promotion).toBeNull()
+
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.create).not.toHaveBeenCalled()
+    expect(readPending()).toBeNull()
+    unmount()
+  })
+
+  it('keeps ordering enabled when the config says full price', async () => {
+    api.available.mockResolvedValue(true)
+    api.create.mockResolvedValue({
+      success: true,
+      data: {
+        orderNo: 'ORD-FULL',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        payAmountCents: 5000,
+        discountBasisPoints: 10000,
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50))
+    })
+    expect(result.current.promotionUnavailable).toBe(false)
+    expect(result.current.promotion?.active).toBe(false)
+
+    let ok = false
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(true)
+    // 权威实付字段随订单投影进 state；hook 不自行推算折扣。
+    expect(result.current.order?.payAmountCents).toBe(5000)
+    expect(result.current.order?.discountBasisPoints).toBe(10000)
     unmount()
   })
 })

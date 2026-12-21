@@ -23,6 +23,7 @@ import { toast } from 'sonner'
 import {
   createWischoicerRecharge,
   getWischoicerRecharge,
+  getWischoicerRechargePromotion,
   isWischoicerRechargeAvailable,
 } from '../api'
 import {
@@ -36,9 +37,11 @@ import {
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
+  toSafePromotion,
   toSafeRechargeView,
   writePendingRecharge,
   type WischoicerRechargePhase,
+  type WischoicerRechargePromotion,
   type WischoicerWalletRechargeView,
 } from '../lib/wischoicer-recharge'
 
@@ -60,6 +63,11 @@ export interface UseWischoicerRechargeResult {
   creating: boolean
   /** Safe, user-facing error message (never an internal code). */
   error: string | null
+  /** Read-only promotion config; null while probing, false-ish unavailable
+   * state is represented by `promotionUnavailable`. */
+  promotion: WischoicerRechargePromotion | null
+  /** True when the promotion config could not be read: ordering is disabled. */
+  promotionUnavailable: boolean
   /** Create an order for a tier (amountCents). Returns true on success. */
   createOrder: (amountCents: number) => Promise<boolean>
   /** Drop the active order so the user can pick another tier. */
@@ -94,6 +102,8 @@ export function useWischoicerRecharge(
   const [expired, setExpired] = useState(false)
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [promotion, setPromotion] = useState<WischoicerRechargePromotion | null>(null)
+  const [promotionUnavailable, setPromotionUnavailable] = useState(false)
 
   // Latest order without re-subscribing the polling effect on every poll tick.
   const orderRef = useRef<WischoicerWalletRechargeView | null>(null)
@@ -181,6 +191,20 @@ export function useWischoicerRecharge(
       setAvailable(ok)
       if (!ok) return
 
+      // Read-only promotion config. Fail-closed: any failure disables ordering
+      // so no order is created at an unverified price.
+      try {
+        const res = await getWischoicerRechargePromotion()
+        if (cancelled || !mountedRef.current) return
+        if (res?.success && res.data) {
+          setPromotion(toSafePromotion(res.data))
+        } else {
+          setPromotionUnavailable(true)
+        }
+      } catch {
+        if (!cancelled && mountedRef.current) setPromotionUnavailable(true)
+      }
+
       if (!pending) return
       // Cross-user guard: never re-POST/GET another user's leftover intent —
       // that would turn A's clientRequestId into B's order under B's session.
@@ -263,6 +287,14 @@ export function useWischoicerRecharge(
   const createOrder = useCallback(
     async (amountCents: number) => {
       setError(null)
+
+      // Fail-closed: never create an order when pricing is unavailable.
+      if (promotionUnavailable) {
+        const msg = i18next.t('Price unavailable, please try again later')
+        setError(msg)
+        toast.error(msg)
+        return false
+      }
 
       // UI guard only — the server still authoritatively enforces the tiers.
       if (!isWischoicerRechargeTier(amountCents)) {
@@ -347,7 +379,7 @@ export function useWischoicerRecharge(
         if (mountedRef.current) setCreating(false)
       }
     },
-    [applyOrder, handleTerminalPhase, tickCountdown]
+    [applyOrder, handleTerminalPhase, promotionUnavailable, tickCountdown]
   )
 
   const reset = useCallback(() => {
@@ -372,6 +404,8 @@ export function useWischoicerRecharge(
     expired,
     creating,
     error,
+    promotion,
+    promotionUnavailable,
     createOrder,
     reset,
     clearError,

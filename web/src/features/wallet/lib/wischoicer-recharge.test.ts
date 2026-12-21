@@ -40,7 +40,11 @@ import {
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
+  SAFE_PROMOTION_KEYS,
   SAFE_RECHARGE_VIEW_KEYS,
+  authoritativePayAmountCents,
+  rechargeSavingsCents,
+  toSafePromotion,
   toSafeRechargeList,
   toSafeRechargeView,
   writePendingRecharge,
@@ -420,5 +424,74 @@ describe('wischoicer recharge — no-leak projection', () => {
     expect(toSafeRechargeList(null)).toEqual([])
     expect(toSafeRechargeList('nope')).toEqual([])
     expect(toSafeRechargeList(undefined)).toEqual([])
+  })
+})
+
+describe('wischoicer recharge — authoritative payment & promotion config (#98)', () => {
+  it('projects only the authoritative pay fields and never derives pay from a discount', () => {
+    const view = toSafeRechargeView({
+      orderNo: 'ORD-P',
+      amountCents: 5000,
+      currency: 'CNY',
+      status: 'PENDING_PAYMENT',
+      payAmountCents: 4500,
+      discountBasisPoints: 9000,
+      quota: 987654321,
+      token: 't',
+      serviceName: 'wischoicer-billing',
+    })
+    expect(view.payAmountCents).toBe(4500)
+    expect(view.discountBasisPoints).toBe(9000)
+    // 4500 is the frozen server value; a client-side 5000*9000/10000 would
+    // coincidentally match here, but the source is the response field only.
+    expect(authoritativePayAmountCents(view)).toBe(4500)
+    expect(rechargeSavingsCents(view)).toBe(500)
+    expect(authoritativePayAmountCents(toSafeRechargeView({
+      orderNo: 'ORD-NO-PAY', amountCents: 5000, discountBasisPoints: 0,
+    }))).toBe(5000)
+    expect(rechargeSavingsCents(toSafeRechargeView({
+      orderNo: 'ORD-NO-PAY', amountCents: 5000, discountBasisPoints: 0,
+    }))).toBe(0)
+    const allowed = new Set<string>(SAFE_RECHARGE_VIEW_KEYS)
+    for (const key of Object.keys(view)) {
+      expect(allowed.has(key)).toBe(true)
+    }
+    expect(view).not.toHaveProperty('quota')
+    expect(view).not.toHaveProperty('token')
+    expect(view).not.toHaveProperty('serviceName')
+  })
+
+  it('projects only the display-safe promotion config fields', () => {
+    const view = toSafePromotion({
+      currency: 'CNY',
+      campaignName: '九折活动',
+      discountBasisPoints: 9000,
+      startAt: 1_700_000_000,
+      endAt: 1_700_086_400,
+      active: true,
+      quota: 987654321,
+      token: 't',
+      billingService: 'wischoicer-billing',
+      internalCode: 'PROMOTION_UNAVAILABLE',
+    })
+    expect(view.campaignName).toBe('九折活动')
+    expect(view.discountBasisPoints).toBe(9000)
+    expect(view.startAt).toBe(1_700_000_000)
+    expect(view.endAt).toBe(1_700_086_400)
+    expect(view.active).toBe(true)
+    const allowed = new Set<string>(SAFE_PROMOTION_KEYS)
+    for (const key of Object.keys(view)) {
+      expect(allowed.has(key)).toBe(true)
+    }
+    // No activity means full price and no promotion block.
+    expect(toSafePromotion({ discountBasisPoints: 10000, active: false })).toEqual({
+      currency: 'CNY',
+      discountBasisPoints: 10000,
+      active: false,
+    })
+    // Missing / unsafe config never becomes a zero or default discount.
+    expect(toSafePromotion(null).discountBasisPoints).toBe(10000)
+    expect(toSafePromotion(null).active).toBe(false)
+    expect(toSafePromotion({ discountBasisPoints: 0, active: true }).discountBasisPoints).toBe(10000)
   })
 })

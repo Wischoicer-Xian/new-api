@@ -31,7 +31,12 @@ import {
   WISCHOICER_RECHARGE_TIERS_CENTS,
   isWischoicerRechargeTerminal,
 } from '../lib/wischoicer-recharge'
-import { getWischoicerPhaseStatus } from '../lib/wischoicer-recharge-ui'
+import {
+  formatPromotionEndAt,
+  getWischoicerPhaseStatus,
+  getWischoicerRechargeAmountLines,
+  hasActiveRechargePromotion,
+} from '../lib/wischoicer-recharge-ui'
 import { WischoicerRechargeHistoryDialog } from './dialogs/wischoicer-recharge-history-dialog'
 import { WischoicerRechargeQrDialog } from './dialogs/wischoicer-recharge-qr-dialog'
 
@@ -60,6 +65,13 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
     }
   }
 
+  const promotion = recharge.promotion
+  const showPromotion = hasActiveRechargePromotion(promotion)
+  // 选定档位 = 已有活动订单：充值余额、微信实付与本次节省都取订单响应的权威实付。
+  const amountLines = recharge.order
+    ? getWischoicerRechargeAmountLines(recharge.order)
+    : null
+  const orderingDisabled = recharge.creating || recharge.promotionUnavailable
   const hasActiveOrder =
     !!recharge.order && !isWischoicerRechargeTerminal(recharge.phase)
   const status = recharge.order
@@ -89,7 +101,7 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
               <Button
                 key={cents}
                 variant='outline'
-                disabled={recharge.creating}
+                disabled={orderingDisabled}
                 onClick={() => handleTier(cents)}
                 className='h-12 text-base font-semibold'
               >
@@ -104,6 +116,62 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
               max: WISCHOICER_RECHARGE_MAX_CENTS / 100,
             })}
           </p>
+
+          {showPromotion && promotion ? (
+            <div className='border-success/30 bg-success/5 flex flex-col gap-1 rounded-lg border p-3'>
+              <div className='flex items-center gap-2'>
+                <span className='bg-success/15 text-success rounded px-2 py-0.5 text-xs font-semibold'>
+                  {t('Promotion')}
+                </span>
+                <span className='text-foreground text-sm font-medium'>
+                  {promotion.campaignName || t('Recharge promotion')}
+                </span>
+              </div>
+              {promotion.endAt ? (
+                <div className='text-muted-foreground text-xs'>
+                  {formatPromotionEndAt(promotion.endAt, t)}
+                </div>
+              ) : null}
+              <div className='text-muted-foreground text-xs'>
+                {t('Credited balance is never discounted')}
+              </div>
+            </div>
+          ) : null}
+
+          {amountLines ? (
+            <div className='flex flex-col gap-1 rounded-lg border border-dashed p-3'>
+              <div className='flex items-center justify-between text-sm'>
+                <span className='text-muted-foreground'>
+                  {t('Credited balance')}
+                </span>
+                <span className='text-foreground font-semibold tabular-nums'>
+                  ¥{amountLines.balanceYuan}
+                </span>
+              </div>
+              <div className='flex items-center justify-between text-sm'>
+                <span className='text-muted-foreground'>
+                  {t('WeChat payment')}
+                </span>
+                <span className='text-foreground font-semibold tabular-nums'>
+                  ¥{amountLines.payYuan}
+                </span>
+              </div>
+              {amountLines.hasSavings ? (
+                <div className='text-success flex items-center justify-between text-xs'>
+                  <span>{t('You save this time')}</span>
+                  <span className='font-semibold tabular-nums'>
+                    ¥{amountLines.savingsYuan}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {recharge.promotionUnavailable ? (
+            <p className='text-destructive text-xs'>
+              {t('Price unavailable, please try again later')}
+            </p>
+          ) : null}
 
           {recharge.creating ? (
             <div className='text-muted-foreground flex items-center gap-2 text-sm'>
