@@ -62,8 +62,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Org packages are made public once via package settings; the
+          # workflow token cannot manage org package visibility.
           gh api --method PATCH \
-            "/orgs/${OWNER}/packages/container/${PKG}" -f visibility=public
+            "/orgs/${OWNER}/packages/container/${PKG}" -f visibility=public || true
 
       # Every push adds a tag and leaves the old develop manifest untagged;
       # both count against the shared 500 MB Actions/Packages allowance. Keep
