@@ -1620,7 +1620,12 @@ func TestPollFailureCutoff_SettlesTrackedTaskThroughLedger(t *testing.T) {
 	receipt := taskReceiptOf(t, &reloaded)
 	assert.Equal(t, ReceiptStateRefunded, receipt.Settlement.State)
 	assert.True(t, receipt.Settlement.Final)
+
+	// 迟到的又一次轮询失败（重复终态回调）：任务已是 FAILURE，收尾经已 applied 的台账，不再动钱。
+	require.NoError(t, recordPollFailure(context.Background(), &mockAdaptor{}, task, model.TaskStatusFailure, pollClassTransient, 500, "upstream unavailable"))
 	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "a later pass does not refund again")
+	assert.Equal(t, int64(1), countLogs(t), "still one refund log")
+	assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, task).State)
 }
 
 func terminalLedgerOrNil(t *testing.T, task *model.Task) *model.TaskBillingLedger {
@@ -2574,6 +2579,64 @@ func TestTrackedTerminalSettlement_LateFundingAfterSupersedeIsAlerted(t *testing
 
 	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the superseded worker's refund landed")
 	assert.Contains(t, alerts.String(), fmt.Sprintf("task_settlement_late_funding: ledger_id=%d task_db_id=%d task_id=task_late_funding user_id=%d attempt=1 kind=refund pre_quota=50 final_quota=0",
+		ledger.ID, task.ID, acct.userID))
+}
+
+// needs-review 分支的晚到资金告警：钱已动而回写没完成（资金结果 NeedsReview），且这一轮在资金调用期间
+// 被赶下台、行已被人工收口。pinned 转人工匹配不到这一行，task_settlement_late_funding 是这笔钱唯一的发现手段。
+func TestTrackedTerminalSettlement_LateFundingOnNeedsReviewIsAlerted(t *testing.T) {
+	ctx := context.Background()
+	resetTaskTerminalSettlement(t)
+	alerts := captureSysErrors(t)
+	acct := newSettleAccount(t, 640, 10_000, false)
+	task := acct.task(t, "task_late_funding_review", model.TaskStatusFailure, 50, true, false)
+	ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+	require.NoError(t, err)
+	written, err := model.WriteTaskTerminalPlan(ledger.ID, trackedTerminalRefundPlan(task, "upstream failed"))
+	require.NoError(t, err)
+	require.True(t, written)
+	// 退款落库之后的 tasks.quota 回写失败：资金结果按「钱已动、回写未完成」上报。
+	writeBack := injectTableWriteFailure(t, "update", "tasks", "quota")
+
+	// 在退款的钱包更新那一刻：超期扫描把行转人工，操作者没对照到这笔（它还没落）就 funds_handled 收口。
+	// 回调里只能用 tx 执行（SQLite 测试库单连接，另开连接会死锁）。
+	const callback = "test:task_terminal_supersede_during_funding_review"
+	fired := int32(0)
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Table != "users" || atomic.SwapInt32(&fired, 1) == 1 {
+			return
+		}
+		now := common.GetTimestamp()
+		// 1) 超期扫描：applying（attempt 1）→ manual_review。
+		if err := tx.Exec("UPDATE task_billing_ledgers SET state = ?, last_error = ?, next_run_at = 0, updated_at = ? WHERE id = ? AND state = ? AND attempt_count = 1",
+			model.BillingStateManualReview, model.TaskTerminalReasonApplyingStuck, now, ledger.ID, model.BillingStateApplying).Error; err != nil {
+			_ = tx.AddError(err)
+			return
+		}
+		// 2) 操作者没对照到这笔就 funds_handled 收口。
+		closure := trackedTerminalRefundPlan(task, "upstream failed")
+		closure.AppliedBy, closure.NetQuota, closure.ReviewReason = model.TaskTerminalAppliedByManual, 50, ""
+		snapshot, err := closure.JSON()
+		if err != nil {
+			_ = tx.AddError(err)
+			return
+		}
+		if err := tx.Exec("UPDATE task_billing_ledgers SET state = ?, billing_snapshot = ?, last_error = '', next_run_at = 0, updated_at = ? WHERE id = ? AND state = ?",
+			model.BillingStateApplied, json.RawMessage(snapshot), now, ledger.ID, model.BillingStateManualReview).Error; err != nil {
+			_ = tx.AddError(err)
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+
+	SettleTrackedTerminalFailure(ctx, task, "upstream failed")
+
+	assert.Equal(t, int32(1), atomic.LoadInt32(&fired), "the row was superseded during the money call")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&writeBack.hits), "the quota write-back was attempted and failed")
+	assert.Equal(t, 50, getTaskQuota(t, task.ID), "the write-back did not land; only the wallet reflects the refund")
+	assert.Equal(t, acct.wallet+50, getUserQuota(t, acct.userID), "the superseded worker's refund landed once")
+	assert.Equal(t, model.BillingStateApplied, terminalLedgerOf(t, task).State, "the operator's closure stands; the pinned review transition matched nothing")
+	assert.Equal(t, 1, bytes.Count(alerts.Bytes(), []byte("task_settlement_late_funding:")), "one fixed-key alert for the money that landed after the row moved on")
+	assert.Contains(t, alerts.String(), fmt.Sprintf("task_settlement_late_funding: ledger_id=%d task_db_id=%d task_id=task_late_funding_review user_id=%d attempt=1 kind=refund pre_quota=50 final_quota=0",
 		ledger.ID, task.ID, acct.userID))
 }
 

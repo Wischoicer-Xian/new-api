@@ -1801,8 +1801,11 @@ func setupSubmissionDatabaseWithLogs(t *testing.T, events *[]string) *gorm.DB {
 
 // migrateTaskFixtureTables migrates extra fixture models on an already opened
 // dialect database and registers their DropTable cleanup. openTaskDialectDatabase
-// only drops the models it was given, so anything migrated afterwards would leak
-// in external dialect test databases.
+// only drops the models it was given, so anything migrated afterwards must go
+// through this helper: besides leaking tables into external dialect databases,
+// a leftover table's schema-scoped index name (PostgreSQL) makes a later
+// fixture's CREATE INDEX IF NOT EXISTS a no-op. openTaskDialectDatabase's
+// cleanup fails when any prefixed table is still there.
 func migrateTaskFixtureTables(t *testing.T, database *gorm.DB, models ...any) {
 	t.Helper()
 	require.NoError(t, database.AutoMigrate(models...))
@@ -2162,4 +2165,164 @@ func TestTaskReceipt_EntriesAreStableStageEntries(t *testing.T) {
 		assert.Nil(t, cleaned.Entries[1].LogID)
 		assert.True(t, cleaned.Settlement.Final)
 	})
+}
+
+// 结算阶段条目的三个分支按条目断言（settledEntrySpec）：条目金额是下游按 entry_id 去重与登记的输入，
+// 不能只断言 settlement——退差 → `#refund` 差额；受限子 Key 夹到预扣 → 0 额 `#settle`；
+// 人工 `funds_handled` 按声明的 `net_quota` 生成 `#refund` / `#settle`。
+func TestTaskReceipt_SettledEntryAmountsFollowThePlan(t *testing.T) {
+	f := setupReceiptTest(t)
+
+	t.Run("a partial refund books the difference as #refund", func(t *testing.T) {
+		partial := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+		f.settle(partial, 28)
+		receipt := taskReceipt(t, partial)
+		assert.Equal(t, service.ReceiptStatePartialRefunded, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		require.Len(t, receipt.Entries, 2)
+		assert.Equal(t, []string{partial.TaskID + "#submit", partial.TaskID + "#refund"}, receiptEntryIDs(receipt))
+		assert.Equal(t, "consume", receipt.Entries[0].Type)
+		assert.Equal(t, 50, receipt.Entries[0].Quota)
+		assert.Nil(t, receipt.Entries[0].LogID)
+		assert.Equal(t, "refund", receipt.Entries[1].Stage)
+		assert.Equal(t, "refund", receipt.Entries[1].Type)
+		assert.Equal(t, 22, receipt.Entries[1].Quota, "pre 50 - final 28")
+		assert.NotNil(t, receipt.Entries[1].LogID, "the difference refund log is attached")
+		assert.Equal(t, receipt.Settlement.SettledAt, receipt.Entries[1].CreatedAt)
+		assert.Equal(t, 22, quotaValue(receipt.Settlement.RefundQuota))
+		assert.Equal(t, 28, quotaValue(receipt.Settlement.NetChargedQuota))
+	})
+
+	t.Run("a strict settlement clamped to the reserve books a zero #settle", func(t *testing.T) {
+		clamped := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken, func(task *model.Task) {
+			task.PrivateData.StrictQuotaCap = true
+		})
+		f.settle(clamped, 500)
+		receipt := taskReceipt(t, clamped)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.True(t, receipt.Settlement.Final)
+		assert.True(t, receipt.Settlement.Clamped)
+		assert.Equal(t, service.ReceiptKindNone, receipt.Settlement.Kind)
+		require.Len(t, receipt.Entries, 2)
+		assert.Equal(t, []string{clamped.TaskID + "#submit", clamped.TaskID + "#settle"}, receiptEntryIDs(receipt))
+		assert.Equal(t, 50, receipt.Entries[0].Quota)
+		assert.Equal(t, "settle", receipt.Entries[1].Stage)
+		assert.Equal(t, "consume", receipt.Entries[1].Type)
+		assert.Equal(t, 0, receipt.Entries[1].Quota, "the usage above the reserve is not charged")
+		assert.Nil(t, receipt.Entries[1].LogID, "a clamped settlement writes no log")
+		assert.Equal(t, receipt.Settlement.SettledAt, receipt.Entries[1].CreatedAt)
+		assert.Equal(t, 50, quotaValue(receipt.Settlement.NetChargedQuota))
+	})
+
+	// 行没有方案（只有建行时记下的预留额 50），操作者按核对后的净额收口。
+	closedWithoutPlan := func(t *testing.T, netQuota int) (*model.Task, *service.TaskReceipt) {
+		t.Helper()
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		_, err = model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonRollbackUnverified, []string{model.BillingStatePending},
+			&model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal}, common.GetTimestamp())
+		require.NoError(t, err)
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsHandled, netQuota,
+			&model.TaskTerminalManualResolution{Decision: model.TaskTerminalReviewDecisionFundsHandled, Note: "checked the wallet", AdminID: 1,
+				ResolvedAt: common.GetTimestamp()}, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, ok)
+		return task, taskReceipt(t, task)
+	}
+	for _, tc := range []struct {
+		name, wantState, wantKind string
+		netQuota                  int
+		wantStage, wantType       string
+		wantQuota                 int
+	}{
+		{name: "a net below the reserve books the returned part as #refund", netQuota: 30,
+			wantState: service.ReceiptStatePartialRefunded, wantKind: service.ReceiptKindPartialRefund, wantStage: "refund", wantType: "refund", wantQuota: 20},
+		{name: "a zero net books the whole reserve as #refund", netQuota: 0,
+			wantState: service.ReceiptStateRefunded, wantKind: service.ReceiptKindRefund, wantStage: "refund", wantType: "refund", wantQuota: 50},
+		{name: "a net above the reserve books the extra as #settle", netQuota: 70,
+			wantState: service.ReceiptStateSettled, wantKind: service.ReceiptKindCharge, wantStage: "settle", wantType: "consume", wantQuota: 20},
+	} {
+		t.Run("funds_handled "+tc.name, func(t *testing.T) {
+			task, receipt := closedWithoutPlan(t, tc.netQuota)
+			assert.Equal(t, tc.wantState, receipt.Settlement.State)
+			assert.Equal(t, tc.wantKind, receipt.Settlement.Kind)
+			assert.True(t, receipt.Settlement.Final)
+			require.Len(t, receipt.Entries, 2, "entries are built from the declared net, not from any log")
+			assert.Equal(t, []string{task.TaskID + "#submit", task.TaskID + "#" + tc.wantStage}, receiptEntryIDs(receipt))
+			assert.Equal(t, 50, receipt.Entries[0].Quota)
+			assert.Nil(t, receipt.Entries[0].LogID)
+			assert.Equal(t, tc.wantStage, receipt.Entries[1].Stage)
+			assert.Equal(t, tc.wantType, receipt.Entries[1].Type)
+			assert.Equal(t, tc.wantQuota, receipt.Entries[1].Quota)
+			assert.Nil(t, receipt.Entries[1].LogID)
+			assert.Equal(t, receipt.Settlement.SettledAt, receipt.Entries[1].CreatedAt)
+			assert.Equal(t, tc.netQuota, quotaValue(receipt.Settlement.NetChargedQuota))
+		})
+	}
+
+	t.Run("funds_handled keeps a stored refund plan that is charged in full at a zero #settle", func(t *testing.T) {
+		task := f.task(t, model.TaskStatusFailure, 50, receiptTestToken)
+		ledger, err := model.EnsureTaskTerminalLedger(task.ID, 50)
+		require.NoError(t, err)
+		plan := &model.TaskTerminalPlan{Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseTerminal,
+			Kind: model.TaskTerminalKindRefund, PreQuota: 50, FinalQuota: 0}
+		_, err = model.SendTaskTerminalLedgerToReview(ledger.ID, model.TaskTerminalReasonRollbackUnverified, []string{model.BillingStatePending},
+			plan, common.GetTimestamp())
+		require.NoError(t, err)
+		ok, err := model.ResolveTaskTerminalLedgerReview(ledger.ID, model.TaskTerminalReviewDecisionFundsHandled, 50,
+			&model.TaskTerminalManualResolution{Decision: model.TaskTerminalReviewDecisionFundsHandled, Note: "the charge stands", AdminID: 1,
+				ResolvedAt: common.GetTimestamp()}, common.GetTimestamp())
+		require.NoError(t, err)
+		require.True(t, ok)
+		receipt := taskReceipt(t, task)
+		assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+		assert.Equal(t, service.ReceiptKindNone, receipt.Settlement.Kind)
+		require.Len(t, receipt.Entries, 2)
+		assert.Equal(t, []string{task.TaskID + "#submit", task.TaskID + "#settle"}, receiptEntryIDs(receipt))
+		assert.Equal(t, 50, receipt.Entries[0].Quota)
+		assert.Equal(t, "settle", receipt.Entries[1].Stage)
+		assert.Equal(t, "consume", receipt.Entries[1].Type)
+		assert.Equal(t, 0, receipt.Entries[1].Quota)
+		assert.Nil(t, receipt.Entries[1].LogID)
+	})
+}
+
+// 日志库读不到（独立日志库瞬时不可读）的任务回执：200、final 不变、两条阶段条目仍在且 log_id 为 null，
+// 带且只带 logs_unavailable。四种「日志不可得」里这是唯一没有已提交断言的一种。
+func TestTaskReceipt_LogDatabaseUnreadableKeepsStageEntries(t *testing.T) {
+	f := setupReceiptTest(t)
+	task := f.task(t, model.TaskStatusSuccess, 50, receiptTestToken)
+	f.log(t, receiptTestUser, model.LogTypeConsume, 50, task.PrivateData.SubmitRequestId,
+		`{"is_task":true,"task_id":"`+task.TaskID+`"}`)
+	f.settle(task, 80)
+	before := taskReceipt(t, task)
+	require.Len(t, before.Entries, 2)
+	require.NotNil(t, before.Entries[1].LogID, "the settle log is attached while the log database is readable")
+	require.Empty(t, before.Warnings)
+
+	const callback = "test:task_receipt_log_read_failure"
+	require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && strings.HasSuffix(tx.Statement.Schema.Table, "logs") {
+			_ = tx.AddError(errors.New("injected log database read failure"))
+		}
+	}))
+	t.Cleanup(func() { _ = f.db.Callback().Query().Remove(callback) })
+
+	status, body, _ := callTask(t, receiptTestToken, task.TaskID, "")
+	require.Equal(t, http.StatusOK, status, body)
+	receipt := decodeReceipt(t, body)
+	assert.Equal(t, service.ReceiptStateSettled, receipt.Settlement.State)
+	assert.True(t, receipt.Settlement.Final, "final comes from the ledger; the log database is not needed for it")
+	assert.Equal(t, service.ReceiptAmountLedger, receipt.Settlement.AmountSource)
+	require.Len(t, receipt.Entries, 2, "the ledger plan names both stages")
+	assert.Equal(t, []string{task.TaskID + "#submit", task.TaskID + "#settle"}, receiptEntryIDs(receipt))
+	assert.Equal(t, 50, receipt.Entries[0].Quota)
+	assert.Equal(t, 30, receipt.Entries[1].Quota)
+	assert.Nil(t, receipt.Entries[0].LogID)
+	assert.Nil(t, receipt.Entries[1].LogID)
+	assert.Empty(t, receipt.Entries[1].RequestID, "request ids come from the logs that could not be read")
+	assert.Equal(t, receipt.Settlement.SettledAt, receipt.Entries[1].CreatedAt)
+	assert.Equal(t, []string{service.ReceiptWarnLogsUnavailable}, receipt.Warnings)
+	assert.Equal(t, 2, strings.Count(body, `"log_id":null`), "both entries carry an explicit JSON null")
 }
