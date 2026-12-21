@@ -16,6 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { readFileSync } from 'node:fs'
+import { cpuUsage, memoryUsage } from 'node:process'
+
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
@@ -517,7 +520,63 @@ test('keeps the condition tree as the default after switching models and applyin
   )
 })
 
-test('builds weekday peak pricing with two time ranges from an empty visual form', async () => {
+function samplePricingTest(
+  phase: string,
+  started: number,
+  initialCpu: NodeJS.CpuUsage
+) {
+  const metrics: Record<string, string> = {}
+  for (const file of [
+    'cpu.max',
+    'cpu.stat',
+    'cpu.pressure',
+    'memory.max',
+    'memory.current',
+    'memory.peak',
+    'memory.events',
+    'memory.pressure',
+    'cpu/cpu.cfs_quota_us',
+    'cpu/cpu.cfs_period_us',
+    'cpu/cpu.stat',
+    'memory/memory.limit_in_bytes',
+    'memory/memory.usage_in_bytes',
+    'memory/memory.max_usage_in_bytes',
+    'memory/memory.failcnt',
+  ]) {
+    try {
+      metrics[file] = readFileSync(`/sys/fs/cgroup/${file}`, 'utf8')
+        .trim()
+        .replaceAll(/\s+/g, ' ')
+    } catch {
+      continue
+    }
+  }
+  const sample = {
+    phase,
+    elapsedMs: Math.round(performance.now() - started),
+    processCpuUs: cpuUsage(initialCpu),
+    rssBytes: memoryUsage.rss(),
+    metrics,
+  }
+  process.stdout.write(`[pricing-ci] ${JSON.stringify(sample)}\n`)
+}
+
+test('builds weekday peak pricing with two time ranges from an empty visual form', async ({
+  onTestFinished,
+}) => {
+  if (process.env.CI || process.platform === 'linux') {
+    const started = performance.now()
+    const initialCpu = cpuUsage()
+    samplePricingTest('start', started, initialCpu)
+    const timer = setInterval(
+      () => samplePricingTest('tick', started, initialCpu),
+      5000
+    )
+    onTestFinished(() => {
+      clearInterval(timer)
+      samplePricingTest('finish', started, initialCpu)
+    })
+  }
   const onBillingExprChange = vi.fn()
   render(
     <TieredPricingEditor
