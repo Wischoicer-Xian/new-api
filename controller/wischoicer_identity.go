@@ -12,15 +12,16 @@ import (
 func ProvisionWischoicer(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	var req struct {
-		ID       string `json:"cloud_id"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		ID        string `json:"cloud_id"`
+		Username  string `json:"username"`
+		Password  string `json:"password"`
+		UserGroup string `json:"user_group"`
 	}
 	if c.ShouldBindJSON(&req) != nil {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	token, err := model.ProvisionWischoicer(req.ID, req.Username, req.Password)
+	token, err := model.ProvisionWischoicer(req.ID, req.Username, req.Password, req.UserGroup)
 	switch {
 	case errors.Is(err, model.ErrInvalidIdentity):
 		c.Status(http.StatusBadRequest)
@@ -29,7 +30,11 @@ func ProvisionWischoicer(c *gin.Context) {
 	case err != nil:
 		c.Status(http.StatusServiceUnavailable)
 	default:
-		c.JSON(http.StatusOK, gin.H{"cloud_id": req.ID, "user_id": token.UserId, "token_id": token.Id, "key": token.GetFullKey(), "user_group": model.ManagedGroup, "group": token.Group})
+		userGroup := req.UserGroup
+		if userGroup == "" {
+			userGroup = model.ManagedGroup
+		}
+		c.JSON(http.StatusOK, gin.H{"cloud_id": req.ID, "user_id": token.UserId, "token_id": token.Id, "key": token.GetFullKey(), "user_group": userGroup, "group": token.Group})
 	}
 }
 

@@ -12,8 +12,9 @@ import (
 )
 
 func GetUserUsableGroups(userGroup string) map[string]string {
-	if userGroup == model.ManagedGroup {
-		return map[string]string{model.ManagedGroup: "User group"}
+	// 托管用户的可用分组由身份映射的期望分组决定：只保留自己的托管分组（#106）。
+	if model.IsManagedOnlyGroup(userGroup) {
+		return map[string]string{userGroup: "User group"}
 	}
 	groupsCopy := setting.GetUserUsableGroupsCopy()
 	if userGroup != "" {
@@ -41,7 +42,14 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 			groupsCopy[userGroup] = "User group"
 		}
 	}
-	delete(groupsCopy, model.ManagedGroup)
+	// 托管分组不向普通用户暴露；已是公开可用分组的托管分组（如自然人个人号的
+	// default）保持普通语义，避免把所有普通用户隔离掉。
+	for group := range model.ManagedGroups() {
+		if group != model.ManagedGroup && !model.IsManagedOnlyGroup(group) {
+			continue
+		}
+		delete(groupsCopy, group)
+	}
 	return groupsCopy
 }
 

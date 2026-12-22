@@ -73,6 +73,7 @@ func TestMain(m *testing.M) {
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
 		&model.WischoicerRechargeCredit{},
+		&model.WischoicerIdentity{},
 		&model.ImageTaskExecution{},
 		&model.ImageTaskResultBlob{},
 	); err != nil {

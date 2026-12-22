@@ -14,6 +14,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -24,7 +25,7 @@ func TestManagedIdentityOwnership(t *testing.T) {
 	const uid = "abdef12345678901"
 	const name = "managed-isolation"
 	const password = "original-long-password-kept"
-	token, err := ProvisionWischoicer(uid, name, password)
+	token, err := ProvisionWischoicer(uid, name, password, ManagedGroup)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		DB.Where("cloud_id = ?", uid).Delete(&WischoicerIdentity{})
@@ -38,15 +39,15 @@ func TestManagedIdentityOwnership(t *testing.T) {
 	assert.Equal(t, ManagedGroup, user.Group)
 	assert.Equal(t, common.RoleCommonUser, user.Role)
 	assert.True(t, common.ValidatePasswordAndHash(password, user.Password))
-	retry, err := ProvisionWischoicer(uid, name, password)
+	retry, err := ProvisionWischoicer(uid, name, password, ManagedGroup)
 	require.NoError(t, err)
 	assert.Equal(t, token.Id, retry.Id)
-	_, err = ProvisionWischoicer("abdef12345678902", name, password)
+	_, err = ProvisionWischoicer("abdef12345678902", name, password, ManagedGroup)
 	assert.ErrorIs(t, err, ErrIdentityConflict)
-	_, err = ProvisionWischoicer(uid, name, "different-password")
+	_, err = ProvisionWischoicer(uid, name, "different-password", ManagedGroup)
 	assert.ErrorIs(t, err, ErrIdentityConflict)
 	require.NoError(t, DB.Model(&user).Update("role", common.RoleAdminUser).Error)
-	_, err = ProvisionWischoicer(uid, name, password)
+	_, err = ProvisionWischoicer(uid, name, password, ManagedGroup)
 	assert.ErrorIs(t, err, ErrIdentityConflict)
 }
 
@@ -72,7 +73,7 @@ func TestManagedIdentityRollsBackIfOwnerWriteFails(t *testing.T) {
 	t.Cleanup(func() { DB.Callback().Create().Remove(hook) })
 	var before, after int64
 	require.NoError(t, DB.Model(&Token{}).Count(&before).Error)
-	token, err := ProvisionWischoicer(uid, name, "not-a-user-secret")
+	token, err := ProvisionWischoicer(uid, name, "not-a-user-secret", ManagedGroup)
 	require.ErrorIs(t, err, ErrIdentityConflict)
 	require.Nil(t, token)
 	require.NoError(t, DB.Model(&Token{}).Count(&after).Error)
@@ -84,7 +85,7 @@ func TestManagedIdentityRollsBackIfOwnerWriteFails(t *testing.T) {
 func TestManagedCredentialsRequireOwnership(t *testing.T) {
 	require.NoError(t, DB.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
 	const cloud = "1234567890abcdef"
-	token, err := ProvisionWischoicer(cloud, "managed-update", "original-password")
+	token, err := ProvisionWischoicer(cloud, "managed-update", "original-password", ManagedGroup)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		DB.Where("cloud_id=?", cloud).Delete(&WischoicerIdentity{})
@@ -185,7 +186,7 @@ func TestEnterprisePATDuplicateGuardRollsBack(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
 
 	const cloudID = "abdef12345678901"
-	systemToken, err := ProvisionWischoicer(cloudID, "dup-guard-owner", "duplicate-guard-password")
+	systemToken, err := ProvisionWischoicer(cloudID, "dup-guard-owner", "duplicate-guard-password", ManagedGroup)
 	require.NoError(t, err)
 	identity := WischoicerIdentity{CloudID: cloudID, UserID: systemToken.UserId, TokenID: systemToken.Id}
 
@@ -325,7 +326,7 @@ func TestEnterprisePATRevokeLocksTokenRows(t *testing.T) {
 	t.Cleanup(func() { DB = previousDB; common.SetDatabaseTypes(previousMain, previousMain) })
 	require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
 	const cloudID = "abdef12345678901"
-	systemToken, err := ProvisionWischoicer(cloudID, "sql-lock-owner", "sql-lock-password")
+	systemToken, err := ProvisionWischoicer(cloudID, "sql-lock-owner", "sql-lock-password", ManagedGroup)
 	require.NoError(t, err)
 	identity := WischoicerIdentity{CloudID: cloudID, UserID: systemToken.UserId, TokenID: systemToken.Id}
 
@@ -403,7 +404,7 @@ func TestEnterprisePATConcurrentDeleteVsRevoke(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
 
 			const cloudID = "abdef12345678901"
-			systemToken, err := ProvisionWischoicer(cloudID, "lock-race-owner", "lock-race-password")
+			systemToken, err := ProvisionWischoicer(cloudID, "lock-race-owner", "lock-race-password", ManagedGroup)
 			require.NoError(t, err)
 			identity := WischoicerIdentity{CloudID: cloudID, UserID: systemToken.UserId, TokenID: systemToken.Id}
 			created, err := EnsureEnterprisePAT(identity, EnterprisePATPurposeAdmin)
@@ -536,6 +537,207 @@ func TestIsSQLiteBusyOrLockedErrorUnwrapsProtectedErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, isSQLiteBusyOrLockedError(tc.err))
+		})
+	}
+}
+
+// TestValidCloudID 固化 #106 的键口径：旧 16 位十六进制键与统一账号复合键均可解析。
+func TestValidCloudID(t *testing.T) {
+	for _, tc := range []struct {
+		cloudID string
+		want    bool
+	}{
+		{"0123456789abcdef", true},
+		{"u:0123456789abcdef", true},
+		{"e:0123456789abcdef", true},
+		{"p:ws:0123456789abcdef", true},
+		{"p:entws1:0123456789abcdef", true},
+		{"", false},
+		{"0123456789abcde", false},
+		{"0123456789abcdef0", false},
+		{"0123456789ABCDEF", false},
+		{"x:0123456789abcdef", false},
+		{"u:", false},
+		{"p:WS:0123456789abcdef", false},
+		{"p:wstoolong:0123456789abcdef", false},
+		{"u:0123456789abcdeg", false},
+	} {
+		assert.Equal(t, tc.want, ValidCloudID(tc.cloudID), tc.cloudID)
+	}
+}
+
+// TestCompositeCloudIDWithMappedGroup 验证复合键开户、期望分组落库与幂等重试。
+func TestCompositeCloudIDWithMappedGroup(t *testing.T) {
+	require.NoError(t, DB.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}))
+	const cloudID = "p:ws:0123456789abcdef"
+	const productGroup = "wspro"
+	token, err := ProvisionWischoicer(cloudID, "composite-owner", "composite-password", productGroup)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		DB.Where("cloud_id = ?", cloudID).Delete(&WischoicerIdentity{})
+		DB.Unscoped().Delete(&Token{}, token.Id)
+		DB.Unscoped().Delete(&User{}, token.UserId)
+	})
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloudID).First(&identity).Error)
+	assert.Equal(t, productGroup, identity.UserGroup)
+	var user User
+	require.NoError(t, DB.First(&user, token.UserId).Error)
+	assert.Equal(t, productGroup, user.Group)
+	_, resolvedToken, err := (&WischoicerIdentity{CloudID: cloudID, UserID: token.UserId, TokenID: token.Id}).Resolve(DB)
+	require.NoError(t, err)
+	assert.Equal(t, token.Id, resolvedToken.Id)
+	retry, err := ProvisionWischoicer(cloudID, "composite-owner", "composite-password", productGroup)
+	require.NoError(t, err)
+	assert.Equal(t, token.Id, retry.Id)
+	// 用户实际分组偏离映射期望分组时拒绝解析
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", token.UserId).Update("group", "default").Error)
+	_, _, err = (&WischoicerIdentity{CloudID: cloudID, UserID: token.UserId, TokenID: token.Id}).Resolve(DB)
+	assert.ErrorIs(t, err, ErrIdentityConflict)
+}
+
+// TestPreHashedProvision 预哈希 BCrypt 直接落库且原明文登录可验证成功（#106）。
+func TestPreHashedProvision(t *testing.T) {
+	require.NoError(t, DB.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}))
+	const cloudID = "u:fedcba9876543210"
+	const username = "prehashed-owner"
+	const password = "prehashed-secret"
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	credential := string(hash)
+	token, err := ProvisionWischoicer(cloudID, username, credential, "")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		DB.Where("cloud_id = ?", cloudID).Delete(&WischoicerIdentity{})
+		DB.Unscoped().Delete(&Token{}, token.Id)
+		DB.Unscoped().Delete(&User{}, token.UserId)
+	})
+	var user User
+	require.NoError(t, DB.First(&user, token.UserId).Error)
+	assert.Equal(t, credential, user.Password, "pre-hashed credential must be stored verbatim")
+	assert.True(t, common.ValidatePasswordAndHash(password, user.Password), "original plaintext must authenticate")
+	assert.Equal(t, ManagedGroup, user.Group, "empty user_group falls back to the historical managed group")
+	retry, err := ProvisionWischoicer(cloudID, username, credential, "")
+	require.NoError(t, err)
+	assert.Equal(t, token.Id, retry.Id, "same hash is idempotent")
+	again, err := ProvisionWischoicer(cloudID, username, password, "")
+	require.NoError(t, err)
+	assert.Equal(t, token.Id, again.Id, "same plaintext is idempotent against the stored hash")
+	otherHash, err := bcrypt.GenerateFromPassword([]byte("another-password-1"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	_, err = ProvisionWischoicer(cloudID, username, string(otherHash), "")
+	assert.ErrorIs(t, err, ErrIdentityConflict, "a different hash is a credential conflict")
+	// 带 BCrypt 前缀但形态不完整的值是调用方错误，不能落成明文口令
+	_, err = ProvisionWischoicer("e:1111111111111111", "shape-check-user", credential[:59], "")
+	assert.ErrorIs(t, err, ErrInvalidIdentity)
+}
+
+// TestPreHashedPasswordSync 改密入口接受预哈希并按哈希幂等。
+func TestPreHashedPasswordSync(t *testing.T) {
+	require.NoError(t, DB.AutoMigrate(&User{}, &Token{}, &WischoicerIdentity{}, &UserAccessToken{}))
+	const cloud = "e:2222333344445555"
+	const password = "initial-secret"
+	token, err := ProvisionWischoicer(cloud, "prehashed-sync", password, ManagedGroup)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		DB.Where("cloud_id = ?", cloud).Delete(&WischoicerIdentity{})
+		DB.Unscoped().Delete(&Token{}, token.Id)
+		DB.Unscoped().Delete(&User{}, token.UserId)
+	})
+	id := WischoicerIdentity{CloudID: cloud, TokenID: token.Id, UserID: token.UserId}
+	newHash, err := bcrypt.GenerateFromPassword([]byte("rotated-secret-1"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	require.NoError(t, id.UpdateCredentials(string(newHash), false))
+	var user User
+	require.NoError(t, DB.First(&user, token.UserId).Error)
+	assert.Equal(t, string(newHash), user.Password, "pre-hashed password must be stored verbatim")
+	assert.True(t, common.ValidatePasswordAndHash("rotated-"+"secret-"+"1", user.Password))
+	assert.False(t, common.ValidatePasswordAndHash(password, user.Password), "the old plaintext must stop authenticating")
+	version := user.AuthVersion
+	require.NoError(t, id.UpdateCredentials(string(newHash), false))
+	require.NoError(t, DB.First(&user, token.UserId).Error)
+	assert.Equal(t, string(newHash), user.Password)
+	assert.Equal(t, version, user.AuthVersion, "idempotent resync must not bump auth version")
+}
+
+// releasedWischoicerIdentity 是扩长前的 wischoicer_identities 表结构，用来
+// 验证旧库升级后数据保留、迁移幂等。
+type releasedWischoicerIdentity struct {
+	CloudID   string `json:"cloud_id" gorm:"type:varchar(16);primaryKey"`
+	UserID    int    `json:"user_id" gorm:"not null;uniqueIndex"`
+	TokenID   int    `json:"token_id" gorm:"not null;uniqueIndex"`
+	CreatedAt int64  `json:"-"`
+	RevokedAt int64  `json:"-" gorm:"not null;default:0"`
+}
+
+func (releasedWischoicerIdentity) TableName() string { return "wischoicer_identities" }
+
+func testWischoicerIdentityMigration(t *testing.T, db *gorm.DB, upgrade bool) {
+	t.Helper()
+	const legacyCloudID = "1234567890abcdef"
+	if upgrade {
+		require.NoError(t, db.AutoMigrate(&releasedWischoicerIdentity{}))
+		require.NoError(t, db.Create(&releasedWischoicerIdentity{CloudID: legacyCloudID, UserID: 1, TokenID: 11}).Error)
+	} else {
+		require.NoError(t, db.AutoMigrate(&WischoicerIdentity{}))
+		require.NoError(t, db.Create(&WischoicerIdentity{CloudID: legacyCloudID, UserID: 1, TokenID: 11}).Error)
+	}
+	// 连跑两次对应「重复启动迁移幂等」。
+	for range 2 {
+		require.NoError(t, migrateWischoicerIdentityCompat(db), "startup migration must be idempotent")
+	}
+	assert.True(t, db.Migrator().HasColumn(&WischoicerIdentity{}, "UserGroup"))
+	var row WischoicerIdentity
+	require.NoError(t, db.Where("cloud_id = ?", legacyCloudID).First(&row).Error)
+	assert.Equal(t, ManagedGroup, row.UserGroup, "legacy row is backfilled with the historical managed group")
+	// 复合键可完整写入；旧 varchar(16) 会截断或拒绝。
+	require.NoError(t, db.Create(&WischoicerIdentity{CloudID: "p:ws:fedcba9876543210", UserID: 2, TokenID: 22, UserGroup: "wspro"}).Error)
+	if upgrade {
+		for _, columnType := range func() []gorm.ColumnType {
+			columnTypes, err := db.Migrator().ColumnTypes(&WischoicerIdentity{})
+			require.NoError(t, err)
+			return columnTypes
+		}() {
+			if columnType.Name() != "cloud_id" {
+				continue
+			}
+			if length, ok := columnType.Length(); ok && length > 0 {
+				assert.GreaterOrEqual(t, length, int64(wischoicerCloudIDLength), "cloud_id declared width must be widened")
+			}
+		}
+	}
+}
+
+func TestMigrateWischoicerIdentityCompatSQLite(t *testing.T) {
+	for _, upgrade := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+			require.NoError(t, err)
+			testWischoicerIdentityMigration(t, db, upgrade)
+		})
+	}
+}
+
+func TestMigrateWischoicerIdentityCompatMySQL(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_MYSQL_DSN is not configured")
+	}
+	for _, upgrade := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+			testWischoicerIdentityMigration(t, enterprisePATMigrationDB(t, "mysql", dsn), upgrade)
+		})
+	}
+}
+
+func TestMigrateWischoicerIdentityCompatPostgreSQL(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	for _, upgrade := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+			testWischoicerIdentityMigration(t, enterprisePATMigrationDB(t, "postgres", dsn), upgrade)
 		})
 	}
 }
