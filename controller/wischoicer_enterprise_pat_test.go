@@ -108,7 +108,7 @@ func newEnterprisePATEnv(t *testing.T, db *gorm.DB) *enterprisePATEnv {
 	require.NoError(t, authz.Init(db))
 
 	cloudID := fmt.Sprintf("%016x", time.Now().UnixNano())
-	systemToken, err := model.ProvisionWischoicer(cloudID, "enterprise-pat-owner", "enterprise-pat-password", model.ManagedGroup)
+	systemToken, err := model.ProvisionWischoicer(cloudID, "enterprise-pat-owner", "enterprise-pat-password", model.ManagedGroup, false)
 	require.NoError(t, err)
 	t.Setenv("WISCHOICER_IDENTITY_TOKEN", enterprisePATIdentityToken)
 

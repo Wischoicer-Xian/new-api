@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -64,19 +66,45 @@ func HashAccountPassword(password string) (string, error) {
 	return fmt.Sprintf("$argon2id$v=19$m=19456,t=2,p=1$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// preHashedBcryptPattern matches the canonical 60-character BCrypt forms
-// ($2a$, $2b$, $2y$). ValidatePasswordAndHash verifies all three, so a
-// pre-hashed credential can be stored as-is and later authenticate the
-// original plaintext.
-var preHashedBcryptPattern = regexp.MustCompile(`^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$`)
+// preHashedBcryptPattern is the single definition of an acceptable pre-hashed
+// BCrypt credential: canonical 60-character $2a$/$2b$/$2y$ form with cost in
+// [10, 15]. Lower costs would be insecure / incompatible with the rollout
+// policy, higher costs let one password check exhaust CPU.
+// ValidatePasswordAndHash verifies these formats, so a pre-hashed credential
+// can be stored as-is and later authenticate the original plaintext.
+const (
+	MinPreHashedBcryptCost = bcrypt.MinCost
+	MaxPreHashedBcryptCost = 15
+)
 
-// IsPreHashedBcryptCredential reports whether the credential already carries a
-// BCrypt hash and must bypass HashAccountPassword on the trusted internal
-// provisioning and password-sync endpoints. It is never true for passwords
-// typed by end users in practice, so public registration and password change
-// keep hashing normally.
+var preHashedBcryptPattern = regexp.MustCompile(`^\$2[aby]\$([0-9]{2})\$[./A-Za-z0-9]{53}$`)
+
+// HasBcryptHashPrefix reports whether the credential looks like an attempted
+// BCrypt hash. Used by trusted internal endpoints to reject malformed or
+// out-of-range hashes instead of treating them as plaintext.
+func HasBcryptHashPrefix(credential string) bool {
+	return strings.HasPrefix(credential, "$2a$") || strings.HasPrefix(credential, "$2b$") || strings.HasPrefix(credential, "$2y$")
+}
+
+// IsPreHashedBcryptCredential reports whether the credential is a valid
+// pre-hashed BCrypt password that can be stored verbatim on the trusted
+// internal provisioning and password-sync endpoints.
 func IsPreHashedBcryptCredential(credential string) bool {
 	return preHashedBcryptPattern.MatchString(credential)
+}
+
+// PreHashedBcryptCost returns the cost of a canonical BCrypt hash, or 0 when
+// the form is invalid.
+func PreHashedBcryptCost(credential string) int {
+	match := preHashedBcryptPattern.FindStringSubmatch(credential)
+	if match == nil {
+		return 0
+	}
+	cost, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0
+	}
+	return cost
 }
 
 func validateArgon2AccountPassword(password, encoded string) bool {

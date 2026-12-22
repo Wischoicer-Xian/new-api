@@ -30,10 +30,10 @@ func SetApiRouter(router *gin.Engine) {
 	fees.GET("/tasks", controller.GetFeatureUsageTasks)
 	fees.GET("/details", controller.GetManagedFeatureUsageDetails)
 	fees.GET("/analytics", controller.GetFeatureUsageAnalytics)
-	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
-	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
-	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
-	ssoRouter.POST("/internal/wischoicer/identity", middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
+	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
+	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
+	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
+	ssoRouter.POST("/internal/wischoicer/identity", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
 	// #31 企业专用 Scoped PAT：供 wischoicer-user 为主账号自动签发、轮换、撤销固定属性的
 	// PAT。三元组核验归属；只认独立服务令牌。NoStore 在鉴权中间件之前，401 也带 no-store。
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)

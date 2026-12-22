@@ -648,7 +648,7 @@ func TokenAuth() func(c *gin.Context) {
 		userGroup := userCache.Group
 		tokenGroup := token.Group
 		if tokenGroup != "" {
-			if !service.GroupInUserUsableGroups(userGroup, tokenGroup) {
+			if !service.GroupInUserUsableGroupsByID(c.GetInt("id"), userGroup, tokenGroup) {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
 				return
 			}

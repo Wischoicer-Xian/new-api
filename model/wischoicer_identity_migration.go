@@ -24,6 +24,13 @@ const (
 // migrateTokenModelLimitsToText 的先例），SQLite 的 varchar 长度只是声明，
 // 用 glebarez 的整表重建收敛声明宽度。已齐备的表什么都不做；每次启动都会
 // 调用，须幂等。
+//
+// 升级 / 回滚配对（W90/C90）：本 PR 单独上线与单独回滚均安全——扩长的
+// cloud_id 与新增 user_group 对旧版结构体及 AutoMigrate 无感，SQLite /
+// PostgreSQL 已实测；但**不得在 #107 开始推送预哈希口令后单独回滚 new-api**：
+// 旧版 UpdateCredentials 会把预哈希串当明文再哈希，接口返回成功却导致新口令
+// 无法登录。回滚顺序必须先停 wischoicer-user 的预哈希同步（含异步重试任务），
+// 再回滚 new-api；复合键开户在旧版是 fail-closed 400。
 func migrateWischoicerIdentityCompat(db *gorm.DB) error {
 	if db == nil {
 		return fmt.Errorf("migrate wischoicer_identities compatibility: database is nil")

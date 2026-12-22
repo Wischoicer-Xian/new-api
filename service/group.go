@@ -11,11 +11,30 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func GetUserUsableGroups(userGroup string) map[string]string {
-	// 托管用户的可用分组由身份映射的期望分组决定：只保留自己的托管分组（#106）。
-	if model.IsManagedOnlyGroup(userGroup) {
+// GetUserUsableGroupsByID 按用户 ID 判定身份，决定可用分组（#106 R1 B1）。
+// 判定依据是 users.id 是否存在有效 wischoicer_identities 映射，不看组名：
+// 映射中的期望分组一律托管专用（含与公开配置同名的分组），托管用户只见自身
+// 映射分组；普通用户列表剔除全部映射分组，仅保留 default 例外——自然人个人号
+// 使用 default 分组，若把它也剔除会导致所有普通用户失去默认分组。
+func GetUserUsableGroupsByID(userID int, userGroup string) map[string]string {
+	if model.IsManagedUserGroup(userID) {
 		return map[string]string{userGroup: "User group"}
 	}
+	groups := getUserPublicUsableGroups(userGroup)
+	for group := range model.ManagedGroups() {
+		if group == "default" {
+			continue
+		}
+		delete(groups, group)
+	}
+	return groups
+}
+
+func GetUserUsableGroups(userGroup string) map[string]string {
+	return getUserPublicUsableGroups(userGroup)
+}
+
+func getUserPublicUsableGroups(userGroup string) map[string]string {
 	groupsCopy := setting.GetUserUsableGroupsCopy()
 	if userGroup != "" {
 		specialSettings, b := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.Get(userGroup)
@@ -42,19 +61,18 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 			groupsCopy[userGroup] = "User group"
 		}
 	}
-	// 托管分组不向普通用户暴露；已是公开可用分组的托管分组（如自然人个人号的
-	// default）保持普通语义，避免把所有普通用户隔离掉。
-	for group := range model.ManagedGroups() {
-		if group != model.ManagedGroup && !model.IsManagedOnlyGroup(group) {
-			continue
-		}
-		delete(groupsCopy, group)
-	}
+	// 历史托管分组恒不向普通用户暴露。
+	delete(groupsCopy, model.ManagedGroup)
 	return groupsCopy
 }
 
 func GroupInUserUsableGroups(userGroup, groupName string) bool {
 	_, ok := GetUserUsableGroups(userGroup)[groupName]
+	return ok
+}
+
+func GroupInUserUsableGroupsByID(userID int, userGroup, groupName string) bool {
+	_, ok := GetUserUsableGroupsByID(userID, userGroup)[groupName]
 	return ok
 }
 
@@ -65,12 +83,29 @@ func IsUserSelectableGroup(userGroup, groupName string) bool {
 	return GroupInUserUsableGroups(userGroup, groupName) && ratio_setting.ContainsGroupRatio(groupName)
 }
 
+func IsUserSelectableGroupByID(userID int, userGroup, groupName string) bool {
+	if groupName == "" || groupName == "auto" {
+		return false
+	}
+	return GroupInUserUsableGroupsByID(userID, userGroup, groupName) && ratio_setting.ContainsGroupRatio(groupName)
+}
+
 // GetUserAutoGroup 根据用户分组获取自动分组设置
 func GetUserAutoGroup(userGroup string) []string {
+	return getAutoGroups(userGroup, IsUserSelectableGroup)
+}
+
+func GetUserAutoGroupByID(userID int, userGroup string) []string {
+	return getAutoGroups(userGroup, func(ug, group string) bool {
+		return IsUserSelectableGroupByID(userID, ug, group)
+	})
+}
+
+func getAutoGroups(userGroup string, selectable func(userGroup, groupName string) bool) []string {
 	autoGroups := make([]string, 0)
 	seen := make(map[string]struct{})
 	for _, group := range setting.GetAutoGroups() {
-		if !IsUserSelectableGroup(userGroup, group) {
+		if !selectable(userGroup, group) {
 			continue
 		}
 		if _, ok := seen[group]; ok {
@@ -85,11 +120,23 @@ func GetUserAutoGroup(userGroup string) []string {
 // FilterUserTokenAutoGroups applies current permissions before the current
 // per-token limit. It intentionally does not fall back to the global Auto list.
 func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
+	return filterTokenAutoGroups(groups, func(group string) bool {
+		return IsUserSelectableGroup(userGroup, group)
+	})
+}
+
+func FilterUserTokenAutoGroupsByID(userID int, userGroup string, groups []string) []string {
+	return filterTokenAutoGroups(groups, func(group string) bool {
+		return IsUserSelectableGroupByID(userID, userGroup, group)
+	})
+}
+
+func filterTokenAutoGroups(groups []string, selectable func(string) bool) []string {
 	maxCount := setting.GetMaxTokenAutoGroups()
 	filtered := make([]string, 0, min(len(groups), maxCount))
 	seen := make(map[string]struct{})
 	for _, group := range groups {
-		if !IsUserSelectableGroup(userGroup, group) {
+		if !selectable(group) {
 			continue
 		}
 		if _, ok := seen[group]; ok {
@@ -110,13 +157,13 @@ func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
 func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
 	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoGroups)
 	if !ok {
-		return GetUserAutoGroup(userGroup)
+		return GetUserAutoGroupByID(c.GetInt("id"), userGroup)
 	}
 	groups, ok := value.([]string)
 	if !ok {
 		return []string{}
 	}
-	return FilterUserTokenAutoGroups(userGroup, groups)
+	return FilterUserTokenAutoGroupsByID(c.GetInt("id"), userGroup, groups)
 }
 
 // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
