@@ -1852,11 +1852,7 @@ func validateUsageValue(value any, schema pluginruntime.UsageFieldSchema) (float
 		}
 		return number, nil
 	}
-	limit := relaycommon.MaxTaskDurationSeconds
-	if schema.Unit == "count" {
-		limit = kitdto.MaxImageN
-	}
-	if err := validateUsageNumberLimit(number, limit); err != nil {
+	if err := validateUsageNumberLimit(number, schema.NumberLimit()); err != nil {
 		return 0, err
 	}
 	return number, nil

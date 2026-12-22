@@ -29,47 +29,65 @@ import (
 type BillingSession struct {
 	relayInfo        *relaycommon.RelayInfo
 	funding          FundingSource
-	preConsumedQuota int  // 实际预扣额度（信任用户可能为 0）
-	tokenConsumed    int  // 令牌额度实际扣减量
-	extraReserved    int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
-	trusted          bool // 是否命中信任额度旁路
-	fundingSettled   bool // funding.Settle 已成功，资金来源已提交
-	settled          bool // Settle 全部完成（资金 + 令牌）
-	refunded         bool // Refund 已调用
+	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
+	tokenConsumed    int    // 令牌额度实际扣减量
+	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	trusted          bool   // 是否命中信任额度旁路
+	fundingSettled   bool   // 受限子 Key hold 路径资金来源已提交结算（子 Key 由 hold CAS 结算）
+	settlementDelta  int    // 开始结算后固定差额，不能再追加预扣或退回预扣
+	commitErr        error  // 提交结果不明时禁止重放非幂等增量
+	settled          bool   // Settle 全部完成（资金 + 令牌）
+	refunded         bool   // Refund 已调用
+	lang             string // 请求声明的语言，为空表示未声明
 	mu               sync.Mutex
 }
 
 // Settle 根据实际消耗额度进行结算。
-// 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
-// 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
-//
-// 受限子 Key（有在途 hold）只退不追：实际消费超过预扣时按预扣封顶，子 Key 侧不再走增量，
-// 而是经由 hold 的 CAS 释放并把实际消费留下。资金来源照常结算，不能因为子 Key 封顶而漏退或漏结。
+// 非 hold 路径在同一事务内提交资金来源与令牌差额；事务回滚后可重试相同差额，提交结果不明时禁止重放。
+// 受限子 Key（有在途 hold）只退不追：实际消费超过预扣时按预扣封顶，子 Key 侧由 hold CAS 释放并留下实际消费，
+// 资金来源照常结算（传 token=nil 避免与 hold 净回补叠加），用 fundingSettled 防止已提交资金被重扣或误退。
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.settled {
+	if s.settled || s.refunded {
 		return nil
 	}
+	if s.relayInfo.RealtimeCommitUnknown {
+		return model.ErrSettlementCommitUnknown
+	}
+	if s.commitErr != nil {
+		return s.commitErr
+	}
+	if actualQuota < 0 {
+		return errors.New("actual quota cannot be negative")
+	}
+
 	holdID := ""
 	if s.relayInfo.TokenStrictQuotaCap && s.relayInfo.StrictQuotaHoldID != "" && !s.relayInfo.IsPlayground {
 		holdID = s.relayInfo.StrictQuotaHoldID
 	}
-	if s.relayInfo.TokenStrictQuotaCap && actualQuota > s.preConsumedQuota {
+	if s.relayInfo.TokenStrictQuotaCap && actualQuota > s.GetPreConsumedQuota() {
 		logger.LogWarn(nil, fmt.Sprintf("strict token quota cap: settle %d exceeds reserve %d, tokenId=%d userId=%d",
-			actualQuota, s.preConsumedQuota, s.relayInfo.TokenId, s.relayInfo.UserId))
-		actualQuota = s.preConsumedQuota
+			actualQuota, s.GetPreConsumedQuota(), s.relayInfo.TokenId, s.relayInfo.UserId))
+		actualQuota = s.GetPreConsumedQuota()
 	}
-	delta := actualQuota - s.preConsumedQuota
 
 	if holdID != "" {
-		if delta != 0 {
-			if !s.fundingSettled {
-				if err := s.funding.Settle(delta); err != nil {
-					return err
+		// 子 Key 令牌额度由 hold CAS 净回补（原预扣 hold.Quota - 本次保留 actualQuota），
+		// 资金来源结算必须传 token=nil，否则会在同一笔预扣上重复调整令牌。
+		delta := actualQuota - s.preConsumedQuota
+		if s.settlementDelta != 0 && delta != s.settlementDelta {
+			return errors.New("cannot change quota during settlement retry")
+		}
+		if !s.fundingSettled {
+			s.settlementDelta = delta
+			if err := s.funding.Settle(delta, nil); err != nil {
+				if errors.Is(err, model.ErrSettlementCommitUnknown) {
+					s.commitErr = err
 				}
-				s.fundingSettled = true
+				return err
 			}
+			s.fundingSettled = true
 			if sub, ok := s.funding.(*SubscriptionFunding); ok {
 				s.relayInfo.SubscriptionPostDelta += sub.settledDelta
 			}
@@ -104,37 +122,26 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		return nil
 	}
 
+	delta := actualQuota - s.GetPreConsumedQuota()
+	if s.settlementDelta != 0 && delta != s.settlementDelta {
+		return errors.New("cannot change quota during settlement retry")
+	}
 	if delta == 0 {
 		s.settled = true
 		return nil
 	}
-	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
-	if !s.fundingSettled {
-		if err := s.funding.Settle(delta); err != nil {
-			return err
+	s.settlementDelta = delta
+	if err := s.funding.Settle(delta, settlementToken(s.relayInfo)); err != nil {
+		if errors.Is(err, model.ErrSettlementCommitUnknown) {
+			s.commitErr = err
 		}
-		s.fundingSettled = true
+		return err
 	}
-	// 2) 调整令牌额度
-	var tokenErr error
-	if !s.relayInfo.IsPlayground {
-		if delta > 0 {
-			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
-		} else {
-			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
-		}
-		if tokenErr != nil {
-			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-			common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
-		}
-	}
-	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志），按实际生效的差额计
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
 		s.relayInfo.SubscriptionPostDelta += sub.settledDelta
 	}
 	s.settled = true
-	return tokenErr
+	return nil
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
@@ -205,8 +212,7 @@ func (s *BillingSession) NeedsRefund() bool {
 }
 
 func (s *BillingSession) needsRefundLocked() bool {
-	if s.settled || s.refunded || s.fundingSettled {
-		// fundingSettled 时资金来源已提交结算，不能再退预扣费
+	if s.settled || s.refunded || s.settlementDelta != 0 || s.relayInfo.RealtimeCommitUnknown {
 		return false
 	}
 	if s.tokenConsumed > 0 {
@@ -221,7 +227,7 @@ func (s *BillingSession) needsRefundLocked() bool {
 
 // GetPreConsumedQuota 返回实际预扣的额度。
 func (s *BillingSession) GetPreConsumedQuota() int {
-	return s.preConsumedQuota
+	return s.preConsumedQuota + s.relayInfo.RealtimeChargedQuota
 }
 
 func (s *BillingSession) Reserve(targetQuota int) error {
@@ -241,7 +247,7 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
 	}
-	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
+	if s.settled || s.refunded || s.settlementDelta != 0 || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
 		return nil
 	}
 
