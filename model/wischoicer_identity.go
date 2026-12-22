@@ -332,7 +332,8 @@ func invalidateManagedGroupsCache() {
 // IsManagedUserGroup 按「用户是否有身份映射」判定分组是否属于托管身份，
 // 不依赖组名（R1 B1）。映射里的分组一律托管专用，含与公开配置同名的分组；
 // 唯一的 default 例外见 service/group.go 对自然人个人号的处理。
-// 表尚不存在时按普通用户处理，避免未迁移的旧库把所有用户判成托管。
+// 表尚不存在时按普通用户处理，避免未迁移的旧库把所有用户判成托管；
+// 表存在后的查询出错则 fail-closed 按托管身份处理。
 func IsManagedUserGroup(userID int) bool {
 	if userID <= 0 || DB == nil || !DB.Migrator().HasTable(&WischoicerIdentity{}) {
 		return false

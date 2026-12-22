@@ -30,8 +30,9 @@ func GetUserUsableGroupsByID(userID int, userGroup string) map[string]string {
 	return groups
 }
 
-func GetUserUsableGroups(userGroup string) map[string]string {
-	return getUserPublicUsableGroups(userGroup)
+func GroupInUserUsableGroupsByID(userID int, userGroup, groupName string) bool {
+	_, ok := GetUserUsableGroupsByID(userID, userGroup)[groupName]
+	return ok
 }
 
 func getUserPublicUsableGroups(userGroup string) map[string]string {
@@ -66,33 +67,11 @@ func getUserPublicUsableGroups(userGroup string) map[string]string {
 	return groupsCopy
 }
 
-func GroupInUserUsableGroups(userGroup, groupName string) bool {
-	_, ok := GetUserUsableGroups(userGroup)[groupName]
-	return ok
-}
-
-func GroupInUserUsableGroupsByID(userID int, userGroup, groupName string) bool {
-	_, ok := GetUserUsableGroupsByID(userID, userGroup)[groupName]
-	return ok
-}
-
-func IsUserSelectableGroup(userGroup, groupName string) bool {
-	if groupName == "" || groupName == "auto" {
-		return false
-	}
-	return GroupInUserUsableGroups(userGroup, groupName) && ratio_setting.ContainsGroupRatio(groupName)
-}
-
 func IsUserSelectableGroupByID(userID int, userGroup, groupName string) bool {
 	if groupName == "" || groupName == "auto" {
 		return false
 	}
 	return GroupInUserUsableGroupsByID(userID, userGroup, groupName) && ratio_setting.ContainsGroupRatio(groupName)
-}
-
-// GetUserAutoGroup 根据用户分组获取自动分组设置
-func GetUserAutoGroup(userGroup string) []string {
-	return getAutoGroups(userGroup, IsUserSelectableGroup)
 }
 
 func GetUserAutoGroupByID(userID int, userGroup string) []string {
@@ -115,14 +94,6 @@ func getAutoGroups(userGroup string, selectable func(userGroup, groupName string
 		autoGroups = append(autoGroups, group)
 	}
 	return autoGroups
-}
-
-// FilterUserTokenAutoGroups applies current permissions before the current
-// per-token limit. It intentionally does not fall back to the global Auto list.
-func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
-	return filterTokenAutoGroups(groups, func(group string) bool {
-		return IsUserSelectableGroup(userGroup, group)
-	})
 }
 
 func FilterUserTokenAutoGroupsByID(userID int, userGroup string, groups []string) []string {

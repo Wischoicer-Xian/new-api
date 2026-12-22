@@ -67,10 +67,12 @@ func TestSameNamedProductGroupIsolation(t *testing.T) {
 	require.NoError(t, model.DB.Create(&plain).Error)
 	t.Cleanup(func() { model.DB.Unscoped().Delete(&model.User{}, plain.Id) })
 	require.Contains(t, GetUserUsableGroupsByID(plain.Id, plain.Group), "default")
-	require.False(t, GroupInUserUsableGroupsByID(plain.Id, plain.Group, "wisws"))
+	require.False(t, GroupInUserUsableGroupsByID(plain.Id, plain.Group, sameNameGroup),
+		"a plain user must not see the same-named mapped group vip")
 	require.False(t, GroupInUserUsableGroupsByID(plain.Id, plain.Group, model.ManagedGroup))
 
-	// 同一普通用户被授予公开 vip 视野时，同名映射分组不得 leaking 到其他分组。
+	// 同一普通用户被授予公开 vip 视野时，同名映射分组必须从可用分组中剔除：
+	// 若把普通用户过滤改回按组名判断或删掉，断言会因 vip 仍在而失败。
 	specialGroups := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup
 	originalSpecial := specialGroups.ReadAll()
 	originalUsable := setting.UserUsableGroups2JSONString()
@@ -82,5 +84,7 @@ func TestSameNamedProductGroupIsolation(t *testing.T) {
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default group","vip":"VIP group"}`))
 	specialGroups.Set("default", map[string]string{"+:vip": "VIP group"})
 	require.Equal(t, map[string]string{"default": "Default group", "vip": "VIP group"}, getUserPublicUsableGroups(plain.Group), "special usable group config is applied")
-	require.False(t, GroupInUserUsableGroupsByID(plain.Id, plain.Group, "wisws"), "mapped product groups stay hidden")
+	require.Equal(t, map[string]string{"default": "Default group"}, GetUserUsableGroupsByID(plain.Id, plain.Group),
+		"the mapped same-named vip group must be removed for plain users")
+	require.False(t, GroupInUserUsableGroupsByID(plain.Id, plain.Group, sameNameGroup), "mapped same-named vip stays hidden from plain users")
 }
