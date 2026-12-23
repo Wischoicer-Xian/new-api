@@ -99,6 +99,18 @@ var (
 
 	// WischoicerCacheRetryInterval 是缓存删除后台扫描任务的执行间隔（秒）。
 	WischoicerCacheRetryInterval = 60
+
+	// WischoicerUnifiedRechargeEnabled 是「统一收银台新链路」放行开关（#123）：开启后
+	// 钱包 façade 才挂载 POST /api/wallet/unified-recharges，金额边界按任意整数元
+	// 1..100000（IsUnifiedRechargeQuantityAllowed）服务端权威校验，不经旧六档门禁。
+	// 默认 false：legacy 六档链路行为逐字节不变（#125 切流前保持回退能力）。开关只由
+	// 服务端环境变量控制，浏览器请求体里的任何标志都不能切换链路。
+	WischoicerUnifiedRechargeEnabled = false
+
+	// WischoicerUnifiedRechargeSkuID 是新链路建单使用的 QUOTA_TOPUP SKU ID（billing
+	// SKU 字典中的productId="token" 商品）。它是服务端策略配置，绝不由浏览器指定；
+	// 开关开启但此项为空时新链路 handler fail-closed（503），绝不猜测 SKU。
+	WischoicerUnifiedRechargeSkuID = ""
 )
 
 // wischoicerMaxUserQuotaCap 是 WischoicerMaxUserQuota 的硬上限（也是默认值）：¥1,000,000
@@ -126,6 +138,9 @@ const (
 	EnvWischoicerMaxUserQuota           = "WISCHOICER_MAX_USER_QUOTA"
 	EnvWischoicerCacheSecondDeleteDelay = "WISCHOICER_CACHE_SECOND_DELETE_DELAY"
 	EnvWischoicerCacheRetryInterval     = "WISCHOICER_CACHE_RETRY_INTERVAL"
+	// #123 统一收银台新链路：放行开关 + 服务端策略 SKU。
+	EnvWischoicerUnifiedRechargeEnabled = "WISCHOICER_UNIFIED_RECHARGE_ENABLED"
+	EnvWischoicerUnifiedRechargeSkuID   = "WISCHOICER_UNIFIED_RECHARGE_SKU_ID"
 )
 
 // WischoicerRechargeAllowedAmountCents 是钱包对普通用户开放的固定人民币档位（分）：
@@ -243,6 +258,19 @@ func initWischoicerRechargeConfig() error {
 		WischoicerCacheRetryInterval = 60
 	}
 
+	// #123 新链路开关：未配置恒为 false（legacy 行为不变）；非法布尔值 fail-fast，
+	// 绝不静默回退 false（配置错误必须在启动时暴露）。SKU 为服务端策略配置。
+	if v := os.Getenv(EnvWischoicerUnifiedRechargeEnabled); v != "" {
+		parsed, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("%s must be a boolean, got %q", EnvWischoicerUnifiedRechargeEnabled, v)
+		}
+		WischoicerUnifiedRechargeEnabled = parsed
+	} else {
+		WischoicerUnifiedRechargeEnabled = false
+	}
+	WischoicerUnifiedRechargeSkuID = strings.TrimSpace(os.Getenv(EnvWischoicerUnifiedRechargeSkuID))
+
 	return nil
 }
 
@@ -325,4 +353,22 @@ func IsWischoicerRechargeAmountAllowed(amountCents int64, userID int) bool {
 		return WischoicerRechargeAllowedAmountCents[i] >= amountCents
 	})
 	return idx < len(WischoicerRechargeAllowedAmountCents) && WischoicerRechargeAllowedAmountCents[idx] == amountCents
+}
+
+// 统一收银台新链路（#123 / #116 Q14=A）的金额边界：任意整数元 1..100000。
+// 以分表示：最小 100（¥1）、最大 10000000（¥100000）。
+const (
+	UnifiedRechargeMinAmountCents int64 = 100
+	UnifiedRechargeMaxAmountCents int64 = 10_000_000
+)
+
+// IsUnifiedRechargeQuantityAllowed 是新链路的独立旁路门禁（#123）：判断 amountCents
+// 是否对应合法的「任意整数元」充值步数（quantity = amountCents/100，步长 1 元）。
+// 0、负数、非整元分（如 1050 分 = ¥10.5）、超 ¥100000 一律拒绝；Billing 侧再按 SKU
+// 版本 benefitSpec（min/max/step）做第二层校验。它绝不替代也不修改 legacy 六档
+// IsWischoicerRechargeAmountAllowed——两条链路的门禁严格分离，开关回退即恢复旧门禁。
+func IsUnifiedRechargeQuantityAllowed(amountCents int64) bool {
+	return amountCents >= UnifiedRechargeMinAmountCents &&
+		amountCents <= UnifiedRechargeMaxAmountCents &&
+		amountCents%100 == 0
 }

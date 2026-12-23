@@ -2,9 +2,11 @@ package controller
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -518,4 +520,207 @@ func walletErrorResponse(c *gin.Context, status int, message string) {
 		"success": false,
 		"message": message,
 	})
+}
+
+// ---------------------------------------------------------------------------
+// 统一收银台新链路 façade（#123）— POST /api/wallet/unified-recharges
+// ---------------------------------------------------------------------------
+//
+// 与旧链路（CreateWischoicerWalletRecharge，六档门禁）严格分离：
+//   - 挂载由服务端开关 common.WischoicerUnifiedRechargeEnabled 控制并叠加钱包
+//     façade 前提（Token A + 基址齐备），默认 false 路由不挂载，handler 内另有
+//     同构双闸纵深守卫 404；浏览器 body 没有任何能切换链路或绕过门禁的字段——
+//     身份只来自 UserAuth context，SKU 来自服务端策略配置。
+//   - 金额边界按任意整数元 1..100000（common.IsUnifiedRechargeQuantityAllowed）
+//     服务端权威校验，quantity = amountCents/100 由服务端换算；Billing 侧再按
+//     SKU 版本 benefitSpec 做第二层校验。绝不经旧六档 IsWischoicerRechargeAmountAllowed。
+//   - 下游走 service.WischoicerUnifiedBillingClient（billing 新链路 /internal/billing/*，
+//     平铺协议，同 Token A header）；响应按 WAC 平铺（无信封），错误体
+//     {"code","message"} 用对客稳定码，billing 内部码绝不透传。
+
+var (
+	wischoicerUnifiedBillingClientMu       sync.RWMutex
+	wischoicerUnifiedBillingClientInstance service.WischoicerUnifiedBillingClient
+)
+
+func getWischoicerUnifiedBillingClient() service.WischoicerUnifiedBillingClient {
+	wischoicerUnifiedBillingClientMu.RLock()
+	c := wischoicerUnifiedBillingClientInstance
+	wischoicerUnifiedBillingClientMu.RUnlock()
+	if c != nil {
+		return c
+	}
+
+	wischoicerUnifiedBillingClientMu.Lock()
+	defer wischoicerUnifiedBillingClientMu.Unlock()
+	if wischoicerUnifiedBillingClientInstance != nil {
+		return wischoicerUnifiedBillingClientInstance
+	}
+	wischoicerUnifiedBillingClientInstance = service.NewWischoicerUnifiedBillingClient()
+	return wischoicerUnifiedBillingClientInstance
+}
+
+// createWalletUnifiedRechargeRequest 是新链路建单的浏览器请求体。刻意只收
+// 金额与幂等键：skuId/sourceOrderId/owner/quantity 一律服务端派生，body 里的
+// 同名字段不会被绑定，天然无法注入策略。
+type createWalletUnifiedRechargeRequest struct {
+	// ClientRequestID 是新链路幂等键（可选）。为空时由 façade 生成；浏览器重试
+	// 必须复用同一值。sourceOrderId 与其同值（同一充值意图 = 一个业务单）。
+	ClientRequestID string `json:"clientRequestId"`
+	// AmountCents 是人民币分，任意整数元（IsUnifiedRechargeQuantityAllowed）。
+	AmountCents int64 `json:"amountCents"`
+}
+
+// walletUnifiedError 输出新链路的 WAC 平铺错误体（{"code","message"}）。code 是
+// new-api 对客稳定码集合（WAC-401/WAC-403，仅增不改名），绝不透传 billing 内部码；
+// message 一律用户文案，不含内部细节。
+func walletUnifiedError(c *gin.Context, status int, code string, message string) {
+	c.JSON(status, gin.H{
+		"code":    code,
+		"message": message,
+	})
+}
+
+// 新链路对客稳定错误码集合（WAC-403 封闭集合，与既有机器端点透出集合一致）。
+const (
+	walletUnifiedCodeNotFound           = "NOT_FOUND"
+	walletUnifiedCodeUnauthorized       = "UNAUTHORIZED"
+	walletUnifiedCodeInvalidArgument    = "INVALID_ARGUMENT"
+	walletUnifiedCodePriceUnavailable   = "PRICE_UNAVAILABLE"
+	walletUnifiedCodeServiceUnavailable = "SERVICE_UNAVAILABLE"
+)
+
+// CreateWischoicerWalletUnifiedRecharge 创建统一收银台充值订单（#123）。身份只从
+// UserAuth context 派生；金额边界、SKU、归属全部服务端权威；成功直接返回订单
+// 资源对象（WAC-302 平铺，无 success/data 信封——与旧 façade 信封的刻意差异，
+// 新增端点按 WAC-503 合规新建），只含安全字段。
+func CreateWischoicerWalletUnifiedRecharge(c *gin.Context) {
+	// 纵深防御：与路由挂载双闸同构的第二道闸——钱包 façade 未就绪（Token A/基址
+	// 缺失）或新链路开关关闭时，即便被误挂载也拒绝。
+	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerUnifiedRechargeEnabled {
+		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "充值入口暂不可用")
+		return
+	}
+
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletUnifiedError(c, http.StatusUnauthorized, walletUnifiedCodeUnauthorized, "请先登录")
+		return
+	}
+
+	var req createWalletUnifiedRechargeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		walletUnifiedError(c, http.StatusBadRequest, walletUnifiedCodeInvalidArgument, "充值请求参数有误，请刷新重试")
+		return
+	}
+
+	// 新链路金额门禁：任意整数元 1..100000；0、负数、非整元、超上界一律拒绝。
+	if !common.IsUnifiedRechargeQuantityAllowed(req.AmountCents) {
+		walletUnifiedError(c, http.StatusBadRequest, walletUnifiedCodeInvalidArgument, "充值金额需为 1 至 100000 的整数元")
+		return
+	}
+
+	// 服务端策略 SKU：开关开启但未配置时 fail-closed，绝不猜测 SKU 建单。
+	skuID := common.WischoicerUnifiedRechargeSkuID
+	if skuID == "" {
+		common.SysError("wischoicer unified recharge enabled but sku id unconfigured: user=" + strconv.Itoa(userID))
+		walletUnifiedError(c, http.StatusServiceUnavailable, walletUnifiedCodeServiceUnavailable, "充值服务暂不可用，请稍后再试")
+		return
+	}
+
+	// 幂等键：缺省生成；浏览器重试复用同一值。sourceOrderId 同值派生：
+	// billing 双层幂等键 (productId, clientRequestId)/(productId, sourceOrderId)
+	// 因此指向同一意图，重试必返原单。
+	clientRequestID := req.ClientRequestID
+	if clientRequestID == "" {
+		clientRequestID = common.GetUUID()
+	} else if len(clientRequestID) > wischoicerClientRequestIDMaxLen {
+		walletUnifiedError(c, http.StatusBadRequest, walletUnifiedCodeInvalidArgument, "充值请求参数有误，请刷新重试")
+		return
+	}
+
+	order, err := getWischoicerUnifiedBillingClient().CreateUnifiedOrder(c.Request.Context(), service.BillingUnifiedCreateOrderRequest{
+		SkuID:           skuID,
+		Quantity:        req.AmountCents / 100,
+		SourceOrderID:   clientRequestID,
+		ClientRequestID: clientRequestID,
+		Owner: service.BillingUnifiedOwner{
+			Type: "USER",
+			ID:   strconv.Itoa(userID), // 仅来自 UserAuth context
+		},
+	})
+	if err != nil {
+		walletUnifiedRespondBillingError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, projectWalletUnifiedRechargeView(order))
+}
+
+// projectWalletUnifiedRechargeView 把新链路订单视图投影为钱包 façade 冻结形状。
+// RFC 3339 时间换算 Unix 秒；金额字段防御 uint64→int64（越界按 0，异常金额不会
+// 出现在面向浏览器的投影里）；creditAmount 等记账字段绝不出境。
+func projectWalletUnifiedRechargeView(o *service.BillingUnifiedOrder) walletRechargeView {
+	if o == nil {
+		return walletRechargeView{}
+	}
+	view := walletRechargeView{
+		OrderNo:        o.OrderNo,
+		Currency:       o.Currency,
+		Status:         o.PaymentStatus,
+		PayAmountCents: o.PayAmountCents,
+	}
+	if o.AmountCents <= math.MaxInt64 {
+		view.AmountCents = int64(o.AmountCents)
+	}
+	if t, err := time.Parse(time.RFC3339, o.ExpireTime); err == nil {
+		view.ExpireTime = t.Unix()
+	}
+	if t, err := time.Parse(time.RFC3339, o.CreatedAt); err == nil {
+		view.CreateTime = t.Unix()
+	}
+	return view
+}
+
+// walletUnifiedRespondBillingError 把 billing 新链路错误映射为 WAC 平铺安全错误体。
+// 服务侧配置/可用性问题（PRICE_NOT_AVAILABLE、PRODUCT_NOT_ENABLED、
+// PRODUCT_TOKEN_MISMATCH、FULFILLMENT_NOT_ADMITTED）对用户统一表现为价格暂不可用
+// （PRICE_UNAVAILABLE）；传输故障、下游鉴权失败与未知码归为 SERVICE_UNAVAILABLE；
+// 已登记的用户业务码沿用钱包 façade 既有 (状态, 文案) 映射并透出同名对客码。
+// billing 原始码与 message 绝不透传。
+func walletUnifiedRespondBillingError(c *gin.Context, err error) {
+	var berr *service.BillingRechargeError
+	if !errors.As(err, &berr) {
+		common.SysError("wischoicer wallet unified unexpected error: " + err.Error())
+		walletUnifiedError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "充值失败，请稍后再试")
+		return
+	}
+	switch {
+	case berr.Retryable || berr.Code == "" || berr.Code == service.BillingErrUnauthorized:
+		common.SysError("wischoicer wallet unified billing unavailable: code=" + berr.Code +
+			" http=" + strconv.Itoa(berr.HTTPStatus) + " user=" + strconv.Itoa(c.GetInt("id")))
+		walletUnifiedError(c, http.StatusServiceUnavailable, walletUnifiedCodeServiceUnavailable, "充值服务暂不可用，请稍后再试")
+	case berr.Code == service.BillingErrPriceNotAvailable,
+		berr.Code == service.BillingErrProductNotEnabled,
+		berr.Code == service.BillingErrProductTokenMismatch,
+		berr.Code == service.BillingErrFulfillmentNotAdmitted:
+		// 服务侧定价/准入未就绪：fail-closed 拒单，对用户表现为价格暂不可用。
+		common.SysError("wischoicer wallet unified billing not ready: code=" + berr.Code +
+			" user=" + strconv.Itoa(c.GetInt("id")))
+		walletUnifiedError(c, http.StatusServiceUnavailable, walletUnifiedCodePriceUnavailable, "价格暂不可用，请稍后再试")
+	case berr.Code == service.BillingErrInvalidArgument,
+		berr.Code == service.BillingErrOrderNotFound,
+		berr.Code == service.BillingErrOrderConflict,
+		berr.Code == service.BillingErrQuotaCapacityExceeded,
+		berr.Code == service.BillingErrCreditUserUnavailable:
+		// 已登记的对客稳定码：沿用钱包 façade 既有 (状态, 文案) 映射，码同名透出
+		//（该集合已由既有机器端点透出，WAC-403 仅增不改名）。
+		status, message := walletUserMessageForCode(berr.Code)
+		walletUnifiedError(c, status, berr.Code, message)
+	default:
+		// 未知业务码（billing 侧演进新增）：fail-closed 归为暂不可用，绝不透传，
+		// 也不误导调用方为 new-api 内部错误（500）。记 SysError 供排查。
+		common.SysError("wischoicer wallet unified billing unknown code: code=" + berr.Code +
+			" http=" + strconv.Itoa(berr.HTTPStatus) + " user=" + strconv.Itoa(c.GetInt("id")))
+		walletUnifiedError(c, http.StatusServiceUnavailable, walletUnifiedCodeServiceUnavailable, "充值服务暂不可用，请稍后再试")
+	}
 }

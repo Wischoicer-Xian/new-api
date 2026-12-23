@@ -131,6 +131,16 @@ func SetApiRouter(router *gin.Engine) {
 			}
 		}
 
+		// Wischoicer 统一收银台新链路充值入口（#123）：仅在钱包 façade 已挂载
+		// （Token A + 基址齐备）且新链路开关显式开启时挂载（默认关闭时本块整体
+		// 不存在，旧六档链路行为逐字节不变）。金额边界按任意整数元 1..100000 由
+		// 服务端权威校验（见 controller/wischoicer_wallet.go），浏览器 body 无任何
+		// 切换链路或绕过门禁的字段。
+		if common.WischoicerWalletRechargeEnabled && common.WischoicerUnifiedRechargeEnabled {
+			unifiedWalletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
+			unifiedWalletRoute.POST("/unified-recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletUnifiedRecharge)
+		}
+
 		userRoute := apiRouter.Group("/user")
 		{
 			userRoute.POST("/auth/refresh", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.RefreshAuth)

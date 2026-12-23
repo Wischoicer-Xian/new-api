@@ -174,6 +174,8 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 	origWallet := WischoicerWalletRechargeEnabled
 	origTest := WischoicerRechargeTestUserIDs
 	origQuotaPerCny := WischoicerRechargeQuotaPerCny
+	origUnified := WischoicerUnifiedRechargeEnabled
+	origUnifiedSku := WischoicerUnifiedRechargeSkuID
 	return func() {
 		WischoicerBillingInternalServiceToken = origTokenB
 		WischoicerBillingInternalServiceTokenNext = origTokenBNext
@@ -184,6 +186,8 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 		WischoicerWalletRechargeEnabled = origWallet
 		WischoicerRechargeTestUserIDs = origTest
 		WischoicerRechargeQuotaPerCny = origQuotaPerCny
+		WischoicerUnifiedRechargeEnabled = origUnified
+		WischoicerUnifiedRechargeSkuID = origUnifiedSku
 	}
 }
 
@@ -331,4 +335,73 @@ func TestWischoicerMaxUserQuota_CapLocked(t *testing.T) {
 			assert.Equal(t, wischoicerMaxUserQuotaCap, WischoicerMaxUserQuota, "%s: want cap", tc.name)
 		})
 	}
+}
+
+// TestIsUnifiedRechargeQuantityAllowed_IntegerYuanBoundaries 钉住 #123 新链路金额边界：
+// 任意整数元 1..100000（amountCents % 100 == 0 且 100 <= amountCents <= 10000000）。
+// 非整元（如 ¥0.5 / ¥10.5）、0、负数、超 ¥100000 一律拒绝——这是服务端权威门禁，
+// 绕过前端构造的越界金额必须在这里被拦住，绝不进入六档 legacy 判定。
+func TestIsUnifiedRechargeQuantityAllowed_IntegerYuanBoundaries(t *testing.T) {
+	cases := []struct {
+		name        string
+		amountCents int64
+		want        bool
+	}{
+		{"min ¥1", 100, true},
+		{"¥230 (quantity=230 spec case)", 23000, true},
+		{"max ¥100000", 10000000, true},
+		{"¥2", 200, true},
+		{"zero rejected", 0, false},
+		{"¥0.5 (50 cents) rejected", 50, false},
+		{"¥10.5 (1050 cents) rejected", 1050, false},
+		{"¥99.9 (9990 cents) rejected", 9990, false},
+		{"below min positive (99 cents) rejected", 99, false},
+		{"above max by one cent rejected", 10000001, false},
+		{"¥100000.1 rejected", 10000010, false},
+		{"negative rejected", -100, false},
+		{"large negative rejected", -10000000, false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, IsUnifiedRechargeQuantityAllowed(tc.amountCents),
+			"%s: amountCents=%d", tc.name, tc.amountCents)
+	}
+}
+
+// TestIsUnifiedRechargeAmountAllowed_UnchangedByUnifiedPath 回归保护：新链路旁路函数
+// 加入后，legacy 六档门禁的签名与既有行为必须逐字节不变（¥3000 非档位普通用户仍拒）。
+func TestIsUnifiedRechargeAmountAllowed_UnchangedByUnifiedPath(t *testing.T) {
+	assert.False(t, IsWischoicerRechargeAmountAllowed(3000, 9999), "¥30 non-tier stays rejected on legacy path")
+	assert.True(t, IsWischoicerRechargeAmountAllowed(10000, 9999), "¥100 tier still allowed on legacy path")
+}
+
+// TestInitWischoicerRechargeConfig_UnifiedRechargeFlag 钉住新链路开关解析：
+// 默认 false（legacy 行为完全不变）；显式 true 才放行；非法值 fail-fast 拒启动。
+func TestInitWischoicerRechargeConfig_UnifiedRechargeFlag(t *testing.T) {
+	save := snapshotWischoicerConfig(t)
+	t.Cleanup(save)
+
+	// 未配置 => 默认 false。
+	require.NoError(t, os.Unsetenv(EnvWischoicerUnifiedRechargeEnabled))
+	require.NoError(t, os.Unsetenv(EnvWischoicerUnifiedRechargeSkuID))
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.False(t, WischoicerUnifiedRechargeEnabled, "unset flag defaults to false (legacy six-tier intact)")
+	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "unset sku id stays empty (handler fail-closed)")
+
+	// 显式 true => 放行；skuId 同步解析。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "true")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "sku-quota-topup")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerUnifiedRechargeEnabled)
+	assert.Equal(t, "sku-quota-topup", WischoicerUnifiedRechargeSkuID)
+
+	// 非法布尔值 => fail-fast，不得静默按 false 处理（配置错误必须显式暴露）。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "yes-please")
+	assert.Error(t, initWischoicerRechargeConfig(), "invalid boolean must fail-fast")
+
+	// 大小写标准形式被 ParseBool 接受。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "1")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerUnifiedRechargeEnabled)
+	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "empty env resets sku id (idempotent re-init)")
 }
