@@ -342,7 +342,7 @@ test.each([
     endpoint: 'https://ap-southeast-1.maas.qwencloudapi.com',
   },
   {
-    type: CHANNEL_TYPE_TASK_PLUGIN,
+    type: 61,
     setting: '{"task_plugin_key":"alibaba"}',
     endpoint: 'https://dashscope.aliyuncs.com',
   },

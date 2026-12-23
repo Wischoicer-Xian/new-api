@@ -36,8 +36,8 @@ const (
 	// so the processor finalizes the execution as failed (refund).
 	ImageErrPreSubmitSafe ImageProviderErrorKind = "pre_submit_safe"
 	// ImageErrSubmissionUnknown means the submit outcome is unknowable (network
-	// error, timeout, 5xx, or a 2xx body without a task id). ApiNebula accepts
-	// no client idempotency key upstream, so the processor must NOT re-submit
+	// error, timeout, 5xx, or a 2xx body without a task id). The async adapters
+	// accept no client idempotency key upstream, so the processor must NOT re-submit
 	// (duplicate risk); it transitions to submission_unknown and, after the
 	// reconcile SLA, to manual_review.
 	ImageErrSubmissionUnknown ImageProviderErrorKind = "submission_unknown"

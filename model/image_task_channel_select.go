@@ -6,12 +6,11 @@ import (
 )
 
 // ListImageCapableChannelsForGroupModel enumerates the channels registered for
-// (group, model) that are configured for image tasks: enabled status and a
-// non-empty image execution config. The adapter capability check (whether the
-// channel's API type has opted into the image task subsystem) is intentionally
-// NOT applied here — it lives in the service layer to avoid a model→service
-// import cycle. Callers must still run service.ResolveImageExecution on each
-// candidate before selecting it.
+// (group, model) that are enabled. The adapter capability check (whether the
+// channel's API type has opted into the image task subsystem) and the frozen
+// revision check are intentionally NOT applied here — they live in the service
+// layer to avoid a model→service import cycle. Callers must still run the
+// service-layer capability resolution on each candidate before selecting it.
 //
 // §7.5 forbids the image task create path from auto-switching channels (no
 // Distribute retry): this function enumerates the candidate pool once and the
@@ -37,7 +36,7 @@ func ListImageCapableChannelsForGroupModel(group, model string) []*Channel {
 		return nil
 	}
 
-	out := collectImageConfiguredChannels(group2model2channels[group][model])
+	out := collectEnabledChannels(group2model2channels[group][model])
 	if len(out) > 0 {
 		return out
 	}
@@ -45,22 +44,21 @@ func ListImageCapableChannelsForGroupModel(group, model string) []*Channel {
 	if normalized == "" || normalized == model {
 		return nil
 	}
-	return collectImageConfiguredChannels(group2model2channels[group][normalized])
+	return collectEnabledChannels(group2model2channels[group][normalized])
 }
 
-// collectImageConfiguredChannels maps cached channel ids to channels and keeps
-// only those still enabled with a non-empty image execution config. The cache
-// only holds enabled channels at sync time, but CacheUpdateChannelStatus can
-// flip a channel disabled in place, so the status gate is re-checked here.
-// Caller must hold channelSyncLock (read lock).
-func collectImageConfiguredChannels(ids []int) []*Channel {
+// collectEnabledChannels maps cached channel ids to channels and keeps only
+// those still enabled. The cache only holds enabled channels at sync time, but
+// CacheUpdateChannelStatus can flip a channel disabled in place, so the status
+// gate is re-checked here. Caller must hold channelSyncLock (read lock).
+func collectEnabledChannels(ids []int) []*Channel {
 	if len(ids) == 0 {
 		return nil
 	}
 	out := make([]*Channel, 0, len(ids))
 	for _, id := range ids {
 		ch, ok := channelsIDM[id]
-		if !ok || !isImageConfiguredChannel(ch) {
+		if !ok || !isEnabledChannel(ch) {
 			continue
 		}
 		out = append(out, ch)
@@ -70,7 +68,7 @@ func collectImageConfiguredChannels(ids []int) []*Channel {
 
 // listImageCapableChannelsForGroupModelDB is the MemoryCacheEnabled=false path:
 // it reads the ability table directly (exact model, then normalized fallback),
-// loads the channels, and applies the same image-configured gate. Used by tests
+// loads the channels, and applies the same enabled gate. Used by tests
 // that drive a per-test SQLite DB without the in-memory channel cache.
 func listImageCapableChannelsForGroupModelDB(group, model string) []*Channel {
 	ids := queryAbilityChannelIDsDB(group, model)
@@ -83,7 +81,7 @@ func listImageCapableChannelsForGroupModelDB(group, model string) []*Channel {
 	}
 	out := make([]*Channel, 0, len(channels))
 	for _, ch := range channels {
-		if isImageConfiguredChannel(ch) {
+		if isEnabledChannel(ch) {
 			out = append(out, ch)
 		}
 	}
@@ -117,12 +115,12 @@ func pluckAbilityChannelIDsDB(group, model string) []int {
 	return ids
 }
 
-// isImageConfiguredChannel is the model-layer image-capable gate: the channel
-// is enabled and carries a non-empty image execution config. The adapter
-// capability check is deferred to the service layer (see file doc).
-func isImageConfiguredChannel(ch *Channel) bool {
+// isEnabledChannel is the model-layer candidate gate: the channel is enabled.
+// The adapter capability and revision checks are deferred to the service layer
+// (see file doc).
+func isEnabledChannel(ch *Channel) bool {
 	if ch == nil || ch.Status != common.ChannelStatusEnabled {
 		return false
 	}
-	return len(ch.ImageExecutionConfigBytes()) > 0
+	return true
 }

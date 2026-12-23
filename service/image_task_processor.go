@@ -134,7 +134,7 @@ func processImageTaskExecution(ctx context.Context, exec *model.ImageTaskExecuti
 	case model.ImageTaskStateQueued:
 		env.processSubmit(&summary)
 	case model.ImageTaskStateSubmitting:
-		// ApiNebula never persists submitting; a row here is a recovered
+		// The adapters never persist submitting; a row here is a recovered
 		// in-flight submit with no durable upstream id → submission_unknown.
 		env.routeSubmissionUnknown(&summary, "recovered submitting state with no upstream id")
 	case model.ImageTaskStateSubmissionUnknown:

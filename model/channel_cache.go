@@ -247,36 +247,6 @@ func PickWeightedChannel(targetChannels []*Channel) (*Channel, error) {
 	return nil, errors.New("channel not found")
 }
 
-// filterChannelsByRequestPathAndModel remains available for the fork's
-// operation-specific cache checks and for its regression tests. Production
-// selection uses ChannelSatisfiesFilters below, which applies the same
-// async-image guard through model/channel_constraint.go.
-func filterChannelsByRequestPathAndModel(channels []int, requestPath string, model string) []int {
-	if requestPath == "" || len(channels) == 0 {
-		return channels
-	}
-	filtered := make([]int, 0, len(channels))
-	for _, channelID := range channels {
-		channel, ok := channelsIDM[channelID]
-		if !ok {
-			// Keep it so the downstream consistency error is raised as before.
-			filtered = append(filtered, channelID)
-			continue
-		}
-		if channel.Type != constant.ChannelTypeAdvancedCustom {
-			if excludeChannelForSyncImage(requestPath, channel.Type) {
-				continue
-			}
-			filtered = append(filtered, channelID)
-			continue
-		}
-		if config := channel2advancedCustomConfig[channelID]; config != nil && config.SupportsPathForModel(requestPath, model) {
-			filtered = append(filtered, channelID)
-		}
-	}
-	return filtered
-}
-
 func CacheGetChannel(id int) (*Channel, error) {
 	if !common.MemoryCacheEnabled {
 		return GetChannelById(id, true)

@@ -7,8 +7,8 @@ import (
 )
 
 // ImageTaskResultBlob is the durable persistence of one completed image task's
-// result bytes (§7.6). ApiNebula returns a temporary upstream download_url that
-// expires; the processor downloads the bytes, validates them, and stores them
+// result bytes (§7.6). A provider may return a temporary upstream download_url
+// that expires; the processor downloads the bytes, validates them, and stores them
 // here so the result survives the upstream URL expiry. The blob is keyed by
 // execution_id (one durable result per execution); the large content column
 // lives in its own table so the Task/execution JSON never carries image bytes.

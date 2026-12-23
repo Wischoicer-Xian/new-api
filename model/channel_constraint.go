@@ -95,12 +95,6 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if filter.RequestPath == "" {
 			return true
 		}
-		// Keep the fork's operation-granular guard on the memory-cache path as
-		// well as the DB path: async-only image providers must never be selected
-		// for synchronous image relay requests.
-		if IsSyncImagePath(filter.RequestPath) && excludeChannelForSyncImage(filter.RequestPath, ch.Type) {
-			return false
-		}
 		if !constant.IsAdvancedCustomChannel(ch.Type) {
 			return true
 		}

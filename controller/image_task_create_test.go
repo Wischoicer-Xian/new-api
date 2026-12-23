@@ -81,19 +81,18 @@ func seedAcceptedImageTask(t *testing.T) {
 		Id: 9101, UserId: 9001, Key: "sk-ctl", Name: "ctl-tok",
 		Status: common.TokenStatusEnabled, RemainQuota: 1000000, ExpiredTime: -1,
 	}).Error)
-	cfg := `{"defaults":{"generation":"sync"}}`
 	require.NoError(t, model.DB.Create(&model.Channel{
 		Id: 9201, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
-		Group: "default", Models: "dall-e-3", Key: "sk-ctl-ch", ImageExecutionConfig: &cfg,
+		Group: "default", Models: "dall-e-3", Key: "sk-ctl-ch",
 	}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "dall-e-3", ChannelId: 9201, Enabled: true}).Error)
-	// The revision's frozen settings are what channel selection reads; a
-	// revision without them is never an image-capable candidate.
-	revisionSettings, err := common.Marshal(map[string]any{"schema_version": 1, "execution_config": cfg})
+	// A frozen revision is what channel selection requires; a channel without
+	// one is never an image-capable candidate.
+	revisionSettings, err := common.Marshal(map[string]any{"schema_version": 1})
 	require.NoError(t, err)
 	require.NoError(t, model.DB.Create(&model.ChannelRevision{
 		ChannelID: 9201, RevisionNumber: 1, Endpoint: "https://api.openai.com",
-		CredentialRef: "channel:9201", AdapterVersion: "openai-image-adapter/v1",
+		CredentialRef: "channel:9201", AdapterVersion: constant.ImageAdapterVersionOpenAI,
 		Settings: revisionSettings,
 	}).Error)
 }

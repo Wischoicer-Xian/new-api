@@ -255,7 +255,6 @@ import {
   ChannelAuthSection,
   ChannelBasicSection,
   ChannelEditorLoadingState,
-  ChannelImageCapabilitySection,
   ChannelModelsSection,
 } from './sections'
 
@@ -5130,7 +5129,6 @@ export function ChannelMutateDrawer({
             </div>
             {upstreamModelDetectionFields}
             {notesFields}
-            <ChannelImageCapabilitySection form={form} />
           </>
         }
       />

@@ -46,9 +46,10 @@ func cancelDrainSLASeconds() int64 {
 }
 
 // processSubmit drives the queued → submit → (polling | submission_unknown |
-// failed | manual_review) transition. ApiNebula accepts no upstream idempotency
-// key, so a 429 (explicit rejection) is retried under the submit budget, while a
-// network/5xx outcome routes to submission_unknown and is never re-submitted.
+// failed | manual_review) transition. The async adapters accept no upstream
+// idempotency key, so a 429 (explicit rejection) is retried under the submit
+// budget, while a network/5xx outcome routes to submission_unknown and is never
+// re-submitted.
 func (env *imageTaskProcessorEnv) processSubmit(summary *ImageTaskProcessorSummary) {
 	task, err := model.GetImageTaskExecutionTask(env.exec)
 	if err != nil {
@@ -157,9 +158,9 @@ func (env *imageTaskProcessorEnv) retrySubmitRateLimited(summary *ImageTaskProce
 }
 
 // routeSubmissionUnknown moves the execution into submission_unknown and arms the
-// reconcile SLA. ApiNebula cannot be queried by a client id, so after the SLA
-// the execution routes to manual_review; it is never re-submitted (duplicate
-// risk, §7.5 effectively-once).
+// reconcile SLA. A provider that cannot be queried by a client id leaves the
+// execution routed to manual_review after the SLA; it is never re-submitted
+// (duplicate risk, §7.5 effectively-once).
 func (env *imageTaskProcessorEnv) routeSubmissionUnknown(summary *ImageTaskProcessorSummary, reason string) {
 	adv := env.adv
 	adv.To = model.ImageTaskStateSubmissionUnknown
@@ -181,8 +182,8 @@ func (env *imageTaskProcessorEnv) routeSubmissionUnknown(summary *ImageTaskProce
 }
 
 // processReconcile handles a submission_unknown execution. With an upstream id
-// on record it resumes polling; without one it routes to manual_review. ApiNebula
-// accepts no client idempotency key, so submission_unknown is armed with
+// on record it resumes polling; without one it routes to manual_review. The
+// async adapters accept no client idempotency key, so submission_unknown is armed with
 // next_run_at = entry + reconcile SLA: the execution is claimable again only
 // after the SLA elapses, which is exactly when manual_review must fire. The
 // UpdatedAt column cannot track entry time because every claim bumps it, so the
@@ -344,9 +345,9 @@ func (env *imageTaskProcessorEnv) backoffPoll(summary *ImageTaskProcessorSummary
 }
 
 // processCancelDrain drains a cancel_requested execution to the upstream's
-// terminal state (§7.5 cancel absorption). ApiNebula has no cancel endpoint, so
-// the processor polls: a completed upstream finalizes completed (cost-correct,
-// since ApiNebula would charge new-api), a failed upstream finalizes cancelled
+// terminal state (§7.5 cancel absorption). An adapter without a cancel endpoint
+// makes the processor poll: a completed upstream finalizes completed (cost-correct,
+// since the provider would charge new-api), a failed upstream finalizes cancelled
 // (refund), and a drain-SLA timeout finalizes cancelled to free user capacity.
 func (env *imageTaskProcessorEnv) processCancelDrain(summary *ImageTaskProcessorSummary) {
 	if env.exec.Result.SHA256 != "" {

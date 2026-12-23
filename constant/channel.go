@@ -58,16 +58,10 @@ const (
 	ChannelTypeAdvancedCustom = 58
 	ChannelTypeSub2API        = 59
 	ChannelTypeNewAPI         = 60
-	// ChannelTypeApiNebula is the ApiNebula async image-task provider. Its base
-	// URL is per-channel configurable; the entry below is the documented default.
-	ChannelTypeApiNebula = 61
-	// ChannelTypeTaskPlugin uses a new value so existing ApiNebula rows keep
-	// their meaning after the fork/upstream channel-number collision.
-	ChannelTypeTaskPlugin = 62
-	// Keep fork-assigned IDs stable; allocate upstream providers after them.
-	ChannelTypeVLLM   = 63
-	ChannelTypeSGLang = 64
-	ChannelTypeDummy  // this one is only for count, do not add any channel after this
+	ChannelTypeTaskPlugin     = 61
+	ChannelTypeVLLM           = 62
+	ChannelTypeSGLang         = 63
+	ChannelTypeDummy          // this one is only for count, do not add any channel after this
 
 )
 
@@ -135,10 +129,9 @@ var ChannelBaseURLs = []string{
 	"",                                          //58
 	"",                                          //59
 	"",                                          //60
-	"https://apinebula.com",                     //61
+	"",                                          //61
 	"",                                          //62
 	"",                                          //63
-	"",                                          //64
 }
 
 func GetChannelBaseURL(channelType int) string {
@@ -206,7 +199,6 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeAdvancedCustom: "Advanced Custom",
 	ChannelTypeSub2API:        "Sub2API",
 	ChannelTypeNewAPI:         "New API",
-	ChannelTypeApiNebula:      "ApiNebula",
 	ChannelTypeTaskPlugin:     "Task Plugin",
 	ChannelTypeVLLM:           "vLLM",
 	ChannelTypeSGLang:         "SGLang",

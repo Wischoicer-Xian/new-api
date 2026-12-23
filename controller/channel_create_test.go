@@ -168,15 +168,16 @@ func TestAddChannelReturnsCreatedIDs(t *testing.T) {
 	}
 }
 
-func TestAddChannelImageCapableBatchReturnsIDsAndRevisions(t *testing.T) {
+// TestAddChannelBatchOrdinaryChannelsGetNoRevision pins that only task-plugin
+// channels freeze a ChannelRevision: an ordinary batch must not leave revision
+// rows behind.
+func TestAddChannelBatchOrdinaryChannelsGetNoRevision(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
-	imageConfig := `{"defaults":{"generation":"sync"}}`
 	request, err := common.Marshal(AddChannelRequest{
 		Mode: "batch",
 		Channel: &model.Channel{
-			Name: "created-id-image-capable", Type: constant.ChannelTypeOpenAI,
-			Key: "image-capable-first\nimage-capable-second", Models: "test-model", Group: "default",
-			ImageExecutionConfig: &imageConfig,
+			Name: "created-id-ordinary", Type: constant.ChannelTypeOpenAI,
+			Key: "ordinary-first\nordinary-second", Models: "test-model", Group: "default",
 		},
 	})
 	require.NoError(t, err)
@@ -199,7 +200,7 @@ func TestAddChannelImageCapableBatchReturnsIDsAndRevisions(t *testing.T) {
 	require.Len(t, result.Data.Results, 2)
 
 	var created []model.Channel
-	require.NoError(t, model.DB.Where("name = ?", "created-id-image-capable").Order("id").Find(&created).Error)
+	require.NoError(t, model.DB.Where("name = ?", "created-id-ordinary").Order("id").Find(&created).Error)
 	require.Len(t, created, 2)
 	for index, channel := range created {
 		require.Positive(t, result.Data.IDs[index])
@@ -210,7 +211,7 @@ func TestAddChannelImageCapableBatchReturnsIDsAndRevisions(t *testing.T) {
 
 		var revisionCount int64
 		require.NoError(t, model.DB.Model(&model.ChannelRevision{}).Where("channel_id = ?", channel.Id).Count(&revisionCount).Error)
-		assert.Equal(t, int64(1), revisionCount, "fork image-capable creation must retain its revision")
+		assert.Equal(t, int64(0), revisionCount, "ordinary channels must not get a revision")
 	}
 }
 

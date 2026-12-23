@@ -43,10 +43,6 @@ func TestChannelDeleteRoutesUseSensitiveWritePermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPost, "/batch/tag", authz.ChannelWrite, controller.BatchSetChannelTag)
 }
 
-func TestChannelImageCapabilityPreviewRouteUsesReadPermission(t *testing.T) {
-	assertChannelRoutePermission(t, http.MethodPost, "/image-capability/preview", authz.ChannelRead, controller.ImageCapabilityPreview)
-}
-
 func TestPluginLoginRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPost, "/:id/plugin_login", authz.ChannelSensitiveWrite, controller.StartPluginLogin)
 	assertChannelRoutePermission(t, http.MethodPost, "/:id/plugin_login/continue", authz.ChannelSensitiveWrite, controller.ContinuePluginLogin)

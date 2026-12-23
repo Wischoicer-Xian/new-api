@@ -406,6 +406,10 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	// ApiNebula 下线后渠道编号回到上游，存量 channels.type 行必须随常量一起重排。
+	if err := migrateChannelTypeRenumberPostApiNebula(DB); err != nil {
+		return err
+	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}

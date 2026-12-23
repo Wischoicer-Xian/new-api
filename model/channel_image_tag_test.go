@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -12,9 +13,12 @@ import (
 
 func ptrString(s string) *string { return &s }
 
-func createTaggedChannel(t *testing.T, name, tag string, imageCapable bool) Channel {
+// createTaggedChannel creates a channel carrying tag. pluginBound selects the
+// task-plugin channel type, which is the only type the production controller
+// builder freezes a revision for; otherwise the channel is an ordinary OpenAI
+// type that must never get a revision.
+func createTaggedChannel(t *testing.T, name, tag string, pluginBound bool) Channel {
 	t.Helper()
-	cfg := `{"defaults":{"generation":"sync","edit":"sync"}}`
 	ch := Channel{
 		Type:   1, // ChannelTypeOpenAI
 		Key:    "k-" + name,
@@ -23,26 +27,41 @@ func createTaggedChannel(t *testing.T, name, tag string, imageCapable bool) Chan
 		Group:  "default",
 		Models: "m",
 	}
-	if imageCapable {
-		ch.ImageExecutionConfig = &cfg
+	if pluginBound {
+		ch.Type = constant.ChannelTypeTaskPlugin
 	}
 	require.NoError(t, DB.Create(&ch).Error)
 	require.NoError(t, ch.AddAbilities(nil))
 	return ch
 }
 
-func TestEditChannelByTagWithImageRevision_ImageCapableGetsRevision(t *testing.T) {
+// taskPluginRevisionBuilderForTest mirrors the production controller builder:
+// only task-plugin channels freeze a revision.
+func taskPluginRevisionBuilderForTest(version string) ChannelRevisionBuilder {
+	return func(ch *Channel) (*ChannelRevisionCreate, error) {
+		if ch.Type != constant.ChannelTypeTaskPlugin {
+			return nil, nil
+		}
+		input, err := ch.BuildImageChannelRevision(version)
+		if err != nil {
+			return nil, err
+		}
+		return &input, nil
+	}
+}
+
+func TestEditChannelByTagWithImageRevision_TaskPluginChannelGetsRevision(t *testing.T) {
 	truncateChannelRevisions(t)
 	tag := "tag-img"
 	img := createTaggedChannel(t, "tag-img-ch", tag, true)
 	nonImg := createTaggedChannel(t, "tag-nonimg-ch", tag, false)
 
 	newParam := `{"quality":"hd"}`
-	err := EditChannelByTagWithImageRevision(tag, nil, nil, nil, nil, nil, nil, &newParam, nil, imageRevisionBuilderForTest("v1"))
+	err := EditChannelByTagWithImageRevision(tag, nil, nil, nil, nil, nil, nil, &newParam, nil, taskPluginRevisionBuilderForTest("v1"))
 	require.NoError(t, err)
 
-	// The image-capable channel got a new revision freezing the new value; the
-	// non-image channel did not.
+	// The task-plugin channel got a new revision freezing the new value; the
+	// ordinary channel did not.
 	assert.Equal(t, countRevisions(t, img.Id), int64(1))
 	assert.Equal(t, countRevisions(t, nonImg.Id), int64(0))
 

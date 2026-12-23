@@ -49,7 +49,7 @@ type ImageAdapterPollOutcome struct {
 // ErrCancelUnsupported is the sentinel an adapter returns from Cancel when the
 // provider exposes no cancel endpoint. The processor treats it as "cancel by
 // detached drain": it keeps polling the upstream to a terminal state and never
-// forces an upstream cancel (§7.5 cancel absorption). ApiNebula returns this.
+// forces an upstream cancel (§7.5 cancel absorption).
 var ErrCancelUnsupported = fmt.Errorf("adapter does not support cancel")
 
 // ImageTaskAdapter is the provider execution boundary (§7.5). Each adapter maps
@@ -76,8 +76,8 @@ type ImageTaskAdapter interface {
 // imageAdapterImpl pairs an adapter implementation with the version label it
 // serves. The version is the same string frozen into ChannelRevision and
 // ImageTaskExecution, so the processor dispatches the adapter that a frozen task
-// was created against (§7.2): a revision created under apinebula-image-adapter/v1
-// is always served by the v1 implementation, never a future incompatible one.
+// was created against (§7.2): a revision created under a given adapter version
+// is always served by that implementation, never a future incompatible one.
 type imageAdapterImpl struct {
 	adapter ImageTaskAdapter
 	version string

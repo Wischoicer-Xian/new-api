@@ -13,8 +13,7 @@ import "time"
 // implementation by this label, and a frozen execution detects whether it runs
 // against the implementation it was created under (§7.2).
 const (
-	ImageAdapterVersionOpenAI    = "openai-image-adapter/v1"
-	ImageAdapterVersionApiNebula = "apinebula-image-adapter/v1"
+	ImageAdapterVersionOpenAI = "openai-image-adapter/v1"
 )
 
 // Per-stage error budgets (§7.5: submit/poll/result-store maintain independent
@@ -48,15 +47,15 @@ const (
 )
 
 // ImageTaskSubmissionReconcileSLA bounds how long an execution may live in
-// submission_unknown before it enters manual_review (§7.5). ApiNebula accepts
-// no client idempotency key upstream, so a lost submit response cannot be
-// reconciled by query; after this window the execution is unrecoverable
-// without an operator binding the upstream id by audit.
+// submission_unknown before it enters manual_review (§7.5). A provider that
+// accepts no client idempotency key cannot reconcile a lost submit response
+// by query; after this window the execution is unrecoverable without an
+// operator binding the upstream id by audit.
 const ImageTaskSubmissionReconcileSLA = 30 * time.Minute
 
 // ImageTaskCancelDrainSLA bounds the detached cancel drain (§7.5 cancel
-// absorption). ApiNebula exposes no cancel endpoint, so a cancel_requested
-// execution polls the upstream to a terminal state; if the upstream never
+// absorption). An adapter without a cancel endpoint drains a cancel_requested
+// execution by polling the upstream to a terminal state; if the upstream never
 // terminates within this window the execution finalizes as cancelled (refund),
 // never hanging on user capacity indefinitely.
 const ImageTaskCancelDrainSLA = 30 * time.Minute
@@ -90,9 +89,9 @@ const ImageTaskProcessorStepTimeout = 60 * time.Second
 const ImageTaskProcessorDuePageSize = 50
 
 // ImageTaskResultMaxBytes is the upper bound on a downloaded image result.
-// ApiNebula returns b64_json-marked results served from a download_url; the
-// processor downloads, validates, and persists up to this size into the durable
-// result store (§7.6).
+// A provider may return b64_json-marked results served from a download_url;
+// the processor downloads, validates, and persists up to this size into the
+// durable result store (§7.6).
 const ImageTaskResultMaxBytes = 25 * 1024 * 1024 // 25 MiB
 
 // TaskArtifactMaxBytes bounds one persisted task artifact. The limit protects

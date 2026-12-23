@@ -93,8 +93,8 @@ func CreateImageTask(ctx context.Context, in ImageTaskCreateInput) (obj *dto.Ima
 
 	// Size guard: the current capability model carries no per-size support
 	// matrix, so a present size cannot be proven supported and must be rejected
-	// rather than silently dropped (§6.1). ApiNebula's async adapter will add a
-	// size capability matrix; until then this stays capability-driven fail-closed.
+	// rather than silently dropped (§6.1). This stays capability-driven
+	// fail-closed until an adapter declares a size capability matrix.
 	if hasSize {
 		return nil, false, 0, imageTaskReqError(dto.ImageTaskErrUnsupportedParameter, 422,
 			"size is not supported on this route")
@@ -193,7 +193,7 @@ func selectAndPickImageTaskChannel(usingGroup, userBaseGroup, modelName string, 
 		}
 		valid := make([]imageTaskChannelSelection, 0, len(candidates))
 		for _, candidate := range candidates {
-			if selection, ok := trySelectImageTaskChannel(candidate, op, modelName); ok {
+			if selection, ok := trySelectImageTaskChannel(candidate, op); ok {
 				valid = append(valid, selection)
 			}
 		}
@@ -273,19 +273,22 @@ func decodeAndHash(operation ImageOperation, rawBody []byte) (modelName string, 
 }
 
 // trySelectImageTaskChannel resolves one candidate to a selection. The bool is
-// false when the channel cannot serve this operation+model (unsupported
-// adapter, unparseable config, unsupported mode, or no frozen revision). A
-// missing revision (gorm.ErrRecordNotFound) is a consistency violation for an
-// image-configured channel and is treated as skip; other DB errors are logged
-// and also skipped so a transient failure fails closed rather than 500-ing on
-// a single channel.
-func trySelectImageTaskChannel(ch *model.Channel, op ImageOperation, modelName string) (imageTaskChannelSelection, bool) {
+// false when the channel cannot serve this operation (unsupported adapter, no
+// adapter default for the operation, or no frozen revision). A missing revision
+// (gorm.ErrRecordNotFound) means the channel has no frozen image config and is
+// treated as skip; other DB errors are logged and also skipped so a transient
+// failure fails closed rather than 500-ing on a single channel.
+func trySelectImageTaskChannel(ch *model.Channel, op ImageOperation) (imageTaskChannelSelection, bool) {
 	apiType, typeOK := common.ChannelType2APIType(ch.Type)
 	if !typeOK {
 		return imageTaskChannelSelection{}, false
 	}
 	caps, ok := ImageAdapterCapabilities(apiType)
 	if !ok || caps == nil {
+		return imageTaskChannelSelection{}, false
+	}
+	mode, ok := caps.ImageTaskDefaultExecution(op)
+	if !ok {
 		return imageTaskChannelSelection{}, false
 	}
 	expectedAdapterVersion, ok := ImageAdapterVersion(apiType)
@@ -302,22 +305,10 @@ func trySelectImageTaskChannel(ch *model.Channel, op ImageOperation, modelName s
 	if rev.AdapterVersion == "" || rev.AdapterVersion != expectedAdapterVersion {
 		return imageTaskChannelSelection{}, false
 	}
-	frozenConfig, err := model.ImageExecutionConfigFromRevision(rev)
-	if err != nil {
-		return imageTaskChannelSelection{}, false
-	}
-	cfg, err := ParseImageChannelExecutionConfig(frozenConfig)
-	if err != nil {
-		return imageTaskChannelSelection{}, false
-	}
-	res, ok := ResolveImageExecution(caps, cfg, op, modelName)
-	if !ok {
-		return imageTaskChannelSelection{}, false
-	}
 	return imageTaskChannelSelection{
 		Channel:        ch,
 		Revision:       rev,
-		Mode:           res.Mode,
+		Mode:           mode,
 		AdapterVersion: rev.AdapterVersion,
 	}, true
 }

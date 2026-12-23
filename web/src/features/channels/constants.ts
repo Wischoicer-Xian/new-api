@@ -32,16 +32,11 @@ export const CHANNEL_TYPE_SUB2API = 59
 
 export const CHANNEL_TYPE_NEW_API = 60
 
-export const CHANNEL_TYPE_API_NEBULA = 61
+export const CHANNEL_TYPE_TASK_PLUGIN = 61
 
-// Keep the fork's historical ApiNebula type stable; task-plugin channels use
-// the next free value so existing channel rows are not reinterpreted.
-export const CHANNEL_TYPE_TASK_PLUGIN = 62
+export const CHANNEL_TYPE_VLLM = 62
 
-// Keep fork-assigned IDs stable; allocate upstream providers after them.
-export const CHANNEL_TYPE_VLLM = 63
-
-export const CHANNEL_TYPE_SGLANG = 64
+export const CHANNEL_TYPE_SGLANG = 63
 
 export const CHANNEL_TYPES = {
   0: 'Unknown',
@@ -101,7 +96,6 @@ export const CHANNEL_TYPES = {
   58: 'Advanced Custom',
   59: 'Sub2API',
   60: 'New API',
-  [CHANNEL_TYPE_API_NEBULA]: 'ApiNebula',
   [CHANNEL_TYPE_TASK_PLUGIN]: 'Task Plugin',
   [CHANNEL_TYPE_VLLM]: 'vLLM',
   [CHANNEL_TYPE_SGLANG]: 'SGLang',
@@ -186,9 +180,6 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
     descriptionKey:
       'Connect to New API model services with support for multiple task plugins',
   },
-  [CHANNEL_TYPE_API_NEBULA]: {
-    descriptionKey: 'Connect to ApiNebula async image-task services',
-  },
   [CHANNEL_TYPE_VLLM]: {
     descriptionKey: 'Connect to self-hosted models served by vLLM',
   },
@@ -251,7 +242,6 @@ const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   54,
   55,
   56,
-  CHANNEL_TYPE_API_NEBULA,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
 ]
@@ -639,7 +629,6 @@ export const TYPE_TO_KEY_PROMPT: Record<number, string> = {
   57: 'Paste Codex OAuth JSON credential (access_token / refresh_token / account_id)',
   59: 'Enter API key for this channel',
   60: 'Enter API key for this channel',
-  [CHANNEL_TYPE_API_NEBULA]: 'Enter ApiNebula API key',
   [CHANNEL_TYPE_TASK_PLUGIN]: 'Enter task plugin API key',
   [CHANNEL_TYPE_VLLM]: 'vLLM API key, or EMPTY if authentication is disabled',
   [CHANNEL_TYPE_SGLANG]:

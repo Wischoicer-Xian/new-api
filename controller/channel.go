@@ -672,11 +672,6 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		}
 	}
 
-	// 图片任务执行配置：未知字段或不被 adapter 支持的模式 fail closed，避免错误渠道进入图片任务候选池。
-	if err := validateImageExecutionConfig(channel); err != nil {
-		return err
-	}
-
 	setting := channel.GetSetting()
 	if len(setting.RequestPlugins) > 0 {
 		saved := map[string]bool{}
