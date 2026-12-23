@@ -257,8 +257,16 @@ test('changing built-in providers updates server-provided URL placeholders witho
     'https://gemini.server.example'
   )
   expect(geminiAddress).toHaveValue('https://custom.example')
-  await user.clear(geminiAddress)
-  expect(geminiAddress).toHaveValue('')
+})
+
+test('switching from Gemini to New API updates the Base URL placeholder', async () => {
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(screen.getByRole('option', { name: /^Gemini / }))
+  expect(screen.getByRole('textbox', { name: 'Base URL' })).toHaveAttribute(
+    'placeholder',
+    'https://gemini.server.example'
+  )
 
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /^New API / }))
@@ -334,7 +342,7 @@ test.each([
     endpoint: 'https://ap-southeast-1.maas.qwencloudapi.com',
   },
   {
-    type: 61,
+    type: CHANNEL_TYPE_TASK_PLUGIN,
     setting: '{"task_plugin_key":"alibaba"}',
     endpoint: 'https://dashscope.aliyuncs.com',
   },
