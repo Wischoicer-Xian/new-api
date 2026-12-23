@@ -62,3 +62,28 @@ func TestWalletUnifiedRechargeRoute_GatedByFlag(t *testing.T) {
 	engine = buildEngine()
 	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/unified-recharges"), "flag alone without Token A/base URL must NOT mount the route")
 }
+
+// TestWalletUnifiedRechargeRoute_RollbackValuesKeepRouteUnmounted 联合钉住配置解析
+// 与路由挂载（#123 复审 I2 / A-4）：显式回滚值 "false"/"0"（及空/空白）经 common
+// 解析器得到 false，此时即便钱包 façade 就绪，unified 路由也不挂载（404）。配置
+// 测试钉解析值、本测试用同一解析函数钉挂载结果，两处口径同源。
+func TestWalletUnifiedRechargeRoute_RollbackValuesKeepRouteUnmounted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origWallet, origUnified := common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled
+	t.Cleanup(func() {
+		common.WischoicerWalletRechargeEnabled = origWallet
+		common.WischoicerUnifiedRechargeEnabled = origUnified
+	})
+	for _, raw := range []string{"false", "0", "", "   "} {
+		enabled, err := common.ParseWischoicerUnifiedRechargeEnabled(raw)
+		require.NoError(t, err, "raw=%q", raw)
+		require.False(t, enabled, "raw=%q", raw)
+		common.WischoicerWalletRechargeEnabled = true
+		common.WischoicerUnifiedRechargeEnabled = enabled
+		engine := gin.New()
+		SetApiRouter(engine)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/wallet/unified-recharges", strings.NewReader(`{"amountCents":23000}`)))
+		assert.Equal(t, http.StatusNotFound, rec.Code, "raw=%q: explicit rollback value must keep the unified route unmounted", raw)
+	}
+}

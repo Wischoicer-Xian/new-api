@@ -889,3 +889,69 @@ func TestManagedGroupsDoesNotCacheLoadFailure(t *testing.T) {
 	require.NoError(t, db.Create(&WischoicerIdentity{CloudID: "p:ws:abcdef0123456789", UserID: 1, TokenID: 11, UserGroup: "wspro"}).Error)
 	assert.Contains(t, ManagedGroups(), "wspro", "a failed load must not be cached for the TTL")
 }
+
+// TestWischoicerNaturalPersonIDFromCloudID 钉住 #123 复审 B2 的身份域解析：
+// 只有统一账号自然人形态可作 owner.id——u:<16hex> 剥前缀、旧 16 位纯 hex 兼容；
+// 企业 e:、产品 p:、非法形态一律不解析（绝不回退本地钱包 ID）。
+func TestWischoicerNaturalPersonIDFromCloudID(t *testing.T) {
+	cases := []struct {
+		name    string
+		cloudID string
+		want    string
+		wantOK  bool
+	}{
+		{"composite natural person u:", "u:7777777777777777", "7777777777777777", true},
+		{"legacy 16 hex", "0123456789abcdef", "0123456789abcdef", true},
+		{"enterprise key rejected", "e:3333333333333333", "", false},
+		{"product composite key rejected", "p:token:5555555555555555", "", false},
+		{"u: with wrong length rejected", "u:7777", "", false},
+		{"u: with uppercase hex rejected", "u:777777777777777A", "", false},
+		{"uppercase legacy rejected", "0123456789ABCDEF", "", false},
+		{"plain local id rejected", "42", "", false},
+		{"empty rejected", "", "", false},
+		{"spaces rejected", " u:7777777777777777", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := WischoicerNaturalPersonIDFromCloudID(tc.cloudID)
+		assert.Equal(t, tc.wantOK, ok, "%s: ok", tc.name)
+		assert.Equal(t, tc.want, got, "%s: id", tc.name)
+	}
+}
+
+// TestResolveWischoicerNaturalPersonID 钉住 local user_id → 统一账号自然人 ID 的
+// 解析：只查未撤销的 wischoicer_identities 绑定，无绑定/撤销/非自然人形态 fail-closed
+// 返回 ErrWischoicerNaturalPersonMapping。
+func TestResolveWischoicerNaturalPersonID(t *testing.T) {
+	require.NoError(t, DB.AutoMigrate(&WischoicerIdentity{}))
+	rows := []WischoicerIdentity{
+		{CloudID: "u:7777777777777777", UserID: 9001, TokenID: 1},
+		{CloudID: "0123456789abcdef", UserID: 9002, TokenID: 2},
+		{CloudID: "e:3333333333333333", UserID: 9003, TokenID: 3},
+		{CloudID: "p:token:5555555555555555", UserID: 9004, TokenID: 4},
+		{CloudID: "u:4444444444444444", UserID: 9005, TokenID: 5, RevokedAt: 1700000000},
+	}
+	for i := range rows {
+		require.NoError(t, DB.Create(&rows[i]).Error)
+	}
+	t.Cleanup(func() {
+		for _, r := range rows {
+			DB.Where("cloud_id = ?", r.CloudID).Delete(&WischoicerIdentity{})
+		}
+	})
+
+	// u: 复合外部键 → 剥前缀得到自然人 ID。
+	id, err := ResolveWischoicerNaturalPersonID(9001)
+	require.NoError(t, err)
+	assert.Equal(t, "7777777777777777", id)
+
+	// 旧 16 位纯 hex cloud_id 兼容原样。
+	id, err = ResolveWischoicerNaturalPersonID(9002)
+	require.NoError(t, err)
+	assert.Equal(t, "0123456789abcdef", id)
+
+	// 无绑定 / 企业键 / 产品键 / 已撤销 / 非正用户：一律 fail-closed。
+	for _, uid := range []int{9009, 9003, 9004, 9005, 0, -1} {
+		_, err := ResolveWischoicerNaturalPersonID(uid)
+		assert.ErrorIs(t, err, ErrWischoicerNaturalPersonMapping, "user %d must fail closed", uid)
+	}
+}

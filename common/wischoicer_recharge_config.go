@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Wischoicer 充值容量预留 + 幂等入账 + 钱包桥接相关配置。
@@ -259,18 +260,55 @@ func initWischoicerRechargeConfig() error {
 	}
 
 	// #123 新链路开关：未配置恒为 false（legacy 行为不变）；非法布尔值 fail-fast，
-	// 绝不静默回退 false（配置错误必须在启动时暴露）。SKU 为服务端策略配置。
-	if v := os.Getenv(EnvWischoicerUnifiedRechargeEnabled); v != "" {
-		parsed, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("%s must be a boolean, got %q", EnvWischoicerUnifiedRechargeEnabled, v)
-		}
-		WischoicerUnifiedRechargeEnabled = parsed
-	} else {
-		WischoicerUnifiedRechargeEnabled = false
+	// 绝不静默回退 false（配置错误必须在启动时暴露）。开关与 SKU 统一 TrimSpace。
+	rawEnabled := os.Getenv(EnvWischoicerUnifiedRechargeEnabled)
+	enabled, err := ParseWischoicerUnifiedRechargeEnabled(rawEnabled)
+	if err != nil {
+		return fmt.Errorf("%s must be a boolean, got %q", EnvWischoicerUnifiedRechargeEnabled, strings.TrimSpace(rawEnabled))
 	}
+	WischoicerUnifiedRechargeEnabled = enabled
 	WischoicerUnifiedRechargeSkuID = strings.TrimSpace(os.Getenv(EnvWischoicerUnifiedRechargeSkuID))
+	// 开关开启且 SKU 已配置时在启动期校验形态：超长/含空白或控制字符的 SKU 若放
+	// 到运行期，会被 client 本地校验拒成 400 INVALID_ARGUMENT（把服务端配置错误
+	// 误报成用户参数错误）。空 SKU 不 fail-fast——由 handler fail-closed 503（可
+	// 在录价准备期先开开关再补 SKU，行为见 handler SysError）。
+	if WischoicerUnifiedRechargeEnabled && WischoicerUnifiedRechargeSkuID != "" {
+		if err := validateUnifiedRechargeSkuID(WischoicerUnifiedRechargeSkuID); err != nil {
+			return fmt.Errorf("%s invalid: %w", EnvWischoicerUnifiedRechargeSkuID, err)
+		}
+	}
 
+	return nil
+}
+
+// ParseWischoicerUnifiedRechargeEnabled 解析 WISCHOICER_UNIFIED_RECHARGE_ENABLED
+// 取值（TrimSpace 后）：空串/未设置按未配置处理恒 false（显式回滚默认，含
+// "false"/"0"）；其余按 strconv.ParseBool 语义（true/1/T 等）；非法值返回错误，
+// 由 InitEnv fail-fast。导出供配置测试与路由挂载测试共用同一解析口径。
+func ParseWischoicerUnifiedRechargeEnabled(raw string) (bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(raw)
+}
+
+// wischoicerUnifiedRechargeSkuIDMaxLen 与 billing 侧 create.go validateShape 的
+// skuId 上限（64）对齐。
+const wischoicerUnifiedRechargeSkuIDMaxLen = 64
+
+// validateUnifiedRechargeSkuID 校验启动期 SKU 配置形态：≤64 字符且不含空白或
+// 控制字符（billing 的 skuId 线契约是任意非空 ≤64 字符串；空白/控制字符只可能
+// 是配置笔误）。
+func validateUnifiedRechargeSkuID(skuID string) error {
+	if len(skuID) > wischoicerUnifiedRechargeSkuIDMaxLen {
+		return fmt.Errorf("must be at most %d chars, got %d", wischoicerUnifiedRechargeSkuIDMaxLen, len(skuID))
+	}
+	for _, r := range skuID {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("must not contain whitespace or control characters")
+		}
+	}
 	return nil
 }
 

@@ -38,22 +38,27 @@ import (
 //     绝不回流到浏览器。
 
 // BillingUnifiedOwner 是 §A.1 的 {type,id} 归属主体。钱包 façade 恒为
-// {type:"USER", id:<newApiUserID>}，ID 来自 UserAuth context，绝不来自浏览器。
+// {type:"USER", id:<统一账号自然人 ID>}：id 由 UserAuth 本地 user_id 经
+// wischoicer_identities 解析（16 位十六进制，契约 §3），绝不来自浏览器，也绝不
+// 回退 new-api 本地钱包 ID（#123 复审 B2）。
 type BillingUnifiedOwner struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
 }
 
 // BillingUnifiedCreateOrderRequest 是 POST /internal/billing/orders 的请求体，
-// 与 billing createRequestKeys 白名单对齐（skuId/quantity/sourceOrderId/
-// clientRequestId/owner）。刻意不含 businessBatchId/operatorUserId/
-// expectedPriceVersionId/productId——钱包场景一次一单，价格锁定交给 Billing。
+// 与 billing PR #26 createRequestKeys 白名单及 validateShape 必填约束对齐
+// （skuId/quantity/sourceOrderId/clientRequestId/owner/operatorUserId）。刻意不含
+// businessBatchId/expectedPriceVersionId/productId——钱包场景一次一单，价格锁定
+// 交给 Billing。operatorUserId（§A.1 必传）记录实际操作的自然人，仅用于审计；
+// 钱包 façade 为登录用户本人，与 owner.id 同一自然人 ID。
 type BillingUnifiedCreateOrderRequest struct {
 	SkuID           string              `json:"skuId"`
 	Quantity        int64               `json:"quantity"`
 	SourceOrderID   string              `json:"sourceOrderId"`
 	ClientRequestID string              `json:"clientRequestId"`
 	Owner           BillingUnifiedOwner `json:"owner"`
+	OperatorUserID  string              `json:"operatorUserId"`
 }
 
 // BillingUnifiedOrder 是新链路建单返回的订单视图安全子集（对齐 billing
@@ -92,12 +97,23 @@ type BillingUnifiedSkuPage struct {
 	PageSize int                 `json:"pageSize"`
 }
 
-// 新链路可能返回的业务错误码（内部判定用，绝不原样透传浏览器）。
+// 新链路可能返回的业务错误码（内部判定用；真实线码全集对齐 billing
+// internal/api/handler/internal_payorders.go mapPayOrderError，PR #26 head
+// a7998280）。controller 侧另建 unified 专用映射表决定对客码，绝不原样透传。
 const (
-	BillingErrPriceNotAvailable      = "PRICE_NOT_AVAILABLE"
-	BillingErrProductNotEnabled      = "PRODUCT_NOT_ENABLED"
-	BillingErrProductTokenMismatch   = "PRODUCT_TOKEN_MISMATCH"
-	BillingErrFulfillmentNotAdmitted = "FULFILLMENT_NOT_ADMITTED"
+	BillingErrPriceOverrideForbidden   = "PRICE_OVERRIDE_FORBIDDEN"
+	BillingErrBenefitOverrideForbidden = "BENEFIT_OVERRIDE_FORBIDDEN"
+	BillingErrWalletOverrideForbidden  = "WALLET_OVERRIDE_FORBIDDEN"
+	BillingErrWalletMappingNotFound    = "WALLET_MAPPING_NOT_FOUND"
+	BillingErrMappingUnavailable       = "MAPPING_UNAVAILABLE"
+	BillingErrOwnerTypeUnsupported     = "OWNER_TYPE_UNSUPPORTED"
+	BillingErrProductTokenMismatch     = "PRODUCT_TOKEN_MISMATCH"
+	BillingErrProductNotEnabled        = "PRODUCT_NOT_ENABLED"
+	BillingErrBusinessOrderConflict    = "BUSINESS_ORDER_CONFLICT"
+	BillingErrPriceNotAvailable        = "PRICE_NOT_AVAILABLE"
+	BillingErrPriceVersionChanged      = "PRICE_VERSION_CHANGED"
+	BillingErrPriceHashMismatch        = "PRICE_HASH_MISMATCH"
+	BillingErrInternalError            = "INTERNAL_ERROR"
 )
 
 const (
@@ -108,6 +124,8 @@ const (
 	// 字典条目数远小于 100，单页取全即可；billing 若收紧上限会在响应里分页。
 	billingUnifiedSkusPageSize = 100
 	billingUnifiedMaxKeyLen    = 64
+	// billing validateShape ownerType 上限 16（钱包 façade 恒 "USER"）。
+	billingUnifiedOwnerTypeMaxLen = 16
 )
 
 // WischoicerUnifiedBillingClient 是 new-api 调 billing 新链路的 client 契约。
@@ -161,7 +179,11 @@ func (c *httpUnifiedBillingClient) CreateUnifiedOrder(ctx context.Context, req B
 		req.ClientRequestID == "" || len(req.ClientRequestID) > billingUnifiedMaxKeyLen {
 		return nil, &BillingRechargeError{Code: BillingErrInvalidArgument}
 	}
-	if req.Owner.Type == "" || req.Owner.ID == "" {
+	if req.Owner.Type == "" || len(req.Owner.Type) > billingUnifiedOwnerTypeMaxLen ||
+		req.Owner.ID == "" || len(req.Owner.ID) > billingUnifiedMaxKeyLen {
+		return nil, &BillingRechargeError{Code: BillingErrInvalidArgument}
+	}
+	if req.OperatorUserID == "" || len(req.OperatorUserID) > billingUnifiedMaxKeyLen {
 		return nil, &BillingRechargeError{Code: BillingErrInvalidArgument}
 	}
 
@@ -265,9 +287,9 @@ func (c *httpUnifiedBillingClient) doUnifiedWithRetry(ctx context.Context, metho
 			berr := parseBillingFlatError(respBody)
 			berr.HTTPStatus = resp.StatusCode
 			berr.Retryable = isBillingStatusRetryable(resp.StatusCode)
-			if berr.Code == "" {
-				berr.Code = billingCodeForStatus(resp.StatusCode)
-			}
+			// 新链路绝不按 legacy billingCodeForStatus 推断业务码（它的 404 会推出
+			// ORDER_NOT_FOUND，把「路由未挂载」误报成「订单不存在」）。无 JSON 错误
+			// 体时保持 Code 为空，由 façade 归为 503 SERVICE_UNAVAILABLE 并记日志。
 			if berr.Retryable && ctx.Err() == nil {
 				lastErr = berr
 				continue
@@ -288,11 +310,12 @@ func (c *httpUnifiedBillingClient) doUnifiedWithRetry(ctx context.Context, metho
 	return lastErr
 }
 
-// parseBillingFlatError 解析平铺错误体；空/坏响应返回可重试的传输类错误。
+// parseBillingFlatError 解析平铺错误体（{code,message}）；空/非 JSON 响应保持
+// Code 为空（由调用方按 HTTP 状态决定是否可重试，façade 归 503 SERVICE_UNAVAILABLE）。
 func parseBillingFlatError(body []byte) *BillingRechargeError {
 	var fe billingFlatError
 	if err := common.Unmarshal(body, &fe); err != nil || fe.Code == "" {
-		return &BillingRechargeError{Retryable: true, Message: "non-json error response"}
+		return &BillingRechargeError{Message: "non-json error response"}
 	}
 	return &BillingRechargeError{Code: fe.Code, Message: fe.Message}
 }
