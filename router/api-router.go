@@ -34,6 +34,8 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
 	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
 	ssoRouter.POST("/internal/wischoicer/identity", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
+	// #115 存量企业主拆分迁移：停用自建普通 Key 并清理个人认证渠道，仅内部身份令牌可调用。
+	ssoRouter.POST("/internal/wischoicer/identity/enterprise-detach", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.DetachEnterprisePersonalCredentials)
 	// #31 企业专用 Scoped PAT：供 wischoicer-user 为主账号自动签发、轮换、撤销固定属性的
 	// PAT。三元组核验归属；只认独立服务令牌。NoStore 在鉴权中间件之前，401 也带 no-store。
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)

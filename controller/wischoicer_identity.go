@@ -103,5 +103,32 @@ func UpdateManagedCredentials(revoke bool) gin.HandlerFunc {
 			return
 		}
 		c.Status(http.StatusNoContent)
-	}
+}
+}
+
+// DetachEnterprisePersonalCredentials 供 wischoicer-user 迁移存量企业主调用：停自建普通 Key、
+// 清个人认证渠道与个人访问令牌，系统 Key 与受管子 Key 保持原权限（#115）。
+func DetachEnterprisePersonalCredentials(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		var req struct {
+			CloudID string `json:"cloud_id"`
+			UserID  int    `json:"user_id"`
+			TokenID int    `json:"token_id"`
+		}
+		if c.ShouldBindJSON(&req) != nil {
+			c.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
+		if err := model.DetachEnterprisePersonalCredentials(req.CloudID, req.UserID, req.TokenID); err != nil {
+			switch {
+			case errors.Is(err, model.ErrInvalidIdentity):
+						c.AbortWithStatus(http.StatusBadRequest)
+			case errors.Is(err, model.ErrIdentityConflict):
+						c.AbortWithStatus(http.StatusConflict)
+			default:
+						c.AbortWithStatus(http.StatusServiceUnavailable)
+			}
+			return
+		}
+		c.Status(http.StatusNoContent)
 }

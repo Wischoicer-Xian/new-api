@@ -65,6 +65,7 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/internal/wischoicer/identity/recover",
 	"POST /api/internal/wischoicer/identity/revoke",
 	"POST /api/internal/wischoicer/identity/password",
+	"POST /api/internal/wischoicer/identity/enterprise-detach",
 	"POST /api/internal/wischoicer/identity/scoped-pat/ensure",
 	"POST /api/internal/wischoicer/identity/scoped-pat/rotate",
 	"POST /api/internal/wischoicer/identity/scoped-pat/revoke",
