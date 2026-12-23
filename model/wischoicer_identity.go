@@ -47,6 +47,54 @@ func ValidCloudID(cloudID string) bool {
 	return legacyCloudIDPattern.MatchString(cloudID) || compositeCloudIDPattern.MatchString(cloudID)
 }
 
+// ErrWischoicerNaturalPersonMapping 表示本地用户没有可解析的统一账号自然人映射：
+// 无 wischoicer_identities 绑定、绑定已撤销、或 cloud_id 不是自然人形态（如企业
+// e:<org_id>、产品复合 p:<product>:<user_id>）。对客映射为 fail-closed 的
+// WALLET_MAPPING_NOT_FOUND——绝不回退成 new-api 本地钱包 ID（#123 复审 B2：
+// owner.id 与 billing→user 映射查询必须同处统一账号自然人 ID 域）。
+var ErrWischoicerNaturalPersonMapping = errors.New("wischoicer natural person mapping unavailable")
+
+// WischoicerNaturalPersonIDFromCloudID 从 wischoicer_identities.cloud_id 解析
+// 统一账号自然人 ID（16 位十六进制）：
+//   - 统一账号复合外部键 u:<16hex> → 剥 "u:" 前缀；
+//   - 旧托管 16 位纯 hex cloud_id → 原样兼容（同形同域）；
+//   - 其余（企业 e:...、产品 p:...、非法形态）不是个人自然人 ID → ok=false。
+func WischoicerNaturalPersonIDFromCloudID(cloudID string) (string, bool) {
+	if legacyCloudIDPattern.MatchString(cloudID) {
+		return cloudID, true
+	}
+	if rest, ok := strings.CutPrefix(cloudID, "u:"); ok && legacyCloudIDPattern.MatchString(rest) {
+		return rest, true
+	}
+	return "", false
+}
+
+// ResolveWischoicerNaturalPersonID 把 UserAuth 的本地 user_id 解析为统一账号
+// 自然人 ID（契约 §3 owner_id / operator_user_id：自然人 ID，16 位十六进制）。
+// 无绑定、已撤销或非自然人形态一律 fail-closed 返回 ErrWischoicerNaturalPersonMapping；
+// 数据库错误原样返回由调用方按内部错误处理。
+func ResolveWischoicerNaturalPersonID(userID int) (string, error) {
+	if userID <= 0 {
+		return "", ErrWischoicerNaturalPersonMapping
+	}
+	var identity WischoicerIdentity
+	err := DB.Where("user_id = ?", userID).First(&identity).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", ErrWischoicerNaturalPersonMapping
+	}
+	if err != nil {
+		return "", err
+	}
+	if identity.RevokedAt != 0 {
+		return "", ErrWischoicerNaturalPersonMapping
+	}
+	id, ok := WischoicerNaturalPersonIDFromCloudID(identity.CloudID)
+	if !ok {
+		return "", ErrWischoicerNaturalPersonMapping
+	}
+	return id, nil
+}
+
 func ValidSignup(username, password string) bool {
 	return validSignupUsername(username) && validFrontendPassword(password)
 }

@@ -1,0 +1,413 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// newUnifiedTestClient 构造一个直连 httptest server 的统一链路 client（#123），
+// backoff 极小以加速重试路径测试；httpClient 镜像生产构造（含禁止 redirect 的
+// CheckRedirect）。生产构造器的接线本身另由
+// TestUnifiedBillingClient_ProductionConstructorWiresSafetyBoundaries 走真实
+// NewWischoicerUnifiedBillingClient() 钉住（#123 复审 I2/M11/M12）。
+func newUnifiedTestClient(t *testing.T, baseURL, token string) *httpUnifiedBillingClient {
+	t.Helper()
+	return &httpUnifiedBillingClient{
+		baseURL: baseURL,
+		token:   token,
+		httpClient: &http.Client{
+			Timeout: 2 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		maxRetries: 2,
+		backoff:    time.Millisecond,
+	}
+}
+
+// naturalPersonID 是测试用统一账号自然人 ID（16 位十六进制；契约 §3）。
+const naturalPersonID = "7777777777777777"
+
+func sampleUnifiedRequest() BillingUnifiedCreateOrderRequest {
+	return BillingUnifiedCreateOrderRequest{
+		SkuID:           "sku-quota-topup",
+		Quantity:        23,
+		SourceOrderID:   "wallet-crid-1",
+		ClientRequestID: "crid-1",
+		Owner:           BillingUnifiedOwner{Type: "USER", ID: naturalPersonID},
+		OperatorUserID:  naturalPersonID,
+	}
+}
+
+// TestUnifiedBillingClient_CreateOrder_SendsFlatBodyWithTokenA 钉住新链路建单契约：
+// POST /internal/billing/orders，X-Internal-Service-Token（Token A，billing 以
+// productId="token" 兼容位注入绑定表），body 平铺 {skuId, quantity, sourceOrderId,
+// clientRequestId, owner{type,id}, operatorUserId}——与 billing PR #26
+// createRequestKeys 白名单与 validateShape 必填约束对齐（#123 复审 B1：
+// operatorUserId 必填；跨仓夹具另见 controller 测试）。绝不携带任何价格/权益/
+// 钱包覆盖字段。响应是 WAC 平铺资源对象（无 {success,data} 信封）。
+func TestUnifiedBillingClient_CreateOrder_SendsFlatBodyWithTokenA(t *testing.T) {
+	var seenToken, seenPath, seenMethod string
+	var seenBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get(billingInternalTokenHeader)
+		seenPath, seenMethod = r.URL.Path, r.Method
+		seenBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000","fulfillmentId":"2A7B9C00000000000000","skuId":"sku-quota-topup","quantity":23,"currency":"CNY","amountCents":2300,"payAmountCents":2300,"creditAmount":11500,"paymentStatus":"UNPAID","aggregateStatus":"PENDING_PAY","expireTime":"2026-12-23T05:00:00Z","createdAt":"2026-12-23T04:30:00Z","snapshot":{"unitPriceCents":100},"quota":999}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	order, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+	require.NoError(t, err)
+	require.NotNil(t, order)
+	assert.Equal(t, "2A7B9C00000000000000", order.OrderNo)
+	assert.Equal(t, "sku-quota-topup", order.SkuID)
+	assert.Equal(t, uint32(23), order.Quantity)
+	assert.Equal(t, "CNY", order.Currency)
+	assert.Equal(t, uint64(2300), order.AmountCents)
+	assert.Equal(t, uint64(2300), order.PayAmountCents)
+	require.NotNil(t, order.CreditAmount)
+	assert.Equal(t, uint64(11500), *order.CreditAmount)
+	assert.Equal(t, "UNPAID", order.PaymentStatus)
+	assert.Equal(t, "PENDING_PAY", order.AggregateStatus)
+	assert.Equal(t, "2026-12-23T05:00:00Z", order.ExpireTime)
+
+	// Token A 随请求发送；路径与方法正确。
+	assert.Equal(t, "token-A-secret", seenToken)
+	assert.Equal(t, billingUnifiedCreateOrderPath, seenPath)
+	assert.Equal(t, http.MethodPost, seenMethod)
+
+	// 请求体是 #116 内部建单契约的精确投影；billing 即便误返 quota/快照明细也
+	// 不进入本结构（上面的 assert 隐式覆盖了 quota=999 未落入 order）。
+	var sent map[string]json.RawMessage
+	require.NoError(t, common.Unmarshal(seenBody, &sent))
+	assert.JSONEq(t, `"sku-quota-topup"`, string(sent["skuId"]))
+	assert.JSONEq(t, `23`, string(sent["quantity"]))
+	assert.JSONEq(t, `"wallet-crid-1"`, string(sent["sourceOrderId"]))
+	assert.JSONEq(t, `"crid-1"`, string(sent["clientRequestId"]))
+	assert.JSONEq(t, `{"type":"USER","id":"7777777777777777"}`, string(sent["owner"]))
+	assert.JSONEq(t, `"7777777777777777"`, string(sent["operatorUserId"]), "operatorUserId is required by billing validateShape")
+	assert.Len(t, sent, 6, "wire body carries exactly the six contract fields")
+	// 价格/权益/钱包覆盖字段绝不出现——billing 收到即 400 拒单（fail-closed 契约）。
+	for _, forbidden := range []string{"amount", "amountCents", "payAmount", "payAmountCents", "price", "unitPrice",
+		"discount", "quota", "credit", "creditAmount", "benefit", "benefitSpec", "level", "durationDays",
+		"newApiUserId", "wallet", "walletMappingRef"} {
+		assert.NotContains(t, sent, forbidden, "override key %q must never be sent", forbidden)
+	}
+}
+
+// TestUnifiedBillingClient_CreateOrder_FlatErrorBodies 钉住新链路平铺错误体映射：
+// billing 新链是 WAC 平铺 {code,message}（无信封），码表对齐 PR #26
+// mapPayOrderError 真实线码；4xx 业务终态不重试。
+func TestUnifiedBillingClient_CreateOrder_FlatErrorBodies(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		wantCode  string
+		retryable bool
+	}{
+		{"business_order_conflict", http.StatusConflict, `{"code":"BUSINESS_ORDER_CONFLICT","message":"same source order"}`, BillingErrBusinessOrderConflict, false},
+		{"wallet_mapping_not_found", http.StatusConflict, `{"code":"WALLET_MAPPING_NOT_FOUND","message":"mapping missing"}`, BillingErrWalletMappingNotFound, false},
+		{"owner_type_unsupported", http.StatusBadRequest, `{"code":"OWNER_TYPE_UNSUPPORTED","message":"owner type not supported"}`, BillingErrOwnerTypeUnsupported, false},
+		{"wallet_override_forbidden", http.StatusBadRequest, `{"code":"WALLET_OVERRIDE_FORBIDDEN","message":"wallet override forbidden"}`, BillingErrWalletOverrideForbidden, false},
+		{"price_override_forbidden", http.StatusBadRequest, `{"code":"PRICE_OVERRIDE_FORBIDDEN","message":"price override forbidden"}`, BillingErrPriceOverrideForbidden, false},
+		{"invalid_argument", http.StatusBadRequest, `{"code":"INVALID_ARGUMENT","message":"unknown field"}`, BillingErrInvalidArgument, false},
+		{"price_version_changed", http.StatusConflict, `{"code":"PRICE_VERSION_CHANGED","message":"price version moved"}`, BillingErrPriceVersionChanged, false},
+		{"unauthorized", http.StatusUnauthorized, `{"code":"UNAUTHORIZED","message":"bad token"}`, BillingErrUnauthorized, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&attempts, 1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c := newUnifiedTestClient(t, srv.URL, "token-A")
+			_, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+			require.Error(t, err)
+			var berr *BillingRechargeError
+			require.ErrorAs(t, err, &berr)
+			assert.Equal(t, tc.status, berr.HTTPStatus)
+			assert.Equal(t, tc.wantCode, berr.Code)
+			assert.Equal(t, tc.retryable, berr.Retryable)
+			assert.Equal(t, int32(1), atomic.LoadInt32(&attempts), "4xx terminal must not retry")
+		})
+	}
+}
+
+// TestUnifiedBillingClient_CreateOrder_NonJSON404NeverOrderNotFound 钉住 #123 复审
+// I1：create 路径遇到无 JSON 体的 404（billing 新链路路由未挂载，如
+// BILLING_PAY_ORDERS_ENABLED=false）绝不按 legacy billingCodeForStatus 推成
+// ORDER_NOT_FOUND——保持 Code 为空、非可重试，由 façade 归 503 SERVICE_UNAVAILABLE。
+func TestUnifiedBillingClient_CreateOrder_NonJSON404NeverOrderNotFound(t *testing.T) {
+	var attempts int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("404 page not found"))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A")
+	_, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+	require.Error(t, err)
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, http.StatusNotFound, berr.HTTPStatus)
+	assert.Equal(t, "", berr.Code, "plain 404 must not be inferred into a business code")
+	assert.NotEqual(t, BillingErrOrderNotFound, berr.Code, "create 404 must never surface as ORDER_NOT_FOUND")
+	assert.False(t, berr.Retryable)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&attempts))
+}
+
+// TestUnifiedBillingClient_CreateOrder_Retries5xxWithSameIdempotencyKeys：5xx 是
+// 结果未知，可重试；重试必须复用同一 clientRequestId/sourceOrderId（幂等键）。
+func TestUnifiedBillingClient_CreateOrder_Retries5xxWithSameIdempotencyKeys(t *testing.T) {
+	var attempts int32
+	var lastBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		lastBody, _ = io.ReadAll(r.Body)
+		if atomic.LoadInt32(&attempts) < 2 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderNo":"ORD-RETRY","skuId":"sku","quantity":1,"currency":"CNY","amountCents":100,"payAmountCents":100,"paymentStatus":"UNPAID","aggregateStatus":"PENDING_PAY"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A")
+	order, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+	require.NoError(t, err)
+	require.Equal(t, "ORD-RETRY", order.OrderNo)
+	assert.GreaterOrEqual(t, atomic.LoadInt32(&attempts), int32(2), "must retry on 5xx")
+
+	var sent BillingUnifiedCreateOrderRequest
+	require.NoError(t, common.Unmarshal(lastBody, &sent))
+	assert.Equal(t, "crid-1", sent.ClientRequestID)
+	assert.Equal(t, "wallet-crid-1", sent.SourceOrderID, "retry must reuse the same source order id")
+	assert.Equal(t, naturalPersonID, sent.OperatorUserID)
+}
+
+// TestUnifiedBillingClient_CreateOrder_TransportAndNonJSONRetryable：传输错误与
+// 非 JSON 坏响应都是「结果未知」，可重试。
+func TestUnifiedBillingClient_CreateOrder_TransportAndNonJSONRetryable(t *testing.T) {
+	t.Run("transport_error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, _ := hj.Hijack()
+			_ = conn.Close()
+		}))
+		defer srv.Close()
+
+		c := newUnifiedTestClient(t, srv.URL, "token-A")
+		_, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+		require.Error(t, err)
+		var berr *BillingRechargeError
+		require.ErrorAs(t, err, &berr)
+		assert.True(t, berr.Retryable, "transport error must be retryable (result unknown)")
+	})
+	t.Run("non_json_response", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("<html>bad gateway</html>"))
+		}))
+		defer srv.Close()
+
+		c := newUnifiedTestClient(t, srv.URL, "token-A")
+		_, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+		require.Error(t, err)
+		var berr *BillingRechargeError
+		require.ErrorAs(t, err, &berr)
+		assert.True(t, berr.Retryable, "non-JSON response must be retryable")
+	})
+}
+
+// TestUnifiedBillingClient_CreateOrder_InvalidArgumentsRejectedLocally：明显无效的
+// 请求在本地拒绝（INVALID_ARGUMENT），不发 HTTP（含 billing validateShape 必填的
+// operatorUserId 与 owner 长度约束）。
+func TestUnifiedBillingClient_CreateOrder_InvalidArgumentsRejectedLocally(t *testing.T) {
+	base := sampleUnifiedRequest()
+	cases := []struct {
+		name   string
+		mutate func(*BillingUnifiedCreateOrderRequest)
+	}{
+		{"empty_sku", func(r *BillingUnifiedCreateOrderRequest) { r.SkuID = "" }},
+		{"sku_too_long", func(r *BillingUnifiedCreateOrderRequest) { r.SkuID = string(make([]byte, 65)) }},
+		{"zero_quantity", func(r *BillingUnifiedCreateOrderRequest) { r.Quantity = 0 }},
+		{"negative_quantity", func(r *BillingUnifiedCreateOrderRequest) { r.Quantity = -5 }},
+		{"empty_source_order", func(r *BillingUnifiedCreateOrderRequest) { r.SourceOrderID = "" }},
+		{"empty_client_request", func(r *BillingUnifiedCreateOrderRequest) { r.ClientRequestID = "" }},
+		{"client_request_too_long", func(r *BillingUnifiedCreateOrderRequest) { r.ClientRequestID = string(make([]byte, 65)) }},
+		{"empty_owner_type", func(r *BillingUnifiedCreateOrderRequest) { r.Owner.Type = "" }},
+		{"owner_type_too_long", func(r *BillingUnifiedCreateOrderRequest) { r.Owner.Type = string(make([]byte, 17)) }},
+		{"empty_owner_id", func(r *BillingUnifiedCreateOrderRequest) { r.Owner.ID = "" }},
+		{"owner_id_too_long", func(r *BillingUnifiedCreateOrderRequest) { r.Owner.ID = string(make([]byte, 65)) }},
+		{"empty_operator_user_id", func(r *BillingUnifiedCreateOrderRequest) { r.OperatorUserID = "" }},
+		{"operator_user_id_too_long", func(r *BillingUnifiedCreateOrderRequest) { r.OperatorUserID = string(make([]byte, 65)) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := base
+			tc.mutate(&req)
+			_, err := newUnifiedTestClient(t, "http://example.internal", "token-A").CreateUnifiedOrder(context.Background(), req)
+			require.Error(t, err)
+			var berr *BillingRechargeError
+			require.ErrorAs(t, err, &berr)
+			assert.Equal(t, BillingErrInvalidArgument, berr.Code)
+		})
+	}
+}
+
+// P1-1 同构（R2 复审口径）：新链路 client 返回 3xx redirect 时也必须不跟随——
+// redirect 目标主机永远收不到请求，Token A 绝不泄露到 billing 之外。
+func TestUnifiedBillingClient_CreateOrder_RedirectNotFollowed_TokenNotLeaked(t *testing.T) {
+	var targetHits int32
+	var targetToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		targetToken = r.Header.Get(billingInternalTokenHeader)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer target.Close()
+
+	billing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer billing.Close()
+
+	c := newUnifiedTestClient(t, billing.URL, "token-A-secret")
+	_, err := c.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+	require.Error(t, err)
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.False(t, berr.Retryable, "redirect must not be retried")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits), "redirect target must receive NO request; Token A must not leak cross-host")
+	assert.Empty(t, targetToken)
+}
+
+// TestUnifiedBillingClient_ProductionConstructorWiresSafetyBoundaries 走真实生产
+// 构造函数 NewWischoicerUnifiedBillingClient()（#123 复审 I2：M11 CheckRedirect
+// 置 nil、M12 token 置空 曾存活）。临时注入 common 全局配置，断言：Token A header
+// 来源、禁跟随 redirect（直接调用 CheckRedirect 与真实 302 请求两层）、超时/
+// 重试/退避配置。
+func TestUnifiedBillingClient_ProductionConstructorWiresSafetyBoundaries(t *testing.T) {
+	origBaseURL, origToken, origTimeout := common.WischoicerBillingBaseURL, common.NewApiToBillingServiceToken, common.WischoicerBillingClientTimeoutSeconds
+	t.Cleanup(func() {
+		common.WischoicerBillingBaseURL = origBaseURL
+		common.NewApiToBillingServiceToken = origToken
+		common.WischoicerBillingClientTimeoutSeconds = origTimeout
+	})
+
+	var targetHits int32
+	var targetToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		targetToken = r.Header.Get(billingInternalTokenHeader)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer target.Close()
+
+	var seenToken string
+	billing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get(billingInternalTokenHeader)
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer billing.Close()
+
+	common.WischoicerBillingBaseURL = billing.URL
+	common.NewApiToBillingServiceToken = "token-A-production"
+	common.WischoicerBillingClientTimeoutSeconds = 3
+
+	client := NewWischoicerUnifiedBillingClient()
+	impl, ok := client.(*httpUnifiedBillingClient)
+	require.True(t, ok, "production constructor must return the HTTP implementation")
+	assert.Equal(t, billing.URL, impl.baseURL, "base URL must come from common.WischoicerBillingBaseURL")
+	assert.Equal(t, "token-A-production", impl.token, "Token A must come from common.NewApiToBillingServiceToken")
+	assert.Equal(t, 3*time.Second, impl.httpClient.Timeout, "timeout must come from common.WischoicerBillingClientTimeoutSeconds")
+	assert.Equal(t, 2, impl.maxRetries, "production retry budget stays 2")
+	assert.Positive(t, impl.backoff)
+	require.NotNil(t, impl.httpClient.CheckRedirect, "production client must install a redirect guard")
+	redirectErr := impl.httpClient.CheckRedirect(httptest.NewRequest(http.MethodGet, target.URL, nil), nil)
+	assert.ErrorIs(t, redirectErr, http.ErrUseLastResponse, "production CheckRedirect must refuse to follow 3xx")
+
+	_, err := client.CreateUnifiedOrder(context.Background(), sampleUnifiedRequest())
+	require.Error(t, err)
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, http.StatusFound, berr.HTTPStatus)
+	assert.False(t, berr.Retryable)
+	assert.Equal(t, "token-A-production", seenToken, "wire header must carry configured Token A")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits), "production redirect guard must keep Token A from the redirect target")
+	assert.Empty(t, targetToken)
+}
+
+// TestUnifiedBillingClient_ListSkus_ParsesPagedList 钉住字典读取契约：
+// GET /internal/billing/skus?page=1&pageSize=100，平铺分页响应。
+func TestUnifiedBillingClient_ListSkus_ParsesPagedList(t *testing.T) {
+	var seenToken, seenPath, seenQuery, seenMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken, seenPath, seenQuery, seenMethod = r.Header.Get(billingInternalTokenHeader), r.URL.Path, r.URL.RawQuery, r.Method
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"skuId":"sku-quota-topup","productId":"token","orderType":"QUOTA_TOPUP","allowedOwnerTypes":"USER,ORGANIZATION","priceVersionId":"pv1","versionNo":1,"catalogVersionNo":1,"currency":"CNY","unitPriceCents":100,"listPriceCents":100,"benefitSpec":{"kind":"QUOTA_TOPUP","faceUnitCents":100,"baseQuotaPerStep":500000,"bonusQuotaPerStep":0,"minQuantity":1,"maxQuantity":100000,"stepQuantity":1},"benefitSpecHash":"h1","contentHash":"c1"}],"total":1,"page":1,"pageSize":100}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A")
+	page, err := c.ListUnifiedSkus(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, page)
+	require.Len(t, page.Items, 1)
+	sku := page.Items[0]
+	assert.Equal(t, "sku-quota-topup", sku.SkuID)
+	assert.Equal(t, "token", sku.ProductID)
+	assert.Equal(t, "QUOTA_TOPUP", sku.OrderType)
+	assert.Equal(t, uint64(100), sku.UnitPriceCents)
+	require.NotNil(t, sku.BenefitSpec)
+	assert.Contains(t, string(sku.BenefitSpec), `"baseQuotaPerStep":500000`)
+	assert.Equal(t, 1, page.Total)
+
+	assert.Equal(t, "token-A", seenToken)
+	assert.Equal(t, billingUnifiedSkusPath, seenPath)
+	assert.Equal(t, http.MethodGet, seenMethod)
+	assert.Equal(t, "page=1&pageSize=100", seenQuery)
+}
+
+// TestUnifiedBillingClient_ListSkus_ErrorMapped：字典读取失败按平铺错误体映射
+// （5xx 可重试；wire 码对齐 billing mapPayOrderError 的 INTERNAL_ERROR）。
+func TestUnifiedBillingClient_ListSkus_ErrorMapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"INTERNAL_ERROR","message":"internal error"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A")
+	_, err := c.ListUnifiedSkus(context.Background())
+	require.Error(t, err)
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, BillingErrInternalError, berr.Code)
+	assert.True(t, berr.Retryable, "5xx must be retryable")
+}

@@ -3,6 +3,7 @@ package common
 import (
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -174,6 +175,8 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 	origWallet := WischoicerWalletRechargeEnabled
 	origTest := WischoicerRechargeTestUserIDs
 	origQuotaPerCny := WischoicerRechargeQuotaPerCny
+	origUnified := WischoicerUnifiedRechargeEnabled
+	origUnifiedSku := WischoicerUnifiedRechargeSkuID
 	return func() {
 		WischoicerBillingInternalServiceToken = origTokenB
 		WischoicerBillingInternalServiceTokenNext = origTokenBNext
@@ -184,6 +187,8 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 		WischoicerWalletRechargeEnabled = origWallet
 		WischoicerRechargeTestUserIDs = origTest
 		WischoicerRechargeQuotaPerCny = origQuotaPerCny
+		WischoicerUnifiedRechargeEnabled = origUnified
+		WischoicerUnifiedRechargeSkuID = origUnifiedSku
 	}
 }
 
@@ -330,5 +335,157 @@ func TestWischoicerMaxUserQuota_CapLocked(t *testing.T) {
 			require.NoError(t, err, "%s: unexpected err", tc.name)
 			assert.Equal(t, wischoicerMaxUserQuotaCap, WischoicerMaxUserQuota, "%s: want cap", tc.name)
 		})
+	}
+}
+
+// TestIsUnifiedRechargeQuantityAllowed_IntegerYuanBoundaries 钉住 #123 新链路金额边界：
+// 任意整数元 1..100000（amountCents % 100 == 0 且 100 <= amountCents <= 10000000）。
+// 非整元（如 ¥0.5 / ¥10.5）、0、负数、超 ¥100000 一律拒绝——这是服务端权威门禁，
+// 绕过前端构造的越界金额必须在这里被拦住，绝不进入六档 legacy 判定。
+func TestIsUnifiedRechargeQuantityAllowed_IntegerYuanBoundaries(t *testing.T) {
+	// 规格边界常量（#116 §F.2 / Q14=A：1..100000 整数元 = 100..10,000,000 分）。
+	// 直接钉住导出常量本身：上界 +1 分在「整元输入域」内是等价变异（100 分步长
+	// 使 10,000,001 与 10,000,000 无法被输入用例区分），必须断言常量值才能防漂移。
+	require.Equal(t, int64(100), UnifiedRechargeMinAmountCents)
+	require.Equal(t, int64(10_000_000), UnifiedRechargeMaxAmountCents)
+
+	cases := []struct {
+		name        string
+		amountCents int64
+		want        bool
+	}{
+		{"min ¥1", 100, true},
+		{"¥230 (quantity=230 spec case)", 23000, true},
+		{"max ¥100000", 10000000, true},
+		{"¥2", 200, true},
+		{"zero rejected", 0, false},
+		{"¥0.5 (50 cents) rejected", 50, false},
+		{"¥10.5 (1050 cents) rejected", 1050, false},
+		{"¥99.9 (9990 cents) rejected", 9990, false},
+		{"below min positive (99 cents) rejected", 99, false},
+		{"above max by one cent rejected", 10000001, false},
+		{"¥100001 (whole yuan above max) rejected", 10000100, false},
+		{"¥100000.1 rejected", 10000010, false},
+		{"negative rejected", -100, false},
+		{"large negative rejected", -10000000, false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, IsUnifiedRechargeQuantityAllowed(tc.amountCents),
+			"%s: amountCents=%d", tc.name, tc.amountCents)
+	}
+}
+
+// TestIsUnifiedRechargeAmountAllowed_UnchangedByUnifiedPath 回归保护：新链路旁路函数
+// 加入后，legacy 六档门禁的签名与既有行为必须逐字节不变（¥3000 非档位普通用户仍拒）。
+func TestIsUnifiedRechargeAmountAllowed_UnchangedByUnifiedPath(t *testing.T) {
+	assert.False(t, IsWischoicerRechargeAmountAllowed(3000, 9999), "¥30 non-tier stays rejected on legacy path")
+	assert.True(t, IsWischoicerRechargeAmountAllowed(10000, 9999), "¥100 tier still allowed on legacy path")
+}
+
+// TestInitWischoicerRechargeConfig_UnifiedRechargeFlag 钉住新链路开关解析：
+// 默认 false（legacy 行为完全不变）；显式 true 才放行；显式回滚值 "false"/"0" 必须
+// 恒 false（不能「环境变量非空即 true」）；开关与 SKU 统一 TrimSpace；非法值
+// fail-fast 拒启动；开启且 SKU 非空时启动期校验形态（超长/空白字符拒启动）。
+func TestInitWischoicerRechargeConfig_UnifiedRechargeFlag(t *testing.T) {
+	save := snapshotWischoicerConfig(t)
+	t.Cleanup(save)
+
+	// 未配置 => 默认 false。
+	require.NoError(t, os.Unsetenv(EnvWischoicerUnifiedRechargeEnabled))
+	require.NoError(t, os.Unsetenv(EnvWischoicerUnifiedRechargeSkuID))
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.False(t, WischoicerUnifiedRechargeEnabled, "unset flag defaults to false (legacy six-tier intact)")
+	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "unset sku id stays empty (handler fail-closed)")
+
+	// 纯空白等同于未配置（TrimSpace 口径与 SKU 一致）。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "   ")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "   ")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.False(t, WischoicerUnifiedRechargeEnabled, "whitespace-only flag is unset")
+	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "whitespace-only sku id trims to empty")
+
+	// 显式 true => 放行；skuId 同步解析（首尾空白 TrimSpace）。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, " true ")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "  sku-quota-topup  ")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerUnifiedRechargeEnabled, "true with surrounding whitespace parses true")
+	assert.Equal(t, "sku-quota-topup", WischoicerUnifiedRechargeSkuID, "sku id is TrimSpace-d")
+
+	// 非法布尔值 => fail-fast，不得静默按 false 处理（配置错误必须显式暴露）。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "yes-please")
+	assert.Error(t, initWischoicerRechargeConfig(), "invalid boolean must fail-fast")
+
+	// 大小写标准形式被 ParseBool 接受；空 SKU 复位（幂等 re-init）。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "1")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerUnifiedRechargeEnabled)
+	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "empty env resets sku id (idempotent re-init)")
+
+	// 显式回滚值 "false" / "0" => 恒 false；同一轮 façade 环境齐备（生产回退形态：
+	// 钱包 façade 开、新链路开关显式关），联合断言回退语义不依赖「环境变量非空即 true」。
+	require.NoError(t, os.Setenv(EnvNewApiToBillingServiceToken, "token-A"))
+	require.NoError(t, os.Setenv(EnvWischoicerBillingBaseURL, "http://127.0.0.1:8080"))
+	t.Cleanup(func() {
+		_ = os.Unsetenv(EnvNewApiToBillingServiceToken)
+		_ = os.Unsetenv(EnvWischoicerBillingBaseURL)
+	})
+	for _, raw := range []string{"false", "0", "FALSE", " false "} {
+		t.Setenv(EnvWischoicerUnifiedRechargeEnabled, raw)
+		t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "sku-quota-topup")
+		require.NoError(t, initWischoicerRechargeConfig(), "raw=%q", raw)
+		assert.False(t, WischoicerUnifiedRechargeEnabled, "explicit rollback value %q must parse false", raw)
+		assert.True(t, WischoicerWalletRechargeEnabled, "façade stays mounted (rollback posture)")
+	}
+
+	// 启动期 SKU 形态校验：开关开启且 SKU 非空时，超 64 字符/含空白或控制字符
+	// fail-fast（服务端配置错误不留给运行期误报成用户 400）；开关关闭时不校验。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "true")
+	for _, bad := range []string{
+		strings.Repeat("s", 65),
+		"sku with space",
+		"sku-\n-newline",
+		"sku-\ttab",
+	} {
+		t.Setenv(EnvWischoicerUnifiedRechargeSkuID, bad)
+		assert.Error(t, initWischoicerRechargeConfig(), "bad sku %q must fail-fast when enabled", bad)
+	}
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, strings.Repeat("s", 64))
+	require.NoError(t, initWischoicerRechargeConfig(), "64-char sku id is the allowed boundary")
+	assert.Len(t, WischoicerUnifiedRechargeSkuID, 64)
+	// 开关关闭时同样的坏 SKU 不 fail-fast（未启用配置不阻塞启动）。
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "false")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, strings.Repeat("s", 65))
+	require.NoError(t, initWischoicerRechargeConfig(), "invalid sku is only validated while enabled")
+	assert.False(t, WischoicerUnifiedRechargeEnabled)
+}
+
+// TestParseWischoicerUnifiedRechargeEnabled_Table 钉住解析器口径（路由挂载联合
+// 断言共用同一解析函数，防止两处漂移）。
+func TestParseWischoicerUnifiedRechargeEnabled_Table(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    bool
+		wantErr bool
+	}{
+		{"", false, false},
+		{"   ", false, false},
+		{"false", false, false},
+		{"0", false, false},
+		{" false ", false, false},
+		{"true", true, false},
+		{"1", true, false},
+		{" TRUE ", true, false},
+		{"yes-please", false, true},
+		{"2", false, true},
+	}
+	for _, tc := range cases {
+		got, err := ParseWischoicerUnifiedRechargeEnabled(tc.raw)
+		if tc.wantErr {
+			require.Error(t, err, "raw=%q", tc.raw)
+			continue
+		}
+		require.NoError(t, err, "raw=%q", tc.raw)
+		assert.Equal(t, tc.want, got, "raw=%q", tc.raw)
 	}
 }
