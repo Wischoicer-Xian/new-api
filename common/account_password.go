@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -61,6 +64,40 @@ func HashAccountPassword(password string) (string, error) {
 	}
 	key := argon2.IDKey([]byte(password), salt, accountPasswordTime, accountPasswordMemory, 1, accountPasswordKeyBytes)
 	return fmt.Sprintf("$argon2id$v=19$m=19456,t=2,p=1$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
+}
+
+// preHashedBcryptPattern is the single definition of an acceptable pre-hashed
+// BCrypt credential: canonical 60-character $2a$/$2b$/$2y$ form with cost in
+// [MinPreHashedBcryptCost, MaxPreHashedBcryptCost]. Higher costs let one
+// password check exhaust CPU.
+// ValidatePasswordAndHash verifies these formats, so a pre-hashed credential
+// can be stored as-is and later authenticate the original plaintext.
+const (
+	MinPreHashedBcryptCost = bcrypt.MinCost
+	MaxPreHashedBcryptCost = 15
+)
+
+var preHashedBcryptPattern = regexp.MustCompile(`^\$2[aby]\$([0-9]{2})\$[./A-Za-z0-9]{53}$`)
+
+// IsPreHashedBcryptCredential reports whether the credential is a valid
+// pre-hashed BCrypt password that can be stored verbatim on the trusted
+// internal provisioning and password-sync endpoints.
+func IsPreHashedBcryptCredential(credential string) bool {
+	return preHashedBcryptPattern.MatchString(credential)
+}
+
+// PreHashedBcryptCost returns the cost of a canonical BCrypt hash, or 0 when
+// the form is invalid.
+func PreHashedBcryptCost(credential string) int {
+	match := preHashedBcryptPattern.FindStringSubmatch(credential)
+	if match == nil {
+		return 0
+	}
+	cost, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0
+	}
+	return cost
 }
 
 func validateArgon2AccountPassword(password, encoded string) bool {

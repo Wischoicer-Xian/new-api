@@ -4,6 +4,8 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,32 +14,74 @@ import (
 
 const ManagedGroup = "知言云策"
 
+// wischoicerCloudIDLength 与 WischoicerIdentity.CloudID 的 gorm tag 保持一致；
+// 显式迁移按它判断是否需要扩长（见 wischoicer_identity_migration.go）。
+const wischoicerCloudIDLength = 64
+
 var (
 	ErrIdentityConflict = errors.New("identity conflict")
 	ErrInvalidIdentity  = errors.New("invalid identity")
-	cloudIDPattern      = regexp.MustCompile("^[0-9a-f]{16}$")
+	// 旧托管账户的 16 位十六进制 cloud_id，存量数据与行为保持不变。
+	legacyCloudIDPattern = regexp.MustCompile("^[0-9a-f]{16}$")
+	// 统一账号复合外部键：自然人 u:<user_id>、企业 e:<org_id>、产品
+	// p:<product_id>:<user_id>。wischoicer-user 的 user_id / org_id 与旧
+	// cloud_id 同形（16 位十六进制，CW ShortUserID 同源），product_id 是
+	// 登记的小写字母数字短码（≤6 字符）。全小写可避免 MySQL 大小写不敏感
+	// 排序规则把两个 Go 侧不同的键折叠成一行。
+	compositeCloudIDPattern = regexp.MustCompile("^(?:[ue]:[0-9a-f]{16}|p:[a-z0-9]{1,6}:[0-9a-f]{16})$")
 )
 
 type WischoicerIdentity struct {
-	CloudID   string `json:"cloud_id" gorm:"type:varchar(16);primaryKey"`
+	CloudID   string `json:"cloud_id" gorm:"type:varchar(64);primaryKey"`
 	UserID    int    `json:"user_id" gorm:"not null;uniqueIndex"`
 	TokenID   int    `json:"token_id" gorm:"not null;uniqueIndex"`
+	UserGroup string `json:"user_group" gorm:"type:varchar(64)"`
 	CreatedAt int64  `json:"-"`
 	RevokedAt int64  `json:"-" gorm:"not null;default:0"`
 }
 
-func ValidSignup(username, password string) bool {
-	n := utf8.RuneCountInString(username)
-	return utf8.ValidString(username) && n >= 2 && n <= 20 && username == strings.TrimSpace(username) && validSignupPassword(password)
+func (WischoicerIdentity) TableName() string { return "wischoicer_identities" }
+
+// ValidCloudID 接受旧 16 位键与统一账号复合格式（#106）。
+func ValidCloudID(cloudID string) bool {
+	return legacyCloudIDPattern.MatchString(cloudID) || compositeCloudIDPattern.MatchString(cloudID)
 }
 
-func validSignupPassword(password string) bool {
+func ValidSignup(username, password string) bool {
+	return validSignupUsername(username) && validFrontendPassword(password)
+}
+
+func validSignupUsername(username string) bool {
+	n := utf8.RuneCountInString(username)
+	return utf8.ValidString(username) && n >= 2 && n <= 20 && username == strings.TrimSpace(username)
+}
+
+// validFrontendPassword 执行前台注册/改密的明文口令策略。刻意不拒绝 BCrypt
+// 形态字符串：那是一条合法的明文口令，必须走正常哈希，不能被内部预哈希入口误收。
+func validFrontendPassword(password string) bool {
 	return strings.TrimSpace(password) != "" && common.ValidateNewAccountPassword(password) == nil &&
-		utf8.RuneCountInString(password) <= 64 && len(password) <= 72
+		len(password) <= 72 && utf8.RuneCountInString(password) <= 64
+}
+
+// validUserGroup 约束开户请求传入的期望分组；auto 是虚拟分组，不能落库。
+func validUserGroup(group string) bool {
+	return group != "" && group != "auto" && utf8.ValidString(group) &&
+		len(group) <= wischoicerCloudIDLength && group == strings.TrimSpace(group)
+}
+
+// expectedGroup 是该映射期望的托管分组；旧行在回填前或异常为空时退回历史
+// 托管分组，保证已上线托管账户行为不变。
+// ExpectedGroup is the effective managed group of the mapping; legacy rows
+// before backfill fall back to the historical managed group.
+func (id *WischoicerIdentity) ExpectedGroup() string {
+	if id.UserGroup != "" {
+		return id.UserGroup
+	}
+	return ManagedGroup
 }
 
 func (id *WischoicerIdentity) Resolve(tx *gorm.DB) (*User, *Token, error) {
-	if !cloudIDPattern.MatchString(id.CloudID) || id.UserID <= 0 || id.TokenID <= 0 {
+	if !ValidCloudID(id.CloudID) || id.UserID <= 0 || id.TokenID <= 0 {
 		return nil, nil, ErrInvalidIdentity
 	}
 	var owner WischoicerIdentity
@@ -48,7 +92,7 @@ func (id *WischoicerIdentity) Resolve(tx *gorm.DB) (*User, *Token, error) {
 	if err := tx.First(&user, id.UserID).Error; err != nil {
 		return nil, nil, err
 	}
-	if owner.RevokedAt != 0 || user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser || user.Group != ManagedGroup {
+	if owner.RevokedAt != 0 || user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser || user.Group != owner.ExpectedGroup() {
 		return nil, nil, ErrIdentityConflict
 	}
 	var token Token
@@ -61,9 +105,47 @@ func (id *WischoicerIdentity) Resolve(tx *gorm.DB) (*User, *Token, error) {
 	return &user, &token, nil
 }
 
-func ProvisionWischoicer(cloudID, username, password string) (*Token, error) {
-	if !cloudIDPattern.MatchString(cloudID) || !ValidSignup(username, password) {
+// resolveInternalCredential 按调用方显式声明的 password_prehashed 处理内部凭据：
+// 预哈希必须完整且 cost 在 [MinPreHashedBcryptCost, MaxPreHashedBcryptCost]；
+// 明文走前台口令策略（不凭内容猜测，完整 BCrypt 形态的明文仍按明文哈希）。
+func resolveInternalCredential(password string, prehashed bool) error {
+	if !prehashed {
+		// 明文走前台口令策略；BCrypt 形态的明文按原样哈希，不借此猜测凭据类型。
+		if !validFrontendPassword(password) {
+			return ErrInvalidIdentity
+		}
+		return nil
+	}
+	if !common.IsPreHashedBcryptCredential(password) ||
+		common.PreHashedBcryptCost(password) < common.MinPreHashedBcryptCost ||
+		common.PreHashedBcryptCost(password) > common.MaxPreHashedBcryptCost {
+		return ErrInvalidIdentity
+	}
+	return nil
+}
+
+// credentialsMatch 幂等重试比对：预哈希比哈希本身，明文走常时哈希校验。
+func credentialsMatch(credential string, preHashed bool, stored string) bool {
+	if preHashed {
+		return credential == stored
+	}
+	return common.ValidatePasswordAndHash(credential, stored)
+}
+
+// ProvisionWischoicer 的 passwordPrehashed 仅对已通过 WischoicerIdentityAuth
+// 的内部入口生效，由请求体 password_prehashed 显式声明（#106 R1 I3a）。
+func ProvisionWischoicer(cloudID, username, password, userGroup string, passwordPrehashed bool) (*Token, error) {
+	if !ValidCloudID(cloudID) || !validSignupUsername(username) {
 		return nil, ErrInvalidIdentity
+	}
+	if userGroup == "" {
+		userGroup = ManagedGroup
+	}
+	if !validUserGroup(userGroup) {
+		return nil, ErrInvalidIdentity
+	}
+	if err := resolveInternalCredential(password, passwordPrehashed); err != nil {
+		return nil, err
 	}
 	var result *Token
 	err := DB.Transaction(func(tx *gorm.DB) error {
@@ -74,7 +156,8 @@ func ProvisionWischoicer(cloudID, username, password string) (*Token, error) {
 			if err != nil {
 				return err
 			}
-			if user.Username != username || !common.ValidatePasswordAndHash(password, user.Password) {
+			// 同一 cloud_id 的期望分组不一致是冲突，不能静默沿用旧分组（R1 I1）。
+			if user.Username != username || existing.ExpectedGroup() != userGroup || !credentialsMatch(password, passwordPrehashed, user.Password) {
 				return ErrIdentityConflict
 			}
 			result = token
@@ -90,9 +173,20 @@ func ProvisionWischoicer(cloudID, username, password string) (*Token, error) {
 		if count != 0 {
 			return ErrIdentityConflict
 		}
-		user := User{Username: username, DisplayName: username, Password: password, Group: ManagedGroup, Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
-		if err = user.InsertWithTx(tx, 0); err != nil {
-			return err
+		user := User{Username: username, DisplayName: username, Group: userGroup, Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+		if passwordPrehashed {
+			// 空口令建户可跳过 prepareForInsert 的二次哈希，哈希在同一事务内落库。
+			if err = user.InsertWithTx(tx, 0); err != nil {
+				return err
+			}
+			if err = tx.Model(&User{}).Where("id = ?", user.Id).Update("password", password).Error; err != nil {
+				return err
+			}
+		} else {
+			user.Password = password
+			if err = user.InsertWithTx(tx, 0); err != nil {
+				return err
+			}
 		}
 		key, err := common.GenerateKey()
 		if err != nil {
@@ -103,17 +197,25 @@ func ProvisionWischoicer(cloudID, username, password string) (*Token, error) {
 		if err = tx.Create(result).Error; err != nil {
 			return err
 		}
-		return tx.Create(&WischoicerIdentity{CloudID: cloudID, UserID: user.Id, TokenID: result.Id}).Error
+		if err = tx.Create(&WischoicerIdentity{CloudID: cloudID, UserID: user.Id, TokenID: result.Id, UserGroup: userGroup}).Error; err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	invalidateManagedGroupsCache()
 	return result, nil
 }
 
-func (id *WischoicerIdentity) UpdateCredentials(password string, revoke bool) error {
-	if !revoke && !validSignupPassword(password) {
-		return ErrInvalidIdentity
+// UpdateCredentials 的 passwordPrehashed 仅对已通过 WischoicerIdentityAuth
+// 的内部入口生效，由请求体 password_prehashed 显式声明。
+func (id *WischoicerIdentity) UpdateCredentials(password string, revoke, passwordPrehashed bool) error {
+	if !revoke {
+		if err := resolveInternalCredential(password, passwordPrehashed); err != nil {
+			return err
+		}
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var owner WischoicerIdentity
@@ -141,14 +243,18 @@ func (id *WischoicerIdentity) UpdateCredentials(password string, revoke bool) er
 			changes["status"] = common.UserStatusDisabled
 			changes["access_token"] = nil
 		} else {
-			if common.ValidatePasswordAndHash(password, user.Password) {
+			if credentialsMatch(password, passwordPrehashed, user.Password) {
 				return nil
 			}
-			hash, err := common.HashAccountPassword(password)
-			if err != nil {
-				return err
+			if passwordPrehashed {
+				changes["password"] = password
+			} else {
+				hash, err := common.HashAccountPassword(password)
+				if err != nil {
+					return err
+				}
+				changes["password"] = hash
 			}
-			changes["password"] = hash
 		}
 		if _, err := IncrementUserAuthVersionWithTx(tx, id.UserID); err != nil {
 			return err
@@ -172,4 +278,71 @@ func (id *WischoicerIdentity) UpdateCredentials(password string, revoke bool) er
 		return InvalidateUserTokensCache(id.UserID)
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 托管分组集合
+// ---------------------------------------------------------------------------
+
+// managedGroupsCacheTTL 限制多节点部署下新托管分组在其他节点上生效的延迟。
+// 单节点由本进程开户后的失效调用即时生效。
+const managedGroupsCacheTTL = 30 * time.Second
+
+var (
+	managedGroupsMu    sync.RWMutex
+	managedGroupsCache map[string]struct{}
+	managedGroupsAt    time.Time
+)
+
+// ManagedGroups 返回身份映射中出现过的托管分组集合，恒含 ManagedGroup。
+// relay 鉴权是热路径，只读成功结果缓存；读库失败绝不缓存，下一次调用立即重试，
+// 避免失败结果把托管分组短暂暴露给普通用户（R1 B2）。
+func ManagedGroups() map[string]struct{} {
+	managedGroupsMu.RLock()
+	cache, at := managedGroupsCache, managedGroupsAt
+	managedGroupsMu.RUnlock()
+	if cache != nil && time.Since(at) < managedGroupsCacheTTL {
+		return cache
+	}
+	loaded := map[string]struct{}{ManagedGroup: {}}
+	if DB != nil {
+		var groups []string
+		if err := DB.Model(&WischoicerIdentity{}).Where("user_group <> '' AND user_group <> ?", ManagedGroup).Distinct().Pluck("user_group", &groups).Error; err != nil {
+			common.SysError(common.LogText("failed to load managed groups: %s", err.Error()))
+			return loaded
+		}
+		for _, group := range groups {
+			loaded[group] = struct{}{}
+		}
+	}
+	managedGroupsMu.Lock()
+	managedGroupsCache = loaded
+	managedGroupsAt = time.Now()
+	managedGroupsMu.Unlock()
+	return loaded
+}
+
+// invalidateManagedGroupsCache 让下一次 ManagedGroups 重新读库；本进程新开户后调用。
+func invalidateManagedGroupsCache() {
+	managedGroupsMu.Lock()
+	managedGroupsCache = nil
+	managedGroupsMu.Unlock()
+}
+
+// IsManagedUserGroup 按「用户是否有身份映射」判定分组是否属于托管身份，
+// 不依赖组名（R1 B1）。映射里的分组一律托管专用，含与公开配置同名的分组；
+// 唯一的 default 例外见 service/group.go 对自然人个人号的处理。
+// 表尚不存在时按普通用户处理，避免未迁移的旧库把所有用户判成托管；
+// 表存在后的查询出错则 fail-closed 按托管身份处理。
+func IsManagedUserGroup(userID int) bool {
+	if userID <= 0 || DB == nil || !DB.Migrator().HasTable(&WischoicerIdentity{}) {
+		return false
+	}
+	var count int64
+	if err := DB.Model(&WischoicerIdentity{}).Where("user_id = ? AND revoked_at = 0", userID).Count(&count).Error; err != nil {
+		// fail-closed：无法判定身份时按托管身份处理，避免托管用户越权看到公开分组。
+		common.SysError(common.LogText("failed to check managed identity: %s", err.Error()))
+		return true
+	}
+	return count > 0
 }

@@ -180,7 +180,7 @@ func enterprisePAT(identity WischoicerIdentity, purpose string, op enterprisePAT
 // （实测查用户时多出 cloud_id = 1）。所以每一步都从干净的 tx 起一条新链，
 // 三行锁住后，无锁的 Resolve 看到的一定是同一份状态。
 func resolveManagedIdentityForUpdate(tx *gorm.DB, identity WischoicerIdentity) error {
-	if !cloudIDPattern.MatchString(identity.CloudID) || identity.UserID <= 0 || identity.TokenID <= 0 {
+	if !ValidCloudID(identity.CloudID) || identity.UserID <= 0 || identity.TokenID <= 0 {
 		return ErrInvalidIdentity
 	}
 	var owner WischoicerIdentity

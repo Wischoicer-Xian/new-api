@@ -349,6 +349,11 @@ func migrateDB() error {
 	if err := migrateEnterprisePATPurpose(DB); err != nil {
 		return err
 	}
+	// wischoicer_identities 的 cloud_id 扩长与 user_group 列同理走显式幂等迁移，
+	// 避免让 AutoMigrate 处理主键列的类型变更（#106）。
+	if err := migrateWischoicerIdentityCompat(DB); err != nil {
+		return err
+	}
 
 	err := DB.AutoMigrate(
 		&Channel{},

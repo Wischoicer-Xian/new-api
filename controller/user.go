@@ -701,7 +701,7 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetUserUsableGroups(user.Group)
+	groups := service.GetUserUsableGroupsByID(user.Id, user.Group)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
@@ -711,7 +711,7 @@ func GetUserModels(c *gin.Context) {
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = service.GetUserAutoGroupByID(user.Id, user.Group)
 		}
 	default:
 		if _, ok := groups[group]; ok {

@@ -20,6 +20,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -376,6 +377,39 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 	assert.Equal(t, available.Body.String(), rec.Body.String())
 	assert.Empty(t, code)
 	assert.True(t, common.VerifyCodeWithKey(email, "previous", common.EmailVerificationPurpose))
+}
+
+// TestFrontendRegisterRehashesBcryptShapedPassword 钉住 I5：前台注册传入完整
+// BCrypt 形态字符串时仍按明文正常哈希，落库不等于原串，原串仍可登录。
+func TestFrontendRegisterRehashesBcryptShapedPassword(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	register, password, verification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, false
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = map[string]string{}
+	}
+	common.OptionMap["PasswordRegisterEnabled"] = "true"
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = register, password, verification
+	})
+	hash, err := bcrypt.GenerateFromPassword([]byte("bcrypt-origin4l-plaintext"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	credential := string(hash)
+	require.True(t, model.ValidSignup("frontend-bc-owner", credential), "bcrypt-shaped plaintext must pass signup validation")
+	engine := gin.New()
+	engine.POST("/api/user/register", Register)
+	body, err := common.Marshal(map[string]string{"username": "frontend-bc-owner", "password": credential})
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
+	require.Contains(t, rec.Body.String(), `"success":true`, "body=%s", string(body))
+	var created model.User
+	require.NoError(t, db.Where("username = ?", "frontend-bc-owner").First(&created).Error)
+	assert.NotEqual(t, credential, created.Password, "public registration must re-hash even a BCrypt-shaped string")
+	assert.True(t, common.ValidatePasswordAndHash(credential, created.Password), "the original string must authenticate")
+	assert.False(t, common.ValidatePasswordAndHash("bcrypt-origin4l-plaintext", created.Password))
 }
 
 func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {

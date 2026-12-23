@@ -12,15 +12,17 @@ import (
 func ProvisionWischoicer(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	var req struct {
-		ID       string `json:"cloud_id"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		ID                string `json:"cloud_id"`
+		Username          string `json:"username"`
+		Password          string `json:"password"`
+		PasswordPrehashed bool   `json:"password_prehashed"`
+		UserGroup         string `json:"user_group"`
 	}
 	if c.ShouldBindJSON(&req) != nil {
 		c.Status(http.StatusBadRequest)
 		return
 	}
-	token, err := model.ProvisionWischoicer(req.ID, req.Username, req.Password)
+	token, err := model.ProvisionWischoicer(req.ID, req.Username, req.Password, req.UserGroup, req.PasswordPrehashed)
 	switch {
 	case errors.Is(err, model.ErrInvalidIdentity):
 		c.Status(http.StatusBadRequest)
@@ -29,7 +31,13 @@ func ProvisionWischoicer(c *gin.Context) {
 	case err != nil:
 		c.Status(http.StatusServiceUnavailable)
 	default:
-		c.JSON(http.StatusOK, gin.H{"cloud_id": req.ID, "user_id": token.UserId, "token_id": token.Id, "key": token.GetFullKey(), "user_group": model.ManagedGroup, "group": token.Group})
+		// 回显映射里实际生效的期望分组，不回显未生效的请求值（R1 I1）。
+		var identity model.WischoicerIdentity
+		if err := model.DB.Where("cloud_id = ?", req.ID).First(&identity).Error; err != nil {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"cloud_id": req.ID, "user_id": token.UserId, "token_id": token.Id, "key": token.GetFullKey(), "user_group": identity.ExpectedGroup(), "group": token.Group})
 	}
 }
 
@@ -83,13 +91,14 @@ func UpdateManagedCredentials(revoke bool) gin.HandlerFunc {
 		c.Header("Cache-Control", "no-store")
 		var req struct {
 			model.WischoicerIdentity
-			Password string `json:"password"`
+			Password          string `json:"password"`
+			PasswordPrehashed bool   `json:"password_prehashed"`
 		}
 		if c.ShouldBindJSON(&req) != nil || req.CloudID == "" || req.UserID <= 0 || req.TokenID <= 0 || revoke && req.Password != "" {
 			c.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
-		if err := req.UpdateCredentials(req.Password, revoke); err != nil {
+		if err := req.UpdateCredentials(req.Password, revoke, req.PasswordPrehashed); err != nil {
 			c.AbortWithStatus(http.StatusConflict)
 			return
 		}

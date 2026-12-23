@@ -100,7 +100,7 @@ func CreateImageTask(ctx context.Context, in ImageTaskCreateInput) (obj *dto.Ima
 			"size is not supported on this route")
 	}
 
-	resolvedGroup, selected, pErr := selectAndPickImageTaskChannel(in.UsingGroup, in.UserBaseGroup, modelName, in.Operation, in.SpecificChannelID)
+	resolvedGroup, selected, pErr := selectAndPickImageTaskChannel(in.UsingGroup, in.UserBaseGroup, modelName, in.Operation, in.SpecificChannelID, in.OwnerUserID)
 	if pErr != nil {
 		return nil, false, 0, pErr
 	}
@@ -175,10 +175,10 @@ func recordImageTaskReserveConsumption(outcome model.ImageTaskReserveOutcome, pr
 	model.UpdateChannelUsedQuota(task.ChannelId, outcome.AppliedReserveQuota)
 }
 
-func selectAndPickImageTaskChannel(usingGroup, userBaseGroup, modelName string, op ImageOperation, specificChannelID int) (string, imageTaskChannelSelection, error) {
+func selectAndPickImageTaskChannel(usingGroup, userBaseGroup, modelName string, op ImageOperation, specificChannelID int, ownerUserID int) (string, imageTaskChannelSelection, error) {
 	groups := []string{usingGroup}
 	if usingGroup == "auto" {
-		groups = GetUserAutoGroup(userBaseGroup)
+		groups = GetUserAutoGroupByID(ownerUserID, userBaseGroup)
 	}
 	for _, group := range groups {
 		candidates := model.ListImageCapableChannelsForGroupModel(group, modelName)
