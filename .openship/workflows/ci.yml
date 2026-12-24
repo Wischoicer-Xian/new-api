@@ -1,7 +1,12 @@
 name: CI
-# OpenShip 独立模式 workflow：develop push → 构建+测试 → 过了才部署（项目门禁）
+# OpenShip 独立模式 workflow：develop push / PR → 构建+测试
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 # 与上游 .github/workflows/ 完全隔离，GitHub 不调度此目录
 on:
+  pull_request:
+    branches: [develop]
   push:
     branches: [develop]
   workflow_dispatch:
@@ -23,9 +28,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BRANCH="${GITHUB_REF#refs/heads/}"
           for i in 1 2 3; do
-            git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" . && break
+            git init -q . && \
+            git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" && \
+            git fetch --depth 1 origin "${GITHUB_SHA}" && \
+            git checkout -q FETCH_HEAD && break
             [ "$i" = 3 ] && exit 1
             rm -rf .git * .[!.]* 2>/dev/null; sleep 3
           done
@@ -58,9 +65,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BRANCH="${GITHUB_REF#refs/heads/}"
           for i in 1 2 3; do
-            git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" . && break
+            git init -q . && \
+            git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" && \
+            git fetch --depth 1 origin "${GITHUB_SHA}" && \
+            git checkout -q FETCH_HEAD && break
             [ "$i" = 3 ] && exit 1
             rm -rf .git * .[!.]* 2>/dev/null; sleep 3
           done
