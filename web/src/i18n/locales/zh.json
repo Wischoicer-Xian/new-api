@@ -7900,6 +7900,7 @@
     "Recharge refunded": "充值已退款",
     "This payment has been refunded to your WeChat account.": "该笔付款已退回您的微信账户。",
     "The QR code is not ready yet. Fetch it to continue.": "二维码尚未就绪，请获取二维码后继续",
-    "Get QR code": "获取二维码"
+    "Get QR code": "获取二维码",
+    "Retrying in {{seconds}}s": "{{seconds}} 秒后可重试"
   }
 }

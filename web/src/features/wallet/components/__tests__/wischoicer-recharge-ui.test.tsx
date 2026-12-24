@@ -21,7 +21,7 @@ For commercial licensing, please contact support@quantumnous.com
 // only (`vi.spyOn(api, 'post'/'get')`), covering: quick-pick fills without
 // ordering, whole-yuan ordering, disabled states, the unified get-code entry,
 // precise protocol messaging, and the legacy capability posture (I-1).
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { AxiosError } from 'axios'
 import i18next, { createInstance } from 'i18next'
 import { initReactI18next } from 'react-i18next'
@@ -246,28 +246,294 @@ it('a codeless unified order offers the get-code entry and renders its protocol 
   })
   await renderCard()
   await submitYuan('200')
-  // The dialog shows the precise switching message plus the server backoff
-  // (the automatic first fetch surfaced it through the hook's error state).
-  // The copy shows twice (card error line + dialog message div) — findAll.
-  await screen.findAllByText('二维码正在切换，请稍后重试')
-  const getButton = screen.getByRole('button', { name: '获取二维码' })
+  // The dialog (not the card error line) shows the precise switching message
+  // plus the server backoff countdown in the session language.
+  const dialog = await screen.findByRole('dialog')
+  await within(dialog).findByText('二维码正在切换，请稍后重试')
+  const getButton = within(dialog).getByRole('button', { name: '获取二维码' })
   expect(getButton).toBeDisabled()
-  expect(screen.getByText(/重试倒计时|Retrying/)).toBeVisible()
+  expect(within(dialog).getByText('2 秒后可重试')).toBeVisible()
 
-  // Wait out the 2s backoff, retry, and see the expired outcome rendered.
+  // Wait out the 2s backoff, retry, and see the expired outcome rendered
+  // inside the dialog.
   await waitFor(
     () => {
-      expect(screen.getByRole('button', { name: '获取二维码' })).toBeEnabled()
+      expect(within(dialog).getByRole('button', { name: '获取二维码' })).toBeEnabled()
     },
     { timeout: 4000 }
   )
-  fireEvent.click(screen.getByRole('button', { name: '获取二维码' }))
-  // The expired outcome renders on the card error line AND the dialog message.
-  await screen.findAllByText('订单已过期，请重新下单')
+  fireEvent.click(within(dialog).getByRole('button', { name: '获取二维码' }))
+  await within(dialog).findByText('订单已过期，请重新下单')
   expect(
     calls.filter((c) => c.url.endsWith('/payment-attempts')).length
   ).toBe(2)
 })
+
+// #125 R2 (B2): a SECOND switching answer re-arms the backoff — the countdown
+// must not stay dead after the first one expired (regression in ab44abef).
+it('re-arms the backoff countdown on every new switching answer (retryAfter 5)', async () => {
+  mockReads()
+  const expire = expireSoon()
+  const attemptAnswers: Array<Record<string, unknown>> = [
+    { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 2 },
+    { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 5 },
+  ]
+  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+    calls.push({ url, body })
+    if (url === '/api/wallet/unified-recharges') {
+      return {
+        status: 201,
+        data: {
+          orderNo: 'UB2',
+          amountCents: 20000,
+          currency: 'CNY',
+          status: 'PENDING_PAY',
+          expireTime: expire,
+        },
+      }
+    }
+    if (url === '/api/wallet/unified-recharges/UB2/payment-attempts') {
+      return { status: 409, data: attemptAnswers.shift() ?? { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 5 } }
+    }
+    throw new Error(`unexpected POST ${url}`)
+  })
+  unifiedPollBody = () => ({
+    orderNo: 'UB2',
+    amountCents: 20000,
+    currency: 'CNY',
+    status: 'PENDING_PAY',
+    expireTime: expire,
+  })
+
+  await renderCard()
+  await submitYuan('200')
+  const dialog = await screen.findByRole('dialog')
+  await within(dialog).findByText('二维码正在切换，请稍后重试')
+  expect(within(dialog).getByText('2 秒后可重试')).toBeVisible()
+
+  // First backoff runs out → the button re-enables…
+  await waitFor(
+    () => {
+      expect(within(dialog).getByRole('button', { name: '获取二维码' })).toBeEnabled()
+    },
+    { timeout: 4000 }
+  )
+  // …the manual retry gets a FRESH switching answer → disabled again with 5s.
+  fireEvent.click(within(dialog).getByRole('button', { name: '获取二维码' }))
+  await within(dialog).findByText('二维码正在切换，请稍后重试')
+  const getButton = within(dialog).getByRole('button', { name: '获取二维码' })
+  expect(getButton).toBeDisabled()
+  expect(within(dialog).getByText('5 秒后可重试')).toBeVisible()
+  expect(
+    calls.filter((c) => c.url.endsWith('/payment-attempts')).length
+  ).toBe(2)
+}, 20000)
+
+// #125 R2 (B3): a failure first, a switching answer after — the backoff must
+// arm on it too (the very first outcome being an error used to be the only
+// armed path's sibling).
+it('arms the backoff when switching arrives after a failure', async () => {
+  mockReads()
+  const expire = expireSoon()
+  const attemptAnswers: Array<Record<string, unknown>> = [
+    { code: 'SERVICE_UNAVAILABLE', message: '充值服务暂不可用，请稍后再试' },
+    { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 2 },
+  ]
+  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+    calls.push({ url, body })
+    if (url === '/api/wallet/unified-recharges') {
+      return {
+        status: 201,
+        data: {
+          orderNo: 'UB3',
+          amountCents: 20000,
+          currency: 'CNY',
+          status: 'PENDING_PAY',
+          expireTime: expire,
+        },
+      }
+    }
+    if (url === '/api/wallet/unified-recharges/UB3/payment-attempts') {
+      const next = attemptAnswers.shift() ?? { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 2 }
+      // Wire shape: switching rides 409; the generic failure rides 503.
+      return { status: next.code === 'ATTEMPT_SWITCH_IN_PROGRESS' ? 409 : 503, data: next }
+    }
+    throw new Error(`unexpected POST ${url}`)
+  })
+  unifiedPollBody = () => ({
+    orderNo: 'UB3',
+    amountCents: 20000,
+    currency: 'CNY',
+    status: 'PENDING_PAY',
+    expireTime: expire,
+  })
+
+  await renderCard()
+  await submitYuan('200')
+  const dialog = await screen.findByRole('dialog')
+  // First outcome is a generic failure → precise error copy, button enabled.
+  await within(dialog).findByText('二维码获取失败，请重试')
+  const getButton = within(dialog).getByRole('button', { name: '获取二维码' })
+  expect(getButton).toBeEnabled()
+
+  // Manual retry → switching(2) → disabled with the countdown showing 2.
+  fireEvent.click(getButton)
+  await within(dialog).findByText('二维码正在切换，请稍后重试')
+  expect(
+    within(dialog).getByRole('button', { name: '获取二维码' })
+  ).toBeDisabled()
+  expect(within(dialog).getByText('2 秒后可重试')).toBeVisible()
+}, 20000)
+
+// #125 R2 (F05): `1e5` / `5.0` pass the disabled predicate (Number() based)
+// but MUST NOT order — the regex guard blocks parseInt-truncated amounts.
+it('does not order scientific-notation or trailing-zero inputs', async () => {
+  mockReads()
+  const post = vi.spyOn(api, 'post')
+  await renderCard()
+  const input = () => screen.getByLabelText('自定义金额（¥1 - ¥100000）')
+  const submit = () => screen.getByRole('button', { name: '充值' })
+
+  for (const value of ['1e5', '5.0']) {
+    // Both render the button enabled (Number() accepts them)…
+    fireEvent.change(input(), { target: { value } })
+    expect(submit()).toBeEnabled()
+    // …so the regex guard is what stops a truncated order.
+    fireEvent.click(submit())
+  }
+  expect(post).not.toHaveBeenCalled()
+})
+
+// #125 R2 (II-3): a legacy in-flight order without a code gets NO get-code
+// entry and no unified request.
+it('legacy codeless in-flight order shows no get-code entry and fires no unified call', async () => {
+  mockReads()
+  const expire = expireSoon()
+  sessionStorage.setItem('wischoicer_wallet_unified_unavailable', '1')
+  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+    calls.push({ url, body })
+    if (url === '/api/wallet/recharges') {
+      return {
+        data: {
+          success: true,
+          data: {
+            orderNo: 'LEG-NC',
+            amountCents: 10000,
+            currency: 'CNY',
+            status: 'PENDING_PAYMENT',
+            // billing falls back to expireTime without a live attempt → no code
+            expireTime: expire,
+          },
+        },
+      }
+    }
+    throw new Error(`unexpected POST ${url}`)
+  })
+
+  await renderCard()
+  fireEvent.click(screen.getByRole('button', { name: '¥100' }))
+  const dialog = await screen.findByRole('dialog')
+  // Pending + codeless on the legacy chain: status hint only, no fetch entry.
+  await within(dialog).findByText('待支付')
+  expect(within(dialog).queryByRole('button', { name: '获取二维码' })).toBeNull()
+  expect(calls.every((c) => !c.url.includes('/unified-recharges/'))).toBe(true)
+})
+
+// #125 R2 (II-5): a refund-in-flight order (phase unknown) whose countdown
+// has elapsed must NOT show the QR-expired "start a new recharge" copy.
+it('refund-in-flight orders never render the QR-expired copy', async () => {
+  mockReads()
+  const expire = expireSoon()
+  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+    calls.push({ url, body })
+    if (url === '/api/wallet/unified-recharges') {
+      return {
+        status: 201,
+        data: {
+          orderNo: 'UREF',
+          amountCents: 20000,
+          currency: 'CNY',
+          status: 'REFUND_VERIFYING',
+          expireTime: expire - 3600,
+        },
+      }
+    }
+    throw new Error(`unexpected POST ${url}`)
+  })
+  unifiedPollBody = () => ({
+    orderNo: 'UREF',
+    amountCents: 20000,
+    currency: 'CNY',
+    status: 'REFUND_VERIFYING',
+    expireTime: expire - 3600,
+  })
+
+  await renderCard()
+  await submitYuan('200')
+  const dialog = await screen.findByRole('dialog')
+  // Unknown phase → neutral processing copy even though the countdown elapsed.
+  await within(dialog).findByText('正在更新订单状态，请稍候')
+  expect(within(dialog).queryByText('二维码已过期')).toBeNull()
+  expect(within(dialog).queryByText('支付窗口已关闭，请重新发起充值')).toBeNull()
+})
+
+// #125 R2: the remaining protocol outcomes render inside the dialog (not just
+// on the card error line) — notPayable / notFound / generic error.
+it('renders notPayable, notFound and generic error inside the dialog', async () => {
+  mockReads()
+  const expire = expireSoon()
+  const attemptAnswers: Array<Record<string, unknown>> = [
+    { code: 'SERVICE_UNAVAILABLE', message: '充值服务暂不可用，请稍后再试' },
+    { code: 'PAY_ORDER_NOT_PAYABLE' },
+    { code: 'NOT_FOUND' },
+  ]
+  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+    calls.push({ url, body })
+    if (url === '/api/wallet/unified-recharges') {
+      return {
+        status: 201,
+        data: {
+          orderNo: 'UROT',
+          amountCents: 20000,
+          currency: 'CNY',
+          status: 'PENDING_PAY',
+          expireTime: expire,
+        },
+      }
+    }
+    if (url === '/api/wallet/unified-recharges/UROT/payment-attempts') {
+      const next = attemptAnswers.shift() ?? { code: 'NOT_FOUND' }
+      let status = 503
+      if (next.code === 'NOT_FOUND') {
+        status = 404
+      } else if (next.code === 'PAY_ORDER_NOT_PAYABLE') {
+        status = 409
+      }
+      return { status, data: next }
+    }
+    throw new Error(`unexpected POST ${url}`)
+  })
+  unifiedPollBody = () => ({
+    orderNo: 'UROT',
+    amountCents: 20000,
+    currency: 'CNY',
+    status: 'PENDING_PAY',
+    expireTime: expire,
+  })
+
+  await renderCard()
+  await submitYuan('200')
+  const dialog = await screen.findByRole('dialog')
+
+  await within(dialog).findByText('二维码获取失败，请重试')
+  fireEvent.click(within(dialog).getByRole('button', { name: '获取二维码' }))
+  await within(dialog).findByText('订单当前不可支付，请联系客服')
+  fireEvent.click(within(dialog).getByRole('button', { name: '获取二维码' }))
+  await within(dialog).findByText('订单不存在')
+  expect(
+    calls.filter((c) => c.url.endsWith('/payment-attempts')).length
+  ).toBe(3)
+}, 20000)
 
 // ---------------------------------------------------------------------------
 // I-1: the legacy capability posture

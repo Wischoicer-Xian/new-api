@@ -314,6 +314,9 @@ export function useWischoicerRecharge(
               attemptSeq: result.attemptSeq,
             })
           }
+          // #125 R2 (S2): a code now renders in the dialog — clear the stale
+          // "QR fetch failed" copy from an earlier failed attempt.
+          setError(null)
         }
         return result
       }

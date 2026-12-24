@@ -7900,6 +7900,7 @@
     "Recharge refunded": "Recharge refunded",
     "This payment has been refunded to your WeChat account.": "This payment has been refunded to your WeChat account.",
     "The QR code is not ready yet. Fetch it to continue.": "The QR code is not ready yet. Fetch it to continue.",
-    "Get QR code": "Get QR code"
+    "Get QR code": "Get QR code",
+    "Retrying in {{seconds}}s": "Retrying in {{seconds}}s"
   }
 }

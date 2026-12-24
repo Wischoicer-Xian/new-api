@@ -32,11 +32,13 @@ import { createRoot } from 'react-dom/client'
 
 import i18next from 'i18next'
 
+import zh from '@/i18n/locales/zh.json'
+
 // Provide a DOM (window / document / localStorage / ...) for React + the hook.
 GlobalRegistrator.register()
-// Bare i18next so t(missingKey) returns the key itself — the hook's user-facing
-// messages are assertable without pulling the app's full translation bundle.
-i18next.init({ lng: 'en', fallbackLng: 'en', resources: {} })
+// Real zh bundle on i18next's default instance — the hook maps protocol
+// outcomes to user copy through it, so exact message assertions are possible.
+i18next.init({ lng: 'zh', fallbackLng: false, resources: { zh } })
 // Tell React this is an act environment so effects flush inside act().
 ;(
   globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -1020,6 +1022,185 @@ describe('useWischoicerRecharge — session capability probe (#125 R1 I-1)', () 
     })
     expect(api.unifiedCreate.mock.calls.length).toBe(0)
     expect(api.create.mock.calls.length).toBe(1)
+
+    unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// #125 R2 — F30 跨恢复轮询分流、II-4 404 改写、fetchQrCode 失败写 error
+// ---------------------------------------------------------------------------
+
+describe('useWischoicerRecharge — R2 additions', () => {
+  it('polls a recovered code-carrying unified intent through the unified façade across a tick (F30)', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        orderNo: 'F30REC',
+        amountCents: 10000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+        createTime: expire - 600,
+      },
+    })
+    globalThis.localStorage.setItem(
+      PENDING_KEY,
+      JSON.stringify({
+        clientRequestId: 'crid-f30',
+        amountCents: 10000,
+        uid: 'U1',
+        unified: true,
+        orderNo: 'F30REC',
+        expireTime: expire,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=f30',
+        attemptSeq: 1,
+      })
+    )
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    // Recovery itself: exactly one unified GET, no code switch.
+    expect(api.unifiedGet.mock.calls.length).toBe(1)
+    expect(api.unifiedAttempt.mock.calls.length).toBe(0)
+
+    // Cross one poll tick: the recovered intent MUST keep polling unified —
+    // the F30 mutant (unifiedRef not set on recovery) polls legacy, where a
+    // unified order is invisible forever, so payment status never advances.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 3400))
+    })
+    expect(api.unifiedGet.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(api.get.mock.calls.length).toBe(0)
+    expect(result.current.order?.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=f30')
+
+    unmount()
+  }, 20000)
+
+  it('rewrites the intent to the legacy shape when the unified façade 404s and legacy also fails (II-4)', async () => {
+    api.available.mockResolvedValue(true)
+    api.unifiedCreate.mockResolvedValue({ status: 404, body: undefined })
+    api.create.mockRejectedValueOnce(new Error('legacy down'))
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(23000)
+    })
+    expect(ok).toBe(false)
+    // The intent survived (a retry must reuse the same clientRequestId)…
+    const pending = readPending()
+    expect(pending).not.toBeNull()
+    expect(pending?.clientRequestId).toBeTruthy()
+    // …but it was rewritten to the LEGACY shape: no unified flag, no stale code.
+    expect(pending?.unified).toBeUndefined()
+    expect(pending?.codeUrl).toBeUndefined()
+    // Mount recovery of this intent must therefore hit the legacy chain, not
+    // re-POST the doomed unified route.
+    expect(result.current.unifiedAvailable).toBe(false)
+
+    unmount()
+  })
+
+  it('fetchQrCode failures surface their protocol copy through the hook error', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'UFERR',
+        amountCents: 20000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+      },
+    })
+    // Automatic first fetch succeeds; the MANUAL retry hits an expired order.
+    api.unifiedAttempt
+      .mockResolvedValueOnce({
+        status: 201,
+        body: {
+          orderNo: 'UFERR',
+          attemptSeq: 1,
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=uferr',
+          expireTime: expire,
+        },
+      })
+      .mockResolvedValueOnce({ status: 409, body: { code: 'ORDER_EXPIRED' } })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await act(async () => {
+      await result.current.createOrder(20000)
+    })
+    // Baseline: the successful code cleared any error.
+    expect(result.current.error).toBeNull()
+
+    let attempt: Awaited<ReturnType<typeof result.current.fetchQrCode>>
+    await act(async () => {
+      attempt = await result.current.fetchQrCode('UFERR')
+    })
+    expect(attempt?.kind).toBe('expired')
+    // The manual failure writes the precise protocol copy into hook state.
+    expect(result.current.error).toBe('订单已过期，请重新下单')
+
+    unmount()
+  })
+
+  it('clears a stale fetch error when a later manual fetch succeeds (S2)', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'US2',
+        amountCents: 20000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+      },
+    })
+    api.unifiedAttempt
+      .mockResolvedValueOnce({ status: 503, body: { code: 'SERVICE_UNAVAILABLE' } })
+      .mockResolvedValueOnce({
+        status: 201,
+        body: {
+          orderNo: 'US2',
+          attemptSeq: 1,
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=s2',
+          expireTime: expire,
+        },
+      })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await act(async () => {
+      await result.current.createOrder(20000)
+    })
+    // First (automatic) fetch failed → error copy visible, no code.
+    expect(result.current.error).toBe('二维码获取失败，请重试')
+    expect(result.current.order?.codeUrl).toBeUndefined()
+
+    // Manual retry succeeds → the code lands AND the stale error is gone.
+    let attempt: Awaited<ReturnType<typeof result.current.fetchQrCode>>
+    await act(async () => {
+      attempt = await result.current.fetchQrCode('US2')
+    })
+    expect(attempt?.kind).toBe('code')
+    expect(result.current.order?.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=s2')
+    expect(result.current.error).toBeNull()
 
     unmount()
   })

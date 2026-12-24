@@ -7900,6 +7900,7 @@
     "Recharge refunded": "チャージは返金されました",
     "This payment has been refunded to your WeChat account.": "この支払いは WeChat アカウントに返金されました。",
     "The QR code is not ready yet. Fetch it to continue.": "QRコードはまだ準備できていません。取得して続行してください。",
-    "Get QR code": "QRコードを取得"
+    "Get QR code": "QRコードを取得",
+    "Retrying in {{seconds}}s": "{{seconds}}秒後に再試行できます"
   }
 }

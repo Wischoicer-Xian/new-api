@@ -7900,6 +7900,7 @@
     "Recharge refunded": "Khoản nạp đã được hoàn tiền",
     "This payment has been refunded to your WeChat account.": "Khoản thanh toán này đã được hoàn lại vào tài khoản WeChat của bạn.",
     "The QR code is not ready yet. Fetch it to continue.": "Mã QR chưa sẵn sàng. Hãy lấy mã để tiếp tục.",
-    "Get QR code": "Lấy mã QR"
+    "Get QR code": "Lấy mã QR",
+    "Retrying in {{seconds}}s": "Thử lại sau {{seconds}} giây"
   }
 }

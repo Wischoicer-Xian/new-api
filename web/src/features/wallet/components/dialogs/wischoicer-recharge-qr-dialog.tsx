@@ -82,17 +82,26 @@ export function WischoicerRechargeQrDialog(
   const [retryIn, setRetryIn] = useState(0)
   const lastAttempt = manualAttempt ?? props.attemptResult ?? null
 
-  // A different order (or a fresh code landing) invalidates the last outcome.
+  // A different order (or a fresh code landing) drops the manual override.
   // React's official "adjust state during render" reset — no effect needed.
   const orderNo = props.order?.orderNo ?? ''
   const codeUrl = props.order?.codeUrl
-  const outcomeKey = `${orderNo}|${codeUrl ?? ''}|${lastAttempt ? '1' : '0'}`
-  const [seenOutcomeKey, setSeenOutcomeKey] = useState(outcomeKey)
-  if (seenOutcomeKey !== outcomeKey) {
-    setSeenOutcomeKey(outcomeKey)
+  const chainKey = `${orderNo}|${codeUrl ?? ''}`
+  const [seenChainKey, setSeenChainKey] = useState(chainKey)
+  if (seenChainKey !== chainKey) {
+    setSeenChainKey(chainKey)
     setManualAttempt(null)
-    // Server-provided backoff for ATTEMPT_SWITCH_IN_PROGRESS: the countdown
-    // starts from the outcome itself and ticks down once per second below.
+  }
+
+  // Server-provided backoff for ATTEMPT_SWITCH_IN_PROGRESS: EVERY new outcome
+  // (object identity — automatic or manual) re-arms the countdown, so a second
+  // switching answer after the first backoff expired disables the button again
+  // with the fresh retryAfter. The countdown value itself is derived at render
+  // time; only the ticking interval lives in an effect. Never persisted.
+  const [seenAttempt, setSeenAttempt] =
+    useState<WischoicerPaymentAttemptResult | null>(null)
+  if (seenAttempt !== lastAttempt) {
+    setSeenAttempt(lastAttempt)
     setRetryIn(
       lastAttempt?.kind === 'switching' && lastAttempt.retryAfterSeconds > 0
         ? lastAttempt.retryAfterSeconds
