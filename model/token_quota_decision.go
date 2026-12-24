@@ -37,7 +37,10 @@ func GetTokenForQuotaDecision(id int, userId int) (*Token, error) {
 	}
 	snapshot := *token
 	if common.BatchUpdateEnabled {
-		pending := pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
+		pending, err := pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
+		if err != nil {
+			return nil, ErrTokenQuotaCacheUnavailable
+		}
 		snapshot.RemainQuota += pending
 		snapshot.UsedQuota -= pending
 	}

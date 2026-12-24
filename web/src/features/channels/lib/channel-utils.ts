@@ -20,6 +20,7 @@ import { formatCurrencyFromUSD, formatQuotaWithCurrency } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
 
 import {
+  CHANNEL_TYPE_OPENCODE,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_VLLM,
   CHANNEL_STATUS_CONFIG,
@@ -58,6 +59,7 @@ export function getChannelTypeIcon(type: number): string {
     60: 'NewAPI', // New API
     [CHANNEL_TYPE_VLLM]: 'Vllm', // vLLM
     [CHANNEL_TYPE_SGLANG]: 'SGLang', // SGLang
+    [CHANNEL_TYPE_OPENCODE]: 'OpenCode', // OpenCode
     3: 'Azure', // Azure
 
     // Anthropic

@@ -38,6 +38,8 @@ export const CHANNEL_TYPE_VLLM = 62
 
 export const CHANNEL_TYPE_SGLANG = 63
 
+export const CHANNEL_TYPE_OPENCODE = 64
+
 export const CHANNEL_TYPES = {
   0: 'Unknown',
   1: 'OpenAI',
@@ -99,6 +101,7 @@ export const CHANNEL_TYPES = {
   [CHANNEL_TYPE_TASK_PLUGIN]: 'Task Plugin',
   [CHANNEL_TYPE_VLLM]: 'vLLM',
   [CHANNEL_TYPE_SGLANG]: 'SGLang',
+  [CHANNEL_TYPE_OPENCODE]: 'OpenCode',
 } as const
 
 export type ChannelProviderPresentation = {
@@ -186,6 +189,9 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
   [CHANNEL_TYPE_SGLANG]: {
     descriptionKey: 'Connect to self-hosted models served by SGLang',
   },
+  [CHANNEL_TYPE_OPENCODE]: {
+    descriptionKey: 'Connect to OpenCode model inference services',
+  },
 } satisfies Record<
   Exclude<keyof typeof CHANNEL_TYPES, 0 | typeof CHANNEL_TYPE_TASK_PLUGIN>,
   ChannelProviderPresentation
@@ -206,6 +212,7 @@ const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   42,
   34,
   20,
+  CHANNEL_TYPE_OPENCODE,
   4,
   40,
   27,
@@ -581,6 +588,7 @@ export const MODEL_FETCHABLE_TYPES = new Set([
   60,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
+  CHANNEL_TYPE_OPENCODE,
 ])
 
 // A plugin channel relays the formats its plugin's routes serve, so it takes
@@ -633,6 +641,7 @@ export const TYPE_TO_KEY_PROMPT: Record<number, string> = {
   [CHANNEL_TYPE_VLLM]: 'vLLM API key, or EMPTY if authentication is disabled',
   [CHANNEL_TYPE_SGLANG]:
     'SGLang API key, or EMPTY if authentication is disabled',
+  [CHANNEL_TYPE_OPENCODE]: 'OpenCode API Key',
 }
 
 export const CHANNEL_TYPE_WARNINGS: Record<number, string> = {

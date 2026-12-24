@@ -229,7 +229,10 @@ func tryCacheDecrease(token Token, amount int, rejectIfInsufficient bool) (int, 
 	if common.BatchUpdateEnabled {
 		// 批量模式下数据库落后于缓存：把已入队、还没落库的增量补进锁定行的快照，
 		// 冷缓存才不会水合出一个过期的余额。
-		pending := pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
+		pending, err := pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
+		if err != nil {
+			return 0, 0, cacheQuotaMiss, err
+		}
 		token.RemainQuota += pending
 		token.UsedQuota -= pending
 	}
@@ -323,9 +326,13 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 			if prior.TokenId != req.TokenID || prior.Delta != req.Delta {
 				return ErrTokenQuotaAdjustmentConflict
 			}
+			remain, err := currentTokenBalance(token)
+			if err != nil {
+				return err
+			}
 			result = AdjustTokenQuotaResult{
 				TokenId: prior.TokenId, Delta: prior.Delta, AppliedDelta: prior.RemainAfter - prior.RemainBefore,
-				RemainQuota: currentTokenBalance(token), Status: token.Status, Duplicate: true,
+				RemainQuota: remain, Status: token.Status, Duplicate: true,
 			}
 			return nil
 		}
@@ -423,8 +430,12 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 
 // currentTokenBalance 是数据库行加上批量模式下已入队、还没落库的增量；
 // 批量模式下只读行会报出一个落后的余额。
-func currentTokenBalance(token Token) int {
-	return token.RemainQuota + pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
+func currentTokenBalance(token Token) (int, error) {
+	pending, err := pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
+	if err != nil {
+		return 0, err
+	}
+	return token.RemainQuota + pending, nil
 }
 
 // findTokenQuotaAdjustment 按 (user_id, idempotency_key) 找已记录的调整；没有则返回 (nil, nil)。
