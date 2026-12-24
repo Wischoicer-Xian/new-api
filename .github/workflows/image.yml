@@ -44,6 +44,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve reachable base image registry
+        id: base_registry
+        run: |
+          # 优先级：docker.io → docker.m.daocloud.io → ghcr.io；按 Dockerfile 固定的
+          # debian:bookworm-slim digest 探测 registry API 可达性，避免构建到中途才超时。
+          digest="sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a"
+          for reg in docker.io docker.m.daocloud.io ghcr.io; do
+            case "$reg" in
+              docker.io) api="https://registry-1.docker.io/v2/library/debian/manifests/$digest"; auth="https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/debian:pull" ;;
+              docker.m.daocloud.io) api="https://docker.m.daocloud.io/v2/library/debian/manifests/$digest"; auth="https://docker.m.daocloud.io/token?scope=repository:library/debian:pull" ;;
+              ghcr.io) api="https://ghcr.io/v2/library/debian/manifests/$digest"; auth="https://ghcr.io/token?scope=repository:library/debian:pull" ;;
+            esac
+            token="$(curl -fsS --max-time 8 "$auth" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)"
+            if curl -fsSI --max-time 10 -H "Authorization: Bearer $token" \
+                -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+                "$api" >/dev/null 2>&1; then
+              echo "selected=$reg" >> "$GITHUB_OUTPUT"
+              echo "Reachable base image registry: $reg"
+              exit 0
+            fi
+            echo "Base image registry unreachable: $reg"
+          done
+          echo "::error::No reachable base image registry (docker.io, docker.m.daocloud.io, ghcr.io)"
+          exit 1
+
       - name: Build and push
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
@@ -53,6 +78,8 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:develop
             ${{ env.IMAGE }}:sha-${{ env.SHA }}
+          build-args: |
+            BASE_REGISTRY=${{ steps.base_registry.outputs.selected }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
