@@ -27,9 +27,11 @@ import { TitledCard } from '@/components/ui/titled-card'
 
 import { useWischoicerRecharge } from '../hooks/use-wischoicer-recharge'
 import {
+  WISCHOICER_RECHARGE_MAX_CENTS,
+  WISCHOICER_RECHARGE_MIN_CENTS,
+  WISCHOICER_RECHARGE_TIERS_CENTS,
   WISCHOICER_UNIFIED_MAX_CENTS,
   WISCHOICER_UNIFIED_MIN_CENTS,
-  WISCHOICER_RECHARGE_TIERS_CENTS,
   isWischoicerRechargeTerminal,
 } from '../lib/wischoicer-recharge'
 import {
@@ -62,9 +64,27 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
     return null
   }
 
+  // #125 R1 (I-1): capability posture. Unknown / available → unified posture
+  // (quick-fill + custom whole-yuan input); this session saw a 404 → legacy
+  // posture (six tiers order directly, no custom input), so the UI never
+  // invites amounts the active legacy gate will reject.
+  const legacyPosture = recharge.unifiedAvailable === false
+
   const handleQuickPick = (cents: number) => {
+    if (legacyPosture) {
+      // Legacy posture: one click orders, matching the pre-#125 interaction.
+      void handleDirectOrder(cents)
+      return
+    }
     setAmountYuan(String(cents / 100))
     recharge.clearError()
+  }
+
+  const handleDirectOrder = async (cents: number) => {
+    const ok = await recharge.createOrder(cents)
+    if (ok) {
+      setQrOpen(true)
+    }
   }
 
   const handleRecharge = async () => {
@@ -74,10 +94,7 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
       return
     }
     const cents = Number.parseInt(amountYuan, 10) * 100
-    const ok = await recharge.createOrder(cents)
-    if (ok) {
-      setQrOpen(true)
-    }
+    await handleDirectOrder(cents)
   }
 
   const promotion = recharge.promotion
@@ -126,44 +143,53 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
             ))}
           </div>
 
-          <div className='grid grid-cols-[minmax(0,1fr)_auto] gap-2'>
-            <Input
-              id='wischoicer-recharge-amount'
-              type='number'
-              inputMode='numeric'
-              min={1}
-              max={100000}
-              step={1}
-              value={amountYuan}
-              onChange={(e) => {
-                setAmountYuan(e.target.value)
-                recharge.clearError()
-              }}
-              placeholder={t('Custom amount (¥1 - ¥100000)')}
-              aria-label={t('Custom amount (¥1 - ¥100000)')}
-              className='h-12 text-base'
-            />
-            <Button
-              onClick={() => void handleRecharge()}
-              disabled={
-                orderingDisabled ||
-                amountYuan.trim() === '' ||
-                !Number.isInteger(Number(amountYuan))
-              }
-              className='h-12 px-6 text-base font-semibold'
-            >
-              {recharge.creating ? (
-                <Loader2 className='h-4 w-4 animate-spin' />
-              ) : null}
-              {t('Recharge')}
-            </Button>
-          </div>
+          {legacyPosture ? null : (
+            <div className='grid grid-cols-[minmax(0,1fr)_auto] gap-2'>
+              <Input
+                id='wischoicer-recharge-amount'
+                type='number'
+                inputMode='numeric'
+                min={1}
+                max={100000}
+                step={1}
+                value={amountYuan}
+                onChange={(e) => {
+                  setAmountYuan(e.target.value)
+                  recharge.clearError()
+                }}
+                placeholder={t('Custom amount (¥1 - ¥100000)')}
+                aria-label={t('Custom amount (¥1 - ¥100000)')}
+                className='h-12 text-base'
+              />
+              <Button
+                onClick={() => void handleRecharge()}
+                disabled={
+                  orderingDisabled ||
+                  amountYuan.trim() === '' ||
+                  !Number.isInteger(Number(amountYuan)) ||
+                  Number(amountYuan) < 1 ||
+                  Number(amountYuan) > 100000
+                }
+                className='h-12 px-6 text-base font-semibold'
+              >
+                {recharge.creating ? (
+                  <Loader2 className='h-4 w-4 animate-spin' />
+                ) : null}
+                {t('Recharge')}
+              </Button>
+            </div>
+          )}
 
           <p className='text-muted-foreground text-xs'>
-            {t('Any whole yuan from ¥{{min}} to ¥{{max}} per recharge', {
-              min: WISCHOICER_UNIFIED_MIN_CENTS / 100,
-              max: WISCHOICER_UNIFIED_MAX_CENTS / 100,
-            })}
+            {legacyPosture
+              ? t('Min ¥{{min}}, max ¥{{max}} per recharge', {
+                  min: WISCHOICER_RECHARGE_MIN_CENTS / 100,
+                  max: WISCHOICER_RECHARGE_MAX_CENTS / 100,
+                })
+              : t('Any whole yuan from ¥{{min}} to ¥{{max}} per recharge', {
+                  min: WISCHOICER_UNIFIED_MIN_CENTS / 100,
+                  max: WISCHOICER_UNIFIED_MAX_CENTS / 100,
+                })}
           </p>
 
           {showPromotion && promotion ? (
@@ -261,8 +287,10 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
         remainingSeconds={recharge.remainingSeconds}
         expired={recharge.expired}
         onReset={recharge.reset}
-        onFetchCode={recharge.fetchQrCode}
+        onFetchCode={recharge.isUnified ? recharge.fetchQrCode : undefined}
         fetchingCode={recharge.fetchingCode}
+        fetchError={recharge.error}
+        attemptResult={recharge.attemptResult}
       />
 
       <WischoicerRechargeHistoryDialog

@@ -860,7 +860,10 @@ func fetchUnifiedOrderForUser(c *gin.Context, userID int, orderNo string) (*serv
 		return nil, true
 	}
 	// 归属不匹配：与「订单不存在」同形回应（防枚举，§I Q16），服务端留审计。
-	if detail.OwnerID != naturalPersonID {
+	// #125 R1（m5 纵深防御）：本钱包 façade 只创建 owner.type=USER 的单（建单
+	// 恒 USER，#123 复审 R3），非 USER 形态在这里出现只可能是配置错配——同样
+	// 按不存在回应，绝不为它开任何查单/取码口子。
+	if detail.OwnerType != "USER" || detail.OwnerID != naturalPersonID {
 		common.SysError("wischoicer wallet unified order owner mismatch: user=" + strconv.Itoa(userID) +
 			" orderNo=" + detail.OrderNo)
 		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "订单不存在")

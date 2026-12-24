@@ -36,7 +36,6 @@ import {
   getCountdown,
   getWischoicerRechargePhase,
   isWischoicerRechargeTerminal,
-  isWischoicerRechargeTier,
   isWischoicerUnifiedAmountCents,
   isIntentForUser,
   newClientRequestId,
@@ -94,16 +93,12 @@ describe('wischoicer recharge — tiers (#125 six quick-pick shortcuts)', () => 
     expect(WISCHOICER_RECHARGE_MAX_CENTS).toBe(50000)
   })
 
-  it('accepts only the six tiers as quick picks and rejects tampered / test amounts', () => {
+  it('every tier value is also a valid unified whole-yuan amount', () => {
+    // The quick picks are a subset of the unified input domain: a tier button
+    // can pre-fill the unified input without tripping its validation.
     for (const cents of WISCHOICER_RECHARGE_TIERS_CENTS) {
-      expect(isWischoicerRechargeTier(cents)).toBe(true)
+      expect(isWischoicerUnifiedAmountCents(cents)).toBe(true)
     }
-    // ¥1 test amount (100) and arbitrary amounts are not quick picks — they
-    // go through the unified whole-yuan check instead.
-    expect(isWischoicerRechargeTier(100)).toBe(false)
-    expect(isWischoicerRechargeTier(23000)).toBe(false)
-    expect(isWischoicerRechargeTier(0)).toBe(false)
-    expect(isWischoicerRechargeTier(-5000)).toBe(false)
   })
 })
 
@@ -206,9 +201,13 @@ describe('wischoicer recharge — RMB formatting', () => {
 })
 
 describe('wischoicer recharge — clientRequestId idempotency & recovery', () => {
-  beforeEach(installFakeLocalStorage)
+  beforeEach(() => {
+    installFakeLocalStorage()
+    globalThis.sessionStorage?.clear()
+  })
   afterEach(() => {
     clearPendingRecharge()
+    globalThis.sessionStorage?.clear()
   })
 
   it('mints a unique key per call within the 1–64 char server limit', () => {
@@ -596,9 +595,13 @@ describe('wischoicer recharge — authoritative payment & promotion config (#98)
 })
 
 describe('wischoicer recharge — unified intent flag round-trip (#125)', () => {
-  beforeEach(installFakeLocalStorage)
+  beforeEach(() => {
+    installFakeLocalStorage()
+    globalThis.sessionStorage?.clear()
+  })
   afterEach(() => {
     clearPendingRecharge()
+    globalThis.sessionStorage?.clear()
   })
 
   it('persists and reads back the unified flag with the intent', () => {

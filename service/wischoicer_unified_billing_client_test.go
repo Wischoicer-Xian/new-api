@@ -613,3 +613,33 @@ func TestUnifiedBillingClient_CreatePaymentAttempt_AndGet_RejectBadOrderNo(t *te
 		assert.Equal(t, BillingErrInvalidArgument, berr.Code)
 	}
 }
+
+// #125 R1（S07/S08）：billing 返回空 detail / 空 orderNo 属「结果未知」，
+// 必须上抛可重试错误，绝不把空投影当成功交给调用方。
+func TestUnifiedBillingClient_GetOrder_EmptyDetailIsUnknown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	_, err := c.GetUnifiedOrder(context.Background(), "2A7B9C00000000000000")
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.True(t, berr.Retryable, "empty detail is an unknown outcome, never a success")
+}
+
+func TestUnifiedBillingClient_CreatePaymentAttempt_EmptyOrderNoIsUnknown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"attemptSeq":1,"codeUrl":"weixin://wxpay/bizpayurl?pr=x"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	_, err := c.CreateUnifiedPaymentAttempt(context.Background(), "2A7B9C00000000000000")
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.True(t, berr.Retryable, "missing orderNo in a 201 is an unknown outcome")
+}

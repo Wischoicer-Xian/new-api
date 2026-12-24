@@ -23,7 +23,9 @@ For commercial licensing, please contact support@quantumnous.com
 // Browser-safe mirror of the WIS-547 contract / WIS-550 wallet façade
 // (`POST/GET /api/wallet/recharges*`). The new-api wallet backend is the single
 // authority on amount tiers, ownership and status; this module only:
-//   - mirrors the locked ¥50/100/200/500 tiers for UI rendering,
+//   - mirrors the six server tiers (¥10–¥500) for quick-pick rendering, plus
+//     the unified whole-yuan bounds (¥1–¥100000) and a session-level capability
+//     probe that keeps the legacy posture honest when the unified façade is off,
 //   - maps the backend order status string to a small user-facing phase,
 //   - mints/persists the per-order clientRequestId idempotency key so retries
 //     and page refreshes never create a duplicate order,
@@ -36,13 +38,18 @@ For commercial licensing, please contact support@quantumnous.com
 // This file is dependency-free so it can be unit-tested directly with Bun.
 
 /** Six quick-pick RMB tiers in cents (¥10 / ¥20 / ¥50 / ¥100 / ¥200 / ¥500).
- * #125: these are quick-fill shortcuts only — the user may enter any whole yuan
- * amount within the unified bounds below. UI mirror of the server whitelist
- * (`common.WischoicerRechargeAllowedAmountCents`); the server still enforces it.
- * ¥1 (100 cents) is a server-side test-only path and is intentionally absent. */
+ * #125: on the unified posture these are quick-fill shortcuts only — the user
+ * may enter any whole yuan amount within the unified bounds below. On the
+ * legacy posture (capability probe says the unified façade is off) the same
+ * six buttons order directly, matching the pre-#125 interaction. UI mirror of
+ * the server whitelist (`common.WischoicerRechargeAllowedAmountCents`); the
+ * server still enforces it. ¥1 (100 cents) is a server-side test-only path and
+ * is intentionally absent. */
 export const WISCHOICER_RECHARGE_TIERS_CENTS = [
   1000, 2000, 5000, 10000, 20000, 50000,
 ] as const
+/** Legacy-posture tier edges in cents (¥10–¥500): the honest copy bounds while
+ * the unified façade is unavailable. */
 export const WISCHOICER_RECHARGE_MIN_CENTS = 1000
 export const WISCHOICER_RECHARGE_MAX_CENTS = 50000
 
@@ -61,14 +68,6 @@ export function isWischoicerUnifiedAmountCents(amountCents: number): boolean {
     amountCents >= WISCHOICER_UNIFIED_MIN_CENTS &&
     amountCents <= WISCHOICER_UNIFIED_MAX_CENTS &&
     amountCents % 100 === 0
-  )
-}
-
-/** Whether an amount (in cents) is one of the six quick-pick tiers. UI guard
- * only — the server authoritatively enforces its whitelist. */
-export function isWischoicerRechargeTier(amountCents: number): boolean {
-  return WISCHOICER_RECHARGE_TIERS_CENTS.includes(
-    amountCents as (typeof WISCHOICER_RECHARGE_TIERS_CENTS)[number]
   )
 }
 
@@ -195,8 +194,16 @@ export interface PersistedPendingRecharge {
   /** #125: true when the intent was placed on the unified-checkout façade
    * (`/api/wallet/unified-recharges`). Recovery/polling must use the matching
    * channel — a unified order is invisible to the legacy façade until billing's
-   * two-table adapter is enabled. Absent = legacy. */
+   * two-table adapter is enabled. Absent = legacy. Written BEFORE the unified
+   * POST (a lost create response must recover on the unified channel, R1 I1);
+   * cleared when the façade answers 404 and the intent falls back to legacy. */
   unified?: boolean
+  /** #125 R1 (B-1): the QR code fetched for this order, persisted so a page
+   * refresh keeps showing the live code instead of issuing a new one — every
+   * payment-attempts call may close the previous code and burn a switch. */
+  codeUrl?: string
+  /** #125 R1 (B-1): the attempt sequence the persisted codeUrl belongs to. */
+  attemptSeq?: number
 }
 
 /** Mint a fresh idempotency key (1–64 chars, the server's limit). One per order
@@ -266,6 +273,12 @@ export function readPendingRecharge(): PersistedPendingRecharge | null {
       if (parsed.unified === true) {
         out.unified = true
       }
+      if (typeof parsed.codeUrl === 'string' && parsed.codeUrl.length > 0) {
+        out.codeUrl = parsed.codeUrl
+      }
+      if (typeof parsed.attemptSeq === 'number' && Number.isFinite(parsed.attemptSeq)) {
+        out.attemptSeq = parsed.attemptSeq
+      }
       return out
     }
   } catch {
@@ -298,6 +311,12 @@ export function writePendingRecharge(order: PersistedPendingRecharge): void {
     if (order.unified === true) {
       payload.unified = true
     }
+    if (order.codeUrl) {
+      payload.codeUrl = order.codeUrl
+    }
+    if (typeof order.attemptSeq === 'number' && Number.isFinite(order.attemptSeq)) {
+      payload.attemptSeq = order.attemptSeq
+    }
     ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(payload))
   } catch {
     /* ignore quota / private mode */
@@ -312,6 +331,62 @@ export function clearPendingRecharge(): void {
     ls.removeItem(WISCHOICER_PENDING_RECHARGE_KEY)
   } catch {
     /* ignore */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session-level capability probe (#125 R1, I-1)
+//
+// The browser cannot ask the server whether the unified façade is mounted
+// (there is no read-only capability endpoint), so the first unified create
+// that answers 404 records "unified unavailable" for this browsing session.
+// Until then the card renders the unified posture; after it, the card renders
+// the honest legacy posture (six direct-order tiers, no custom input) instead
+// of inviting amounts the legacy gate will reject.
+// ---------------------------------------------------------------------------
+
+/** sessionStorage key holding the "unified façade answered 404" fact. Session
+ * scoped on purpose: a deploy flipping the switch on takes effect after a new
+ * session (tab open), never mid-session. */
+export const WISCHOICER_UNIFIED_UNAVAILABLE_KEY =
+  'wischoicer_wallet_unified_unavailable'
+
+function safeSessionStorage(): Storage | null {
+  try {
+    const g = globalThis as {
+      sessionStorage?: Storage
+      window?: { sessionStorage?: Storage }
+    }
+    if (g.sessionStorage) return g.sessionStorage
+    if (g.window?.sessionStorage) return g.window.sessionStorage
+  } catch {
+    /* sessionStorage may throw in private mode / sandboxed contexts */
+  }
+  return null
+}
+
+/** Whether the unified façade is already known to be unmounted in this
+ * browsing session (a previous unified create answered 404). */
+export function isWischoicerUnifiedUnavailable(): boolean {
+  const ss = safeSessionStorage()
+  if (!ss) return false
+  try {
+    return ss.getItem(WISCHOICER_UNIFIED_UNAVAILABLE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** Record that the unified façade answered 404: subsequent create attempts in
+ * this session go straight to the legacy chain and the card renders the legacy
+ * posture. Silent on storage failure. */
+export function markWischoicerUnifiedUnavailable(): void {
+  const ss = safeSessionStorage()
+  if (!ss) return
+  try {
+    ss.setItem(WISCHOICER_UNIFIED_UNAVAILABLE_KEY, '1')
+  } catch {
+    /* ignore quota / private mode */
   }
 }
 

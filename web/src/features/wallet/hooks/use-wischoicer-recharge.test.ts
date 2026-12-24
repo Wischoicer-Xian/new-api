@@ -109,6 +109,8 @@ function setUid(uid: string) {
 // Default to an authenticated user; tests that need a different user override.
 beforeEach(() => {
   globalThis.localStorage.clear()
+  // #125 R1 (I-1): the capability probe is session-scoped — isolate it per test.
+  globalThis.sessionStorage.clear()
   setUid('U1')
   api.create.mockClear()
   api.get.mockClear()
@@ -130,6 +132,7 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.localStorage.clear()
+  globalThis.sessionStorage.clear()
 })
 
 describe('useWischoicerRecharge — idempotency wiring', () => {
@@ -653,6 +656,370 @@ describe('useWischoicerRecharge — unified checkout (#125)', () => {
     expect(api.create.mock.calls.length).toBe(0)
     // A rejected amount must not leave a stale intent behind.
     expect(readPending()).toBeNull()
+
+    unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// #125 R1 — B-1 跨轮询码保留、I-3 分流负例、I-1 会话级探测缓存
+// ---------------------------------------------------------------------------
+
+describe('useWischoicerRecharge — unified QR survives the poll (#125 R1 B-1)', () => {
+  it('keeps order.codeUrl across a poll tick on the unified chain', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'POLL1',
+        amountCents: 23000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+      },
+    })
+    api.unifiedAttempt.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'POLL1',
+        attemptSeq: 1,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=poll1',
+        expireTime: expire,
+      },
+    })
+    // The unified detail projection never carries a codeUrl — this is exactly
+    // the shape that used to wipe the QR on every poll tick.
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        orderNo: 'POLL1',
+        amountCents: 23000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+        createTime: expire - 600,
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await act(async () => {
+      await result.current.createOrder(23000)
+    })
+    expect(result.current.order?.codeUrl).toBe(
+      'weixin://wxpay/bizpayurl?pr=poll1'
+    )
+
+    // Let the 3s poller fire once (POLL_INTERVAL_MS=3000).
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 3400))
+    })
+    expect(result.current.order?.codeUrl).toBe(
+      'weixin://wxpay/bizpayurl?pr=poll1'
+    )
+    expect(result.current.phase).toBe('pending_payment')
+    expect(api.unifiedGet.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(api.unifiedAttempt.mock.calls.length).toBe(1)
+
+    unmount()
+  }, 20000)
+
+  it('recovers a unified intent with its persisted code without re-fetching', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        orderNo: 'RECO1',
+        amountCents: 10000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+        createTime: expire - 600,
+      },
+    })
+    // The intent persisted BEFORE the refresh carries the live code (R1 B-1).
+    globalThis.localStorage.setItem(
+      PENDING_KEY,
+      JSON.stringify({
+        clientRequestId: 'crid-code',
+        amountCents: 10000,
+        uid: 'U1',
+        unified: true,
+        orderNo: 'RECO1',
+        expireTime: expire,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=kept',
+        attemptSeq: 1,
+      })
+    )
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    expect(api.unifiedGet.mock.calls.length).toBe(1)
+    expect(api.unifiedGet.mock.calls[0][0]).toBe('RECO1')
+    // No payment-attempts call on mount: the persisted code is still live.
+    expect(api.unifiedAttempt.mock.calls.length).toBe(0)
+    expect(result.current.order?.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=kept')
+    // The unified flag survives the recovery round-trip.
+    expect(readPending()?.unified).toBe(true)
+    expect(readPending()?.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=kept')
+
+    unmount()
+  })
+})
+
+describe('useWischoicerRecharge — unified fallback boundaries (#125 R1 I-3)', () => {
+  it.each([409, 503])(
+    'does NOT fall back to legacy when the unified façade answers %i',
+    async (status) => {
+      api.available.mockResolvedValue(true)
+      api.unifiedCreate.mockResolvedValue({
+        status,
+        body: { code: 'WALLET_MAPPING_NOT_FOUND', message: '账户尚未关联统一账号，请联系客服' },
+      })
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20))
+      })
+
+      let ok = true
+      await act(async () => {
+        ok = await result.current.createOrder(23000)
+      })
+      expect(ok).toBe(false)
+      expect(api.create.mock.calls.length).toBe(0)
+      expect(result.current.error).not.toBeNull()
+      // The intent stays persisted for a unified-channel retry.
+      expect(readPending()?.unified).toBe(true)
+      expect(api.unifiedCreate.mock.calls.length).toBe(1)
+
+      unmount()
+    }
+  )
+
+  it('polls a unified order only through the unified façade', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'UPOL',
+        amountCents: 20000,
+        currency: 'CNY',
+        status: 'PAYMENT_SUCCESS_FULFILLING',
+        expireTime: expire,
+      },
+    })
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        orderNo: 'UPOL',
+        amountCents: 20000,
+        currency: 'CNY',
+        status: 'PAYMENT_SUCCESS_FULFILLING',
+        expireTime: expire,
+        createTime: expire - 600,
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await act(async () => {
+      await result.current.createOrder(20000)
+    })
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 3400))
+    })
+    expect(api.unifiedGet.mock.calls.length).toBeGreaterThanOrEqual(1)
+    expect(api.get.mock.calls.length).toBe(0)
+    expect(result.current.phase).toBe('crediting')
+
+    unmount()
+  }, 20000)
+
+  it('recovers a unified intent with an orderNo via the unified GET and keeps the flag', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        orderNo: 'UREC2',
+        amountCents: 10000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+        createTime: expire - 600,
+      },
+    })
+    api.unifiedAttempt.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'UREC2',
+        attemptSeq: 2,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=urec2',
+        expireTime: expire,
+      },
+    })
+    globalThis.localStorage.setItem(
+      PENDING_KEY,
+      JSON.stringify({
+        clientRequestId: 'crid-urec2',
+        amountCents: 10000,
+        uid: 'U1',
+        unified: true,
+        orderNo: 'UREC2',
+        expireTime: expire,
+      })
+    )
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    expect(api.unifiedGet.mock.calls.length).toBe(1)
+    expect(api.unifiedGet.mock.calls[0][0]).toBe('UREC2')
+    expect(api.get.mock.calls.length).toBe(0)
+    // No persisted code → the QR is fetched on the unified channel.
+    expect(api.unifiedAttempt.mock.calls.length).toBe(1)
+    expect(result.current.order?.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=urec2')
+    expect(readPending()?.unified).toBe(true)
+
+    unmount()
+  })
+
+  it('fetchQrCode hits the attempt endpoint and routes alreadyPaid into crediting', async () => {
+    api.available.mockResolvedValue(true)
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'UPAID',
+        amountCents: 20000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+      },
+    })
+    // First fetch: switching (backoff). Manual retry: alreadyPaid.
+    api.unifiedAttempt
+      .mockResolvedValueOnce({
+        status: 409,
+        body: { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 3 },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        body: {
+          orderAlreadyPaid: true,
+          orderNo: 'UPAID',
+          paymentStatus: 'PAID',
+          status: 'PAYMENT_SUCCESS_FULFILLING',
+          payAmountCents: 20000,
+          expireTime: expire,
+        },
+      })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    await act(async () => {
+      await result.current.createOrder(20000)
+    })
+    expect(api.unifiedAttempt.mock.calls.length).toBe(1)
+    expect(result.current.order?.codeUrl).toBeUndefined()
+
+    let attempt: Awaited<ReturnType<typeof result.current.fetchQrCode>>
+    await act(async () => {
+      attempt = await result.current.fetchQrCode('UPAID')
+    })
+    expect(attempt?.kind).toBe('alreadyPaid')
+    expect(api.unifiedAttempt.mock.calls.length).toBe(2)
+    expect(api.unifiedAttempt.mock.calls[1][0]).toBe('UPAID')
+    // The order phase advanced from the authoritative paid answer.
+    expect(result.current.phase).toBe('crediting')
+    expect(result.current.order?.status).toBe('PAYMENT_SUCCESS_FULFILLING')
+
+    unmount()
+  })
+})
+
+describe('useWischoicerRecharge — session capability probe (#125 R1 I-1)', () => {
+  it('caches the 404: a later create skips the unified probe entirely', async () => {
+    api.available.mockResolvedValue(true)
+    api.create.mockResolvedValue({
+      success: true,
+      data: {
+        orderNo: 'LEG-C',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=legc',
+        expireTime: Math.floor(Date.now() / 1000) + 600,
+      },
+    })
+    let unifiedCalls = 0
+    api.unifiedCreate.mockImplementation(() => {
+      unifiedCalls++
+      return Promise.resolve({ status: 404, body: undefined })
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    await act(async () => {
+      await result.current.createOrder(5000)
+    })
+    expect(unifiedCalls).toBe(1)
+
+    await act(async () => {
+      await result.current.createOrder(20000)
+    })
+    // The second create goes straight to legacy: no second probe.
+    expect(unifiedCalls).toBe(1)
+    expect(api.create.mock.calls.length).toBe(2)
+    expect(result.current.unifiedAvailable).toBe(false)
+
+    unmount()
+  })
+
+  it('renders the legacy posture from a pre-existing session flag', async () => {
+    api.available.mockResolvedValue(true)
+    globalThis.sessionStorage.setItem('wischoicer_wallet_unified_unavailable', '1')
+    api.create.mockResolvedValue({
+      success: true,
+      data: {
+        orderNo: 'LEG-D',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        expireTime: Math.floor(Date.now() / 1000) + 600,
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+    })
+
+    expect(result.current.unifiedAvailable).toBe(false)
+    await act(async () => {
+      await result.current.createOrder(5000)
+    })
+    expect(api.unifiedCreate.mock.calls.length).toBe(0)
+    expect(api.create.mock.calls.length).toBe(1)
 
     unmount()
   })

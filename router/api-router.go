@@ -144,7 +144,10 @@ func SetApiRouter(router *gin.Engine) {
 			unifiedWalletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			unifiedWalletRoute.POST("/unified-recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletUnifiedRecharge)
 			unifiedWalletRoute.GET("/unified-recharges/:orderNo", controller.GetWischoicerWalletUnifiedRecharge)
-			unifiedWalletRoute.POST("/unified-recharges/:orderNo/payment-attempts", middleware.CriticalRateLimit(), controller.CreateWischoicerUnifiedPaymentAttempt)
+			// #125 R1（m1）：取码是资金敏感动作且一次充值会多次调用（首码 + 显式
+			// 重试），与登录共用的按 IP CriticalRateLimit 桶会被同一出口 IP 的取码
+			// 重试挤占；改为按用户 ID 的独立 scope 桶（UserAuth 之后的按用户限流）。
+			unifiedWalletRoute.POST("/unified-recharges/:orderNo/payment-attempts", middleware.UserCriticalRateLimit("unified-recharge"), controller.CreateWischoicerUnifiedPaymentAttempt)
 		}
 
 		userRoute := apiRouter.Group("/user")
