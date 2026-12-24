@@ -22,8 +22,11 @@ import { toast } from 'sonner'
 
 import {
   createWischoicerRecharge,
+  createWischoicerUnifiedPaymentAttempt,
+  createWischoicerUnifiedRecharge,
   getWischoicerRecharge,
   getWischoicerRechargePromotion,
+  getWischoicerUnifiedRecharge,
   isWischoicerRechargeAvailable,
 } from '../api'
 import {
@@ -33,13 +36,15 @@ import {
   getWischoicerRechargePhase,
   isIntentForUser,
   isWischoicerRechargeTerminal,
-  isWischoicerRechargeTier,
+  isWischoicerUnifiedAmountCents,
+  parseWischoicerPaymentAttempt,
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
   toSafePromotion,
   toSafeRechargeView,
   writePendingRecharge,
+  type WischoicerPaymentAttemptResult,
   type WischoicerRechargePhase,
   type WischoicerRechargePromotion,
   type WischoicerWalletRechargeView,
@@ -61,6 +66,8 @@ export interface UseWischoicerRechargeResult {
   /** Client-side QR window has elapsed (order not yet confirmed paid). */
   expired: boolean
   creating: boolean
+  /** #125: true while a QR-code fetch/re-fetch is in flight. */
+  fetchingCode: boolean
   /** Safe, user-facing error message (never an internal code). */
   error: string | null
   /** Read-only promotion config; null while probing or when unavailable
@@ -73,6 +80,13 @@ export interface UseWischoicerRechargeResult {
   promotionUnavailable: boolean
   /** Create an order for a tier (amountCents). Returns true on success. */
   createOrder: (amountCents: number) => Promise<boolean>
+  /** #125: fetch/re-fetch the QR code for the active unified order (§E.4
+   * first-code/re-code entry). Resolves the discriminated protocol outcome so
+   * the dialog can message precisely; legacy orders always carry a code and
+   * never need this. */
+  fetchQrCode: (
+    orderNo: string
+  ) => Promise<WischoicerPaymentAttemptResult>
   /** Drop the active order so the user can pick another tier. */
   reset: () => void
   clearError: () => void
@@ -105,6 +119,8 @@ export function useWischoicerRecharge(
   const [expired, setExpired] = useState(false)
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // #125: true while a QR-code fetch/re-fetch is in flight (dialog spinner).
+  const [fetchingCode, setFetchingCode] = useState(false)
   const [promotion, setPromotion] = useState<WischoicerRechargePromotion | null>(null)
   // Start as loading: until the config lands, the price is unconfirmed and no
   // order may be created (#98 acceptance ④).
@@ -115,6 +131,9 @@ export function useWischoicerRecharge(
   const orderRef = useRef<WischoicerWalletRechargeView | null>(null)
   // clientRequestId for the current intent; rotated only on a new intent.
   const clientRequestIdRef = useRef<string | null>(null)
+  // #125: whether the active intent lives on the unified-checkout façade.
+  // Decides the polling / recovery channel; absent = legacy chain.
+  const unifiedRef = useRef(false)
   const mountedRef = useRef(true)
   const successFiredRef = useRef(false)
 
@@ -167,11 +186,20 @@ export function useWischoicerRecharge(
   const pollOnce = useCallback(
     async (orderNo: string) => {
       try {
-        const res = await getWischoicerRecharge(orderNo)
+        // #125: a unified intent polls its own façade — the legacy GET cannot
+        // see pay_orders rows (only billing's two-table adapter can).
+        let view: unknown = null
+        if (unifiedRef.current) {
+          const res = await getWischoicerUnifiedRecharge(orderNo)
+          if (res.status !== 200 || !res.body) return
+          view = res.body
+        } else {
+          const res = await getWischoicerRecharge(orderNo)
+          if (!res?.success || !res.data) return
+          view = res.data
+        }
         if (!mountedRef.current) return
-        if (!res?.success || !res.data) return
-
-        const { nextPhase } = applyOrder(res.data)
+        const { nextPhase } = applyOrder(toSafeRechargeView(view))
         tickCountdown(nowSeconds())
         handleTerminalPhase(nextPhase)
       } catch {
@@ -179,6 +207,76 @@ export function useWischoicerRecharge(
       }
     },
     [applyOrder, handleTerminalPhase, tickCountdown]
+  )
+
+  // #125: fetch (or re-fetch) the QR code for the active unified order. The
+  // first code and every re-code share one server entry; retries are explicit
+  // (user action) so a lost response can never blindly advance a switch.
+  const fetchPaymentAttempt = useCallback(
+    async (orderNo: string): Promise<WischoicerPaymentAttemptResult> => {
+      let result: WischoicerPaymentAttemptResult
+      try {
+        const res = await createWischoicerUnifiedPaymentAttempt(orderNo)
+        result = parseWischoicerPaymentAttempt(res.status, res.body)
+      } catch {
+        result = { kind: 'error' }
+      }
+      if (!mountedRef.current) return result
+
+      const current = orderRef.current
+      if (result.kind === 'code') {
+        if (current && current.orderNo === orderNo) {
+          const merged = toSafeRechargeView({
+            ...current,
+            codeUrl: result.codeUrl,
+            ...(result.expireTime !== undefined
+              ? { expireTime: result.expireTime }
+              : {}),
+          })
+          orderRef.current = merged
+          setOrder(merged)
+        }
+        return result
+      }
+      if (result.kind === 'alreadyPaid') {
+        // Authoritative paid discovery during the switch: push the order into
+        // the matching phase; the poller takes over from here.
+        if (current && current.orderNo === orderNo && result.status) {
+          const merged = toSafeRechargeView({
+            ...current,
+            status: result.status,
+          })
+          const { nextPhase } = applyOrder(merged)
+          tickCountdown(nowSeconds())
+          handleTerminalPhase(nextPhase)
+        }
+        return result
+      }
+      return result
+    },
+    [applyOrder, handleTerminalPhase, tickCountdown]
+  )
+
+  const attemptErrorMessage = useCallback(
+    (result: WischoicerPaymentAttemptResult): string | null => {
+      switch (result.kind) {
+        case 'switching':
+          return i18next.t('Switching QR code, please retry shortly')
+        case 'expired':
+          return i18next.t('Order expired, please start a new recharge')
+        case 'notPayable':
+          return i18next.t(
+            'This order cannot be paid right now. Please contact support.'
+          )
+        case 'notFound':
+          return i18next.t('Order not found')
+        default:
+          return result.kind === 'error'
+            ? i18next.t('Failed to load the QR code, please retry')
+            : null
+      }
+    },
+    []
   )
 
   // Mount: probe availability + recover an in-flight intent (re-POST if its
@@ -234,16 +332,36 @@ export function useWischoicerRecharge(
 
       try {
         let data: WischoicerWalletRechargeView | null = null
+        // #125: a unified intent recovers on its own façade (re-POST is
+        // idempotent via billing's two-layer key, same as legacy).
+        const isUnified = pending.unified === true
+        unifiedRef.current = isUnified
         if (action === 'get' && pending.orderNo) {
-          const res = await getWischoicerRecharge(pending.orderNo)
-          if (res?.success && res.data) data = res.data
+          if (isUnified) {
+            const res = await getWischoicerUnifiedRecharge(pending.orderNo)
+            if (res.status === 200 && res.body) {
+              data = toSafeRechargeView(res.body)
+            }
+          } else {
+            const res = await getWischoicerRecharge(pending.orderNo)
+            if (res?.success && res.data) data = toSafeRechargeView(res.data)
+          }
+        } else if (isUnified) {
+          // repost: idempotent re-fetch of an order whose create response dropped
+          const res = await createWischoicerUnifiedRecharge({
+            clientRequestId: pending.clientRequestId,
+            amountCents: pending.amountCents,
+          })
+          if (res.status === 201 && res.body) {
+            data = toSafeRechargeView(res.body)
+          }
         } else {
           // repost: idempotent re-fetch of an order whose create response dropped
           const res = await createWischoicerRecharge({
             clientRequestId: pending.clientRequestId,
             amountCents: pending.amountCents,
           })
-          if (res?.success && res.data) data = res.data
+          if (res?.success && res.data) data = toSafeRechargeView(res.data)
         }
         if (cancelled || !mountedRef.current) return
 
@@ -262,8 +380,18 @@ export function useWischoicerRecharge(
           uid: pending.uid,
           orderNo: safe.orderNo,
           expireTime: safe.expireTime,
+          ...(isUnified ? { unified: true } : {}),
         })
         clientRequestIdRef.current = pending.clientRequestId
+        // A recovered unified order without a code still needs its QR fetched.
+        if (isUnified && safe.orderNo && !safe.codeUrl) {
+          const attempt = await fetchPaymentAttempt(safe.orderNo)
+          if (cancelled || !mountedRef.current) return
+          if (attempt.kind !== 'code' && attempt.kind !== 'alreadyPaid') {
+            const msg = attemptErrorMessage(attempt)
+            if (msg) setError(msg)
+          }
+        }
         tickCountdown(nowSeconds())
         handleTerminalPhase(nextPhase)
       } catch {
@@ -273,7 +401,13 @@ export function useWischoicerRecharge(
     return () => {
       cancelled = true
     }
-  }, [applyOrder, handleTerminalPhase, tickCountdown])
+  }, [
+    applyOrder,
+    attemptErrorMessage,
+    fetchPaymentAttempt,
+    handleTerminalPhase,
+    tickCountdown,
+  ])
 
   // Polling + 1s countdown clock while an order is live and non-terminal.
   // Depends on orderNo + phase only, so it does not tear down on every poll.
@@ -318,9 +452,13 @@ export function useWischoicerRecharge(
         return false
       }
 
-      // UI guard only — the server still authoritatively enforces the tiers.
-      if (!isWischoicerRechargeTier(amountCents)) {
-        const msg = i18next.t('Recharge amount is not available')
+      // UI guard only (#125): any whole yuan within the unified bounds — the
+      // server still enforces its authoritative gate per chain (the legacy
+      // six-tier gate rejects non-tier amounts when the unified façade is off).
+      if (!isWischoicerUnifiedAmountCents(amountCents)) {
+        const msg = i18next.t(
+          'Recharge amount must be a whole number between 1 and 100000 yuan'
+        )
         setError(msg)
         toast.error(msg)
         return false
@@ -355,23 +493,56 @@ export function useWischoicerRecharge(
 
       setCreating(true)
       try {
-        const res = await createWischoicerRecharge({
+        // #125: unified checkout first; only an unmounted façade (404) falls
+        // back to the legacy six-tier chain. Any other outcome is a real
+        // answer from a mounted façade and must not silently re-route.
+        let view: WischoicerWalletRechargeView | null = null
+        let failedMessage: string | null = null
+        let isUnified = true
+        const unifiedRes = await createWischoicerUnifiedRecharge({
           clientRequestId,
           amountCents,
         })
         if (!mountedRef.current) return false
+        if (unifiedRes.status === 201 && unifiedRes.body) {
+          view = toSafeRechargeView(unifiedRes.body)
+        } else if (unifiedRes.status === 404) {
+          // Façade unmounted (unified switch off): legacy chain, same intent.
+          isUnified = false
+          const res = await createWischoicerRecharge({
+            clientRequestId,
+            amountCents,
+          })
+          if (!mountedRef.current) return false
+          if (res?.success && res.data) {
+            view = toSafeRechargeView(res.data)
+          } else {
+            failedMessage =
+              res?.message || i18next.t('Recharge failed, please try again')
+          }
+        } else {
+          // The unified façade speaks the flat protocol: the body is the safe
+          // user message; anything else falls back to the generic text.
+          const flatMessage =
+            typeof unifiedRes.body?.message === 'string'
+              ? unifiedRes.body.message
+              : null
+          failedMessage =
+            (unifiedRes.status >= 400 && flatMessage) ||
+            i18next.t('Recharge failed, please try again')
+        }
 
-        if (!res?.success || !res.data) {
+        if (!view) {
           // Server already mapped any internal code to a safe message. Keep the
           // persisted intent — a retry MUST reuse the same clientRequestId.
-          const msg =
-            res?.message || i18next.t('Recharge failed, please try again')
+          const msg = failedMessage || i18next.t('Recharge failed, please try again')
           setError(msg)
           toast.error(msg)
           return false
         }
 
-        const { safe, nextPhase } = applyOrder(res.data)
+        const { safe, nextPhase } = applyOrder(view)
+        unifiedRef.current = isUnified
         // Only keep the intent for a still-live order; a terminal response
         // (incl. an immediate SUCCESS returned on retry) is handled below.
         if (!isWischoicerRechargeTerminal(nextPhase)) {
@@ -381,7 +552,22 @@ export function useWischoicerRecharge(
             uid: uid ?? undefined,
             orderNo: safe.orderNo,
             expireTime: safe.expireTime,
+            ...(isUnified ? { unified: true } : {}),
           })
+        }
+        // A unified order carries no QR code: fetch it right away so the
+        // dialog can render. Failure keeps the order (polling continues) and
+        // surfaces a safe retryable message.
+        if (isUnified && !isWischoicerRechargeTerminal(nextPhase) && safe.orderNo) {
+          const attempt = await fetchPaymentAttempt(safe.orderNo)
+          if (!mountedRef.current) return false
+          if (attempt.kind !== 'code' && attempt.kind !== 'alreadyPaid') {
+            const msg = attemptErrorMessage(attempt)
+            if (msg) {
+              setError(msg)
+              toast.error(msg)
+            }
+          }
         }
         tickCountdown(nowSeconds())
         // Route every create/retry response through the unified terminal
@@ -401,12 +587,21 @@ export function useWischoicerRecharge(
         if (mountedRef.current) setCreating(false)
       }
     },
-    [applyOrder, handleTerminalPhase, promotionLoading, promotionUnavailable, tickCountdown]
+    [
+      applyOrder,
+      attemptErrorMessage,
+      fetchPaymentAttempt,
+      handleTerminalPhase,
+      promotionLoading,
+      promotionUnavailable,
+      tickCountdown,
+    ]
   )
 
   const reset = useCallback(() => {
     clearPendingRecharge()
     clientRequestIdRef.current = null
+    unifiedRef.current = false
     successFiredRef.current = false
     orderRef.current = null
     setOrder(null)
@@ -418,6 +613,18 @@ export function useWischoicerRecharge(
 
   const clearError = useCallback(() => setError(null), [])
 
+  const fetchQrCode = useCallback(
+    async (orderNo: string): Promise<WischoicerPaymentAttemptResult> => {
+      setFetchingCode(true)
+      try {
+        return await fetchPaymentAttempt(orderNo)
+      } finally {
+        if (mountedRef.current) setFetchingCode(false)
+      }
+    },
+    [fetchPaymentAttempt]
+  )
+
   return {
     available,
     order,
@@ -425,11 +632,13 @@ export function useWischoicerRecharge(
     remainingSeconds,
     expired,
     creating,
+    fetchingCode,
     error,
     promotion,
     promotionLoading,
     promotionUnavailable,
     createOrder,
+    fetchQrCode,
     reset,
     clearError,
   }

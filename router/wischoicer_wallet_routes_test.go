@@ -35,6 +35,11 @@ func TestWalletUnifiedRechargeRoute_GatedByFlag(t *testing.T) {
 		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"amountCents":23000}`)))
 		return rec.Code
 	}
+	probeGet := func(engine *gin.Engine, path string) int {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
 
 	// 默认（两闸全关）：unified 与 legacy 路由都不存在（fail-closed 404 路由 miss）。
 	require.False(t, common.WischoicerWalletRechargeEnabled, "wallet façade default must be off")
@@ -52,15 +57,21 @@ func TestWalletUnifiedRechargeRoute_GatedByFlag(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/recharges"), "legacy six-tier recharge route must stay mounted (401 without session)")
 
 	// 双闸全开：unified 路由挂载（未登录 401 证明命中路由，进入 UserAuth 链）。
+	// #125 的查单与取码路由与建单同闸挂载；取码路由是 POST（换码副作用），
+	// 未登录同样 401。
 	common.WischoicerUnifiedRechargeEnabled = true
 	engine = buildEngine()
 	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/unified-recharges"), "unified route must mount when both gates are on (401 without session)")
+	assert.Equal(t, http.StatusUnauthorized, probeGet(engine, "/api/wallet/unified-recharges/2A7B9C00000000000000"), "#125 detail route must mount with the same gates")
+	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/unified-recharges/2A7B9C00000000000000/payment-attempts"), "#125 payment-attempt route must mount with the same gates")
 	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/recharges"), "legacy route unaffected by the unified flag")
 
 	// 只开新链路开关、钱包 façade 关（Token A 缺失）：仍不挂载（fail-closed 组合门）。
 	common.WischoicerWalletRechargeEnabled = false
 	engine = buildEngine()
 	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/unified-recharges"), "flag alone without Token A/base URL must NOT mount the route")
+	assert.Equal(t, http.StatusNotFound, probeGet(engine, "/api/wallet/unified-recharges/2A7B9C00000000000000"), "#125 detail route stays unmounted too")
+	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/unified-recharges/2A7B9C00000000000000/payment-attempts"), "#125 payment-attempt route stays unmounted too")
 }
 
 // TestWalletUnifiedRechargeRoute_RollbackValuesKeepRouteUnmounted 联合钉住配置解析

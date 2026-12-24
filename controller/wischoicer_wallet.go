@@ -812,3 +812,224 @@ func walletUnifiedRespondBillingError(c *gin.Context, err error) {
 		walletUnifiedError(c, http.StatusServiceUnavailable, walletUnifiedCodeServiceUnavailable, "充值服务暂不可用，请稍后再试")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 统一收银台新链路查单与取码（#125）— GET /api/wallet/unified-recharges/:orderNo
+// POST /api/wallet/unified-recharges/:orderNo/payment-attempts
+// ---------------------------------------------------------------------------
+//
+// #101 建单响应不含 codeUrl（billing 新链建单只冻结快照）；二维码经
+// §E.4 唯一入口「首取码/换码」POST /orders/{orderNo}/payment-attempts 获取。
+// billing 内部链的归属锚是 Token A 绑定的 productId——用户级防越权完全落在
+// 本 façade：先查单校验 owner.id == 当前登录用户的自然人 ID（不匹配一律 404
+// 防枚举），才允许查单投影或换码。换码是资金敏感动作（关旧码签新码，§C.6），
+// 绝不允许 A 刷掉 B 的有效码或拿到 B 单的新码。
+
+// fetchUnifiedOrderForUser 是查单/取码共用的归属闸门：解析当前用户自然人 ID →
+// 读 billing 新链订单 → 校验 owner 就是本人。任何不满足都以 WAC 平铺错误响应
+// 结束并返回 handled=true；成功返回订单安全子集（OwnerID 仅供服务端比对，
+// 绝不进入浏览器投影）。
+func fetchUnifiedOrderForUser(c *gin.Context, userID int, orderNo string) (*service.BillingUnifiedOrderDetail, bool) {
+	if orderNo == "" || len(orderNo) > wischoicerClientRequestIDMaxLen {
+		walletUnifiedError(c, http.StatusBadRequest, walletUnifiedCodeInvalidArgument, "订单参数有误")
+		return nil, true
+	}
+	naturalPersonID, err := model.ResolveWischoicerNaturalPersonID(userID)
+	if err != nil {
+		if errors.Is(err, model.ErrWischoicerNaturalPersonMapping) {
+			logger.LogWarn(c.Request.Context(), common.LogText("wischoicer wallet unified identity mapping missing user=%d", userID))
+			walletUnifiedError(c, http.StatusConflict, walletUnifiedCodeWalletMappingNotFound, "账户尚未关联统一账号，请联系客服")
+			return nil, true
+		}
+		common.SysError("wischoicer wallet unified identity lookup failed: " + model.SanitizedDBErrorText(err) + " user=" + strconv.Itoa(userID))
+		walletUnifiedError(c, http.StatusInternalServerError, walletUnifiedCodeInternalError, "充值失败，请稍后再试")
+		return nil, true
+	}
+	detail, err := getWischoicerUnifiedBillingClient().GetUnifiedOrder(c.Request.Context(), orderNo)
+	if err != nil {
+		var berr *service.BillingRechargeError
+		if errors.As(err, &berr) && berr.Code == service.BillingErrInvalidArgument {
+			walletUnifiedError(c, http.StatusBadRequest, walletUnifiedCodeInvalidArgument, "订单参数有误")
+			return nil, true
+		}
+		if errors.As(err, &berr) && berr.Code == service.BillingErrOrderNotFound {
+			walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "订单不存在")
+			return nil, true
+		}
+		walletUnifiedRespondBillingError(c, err)
+		return nil, true
+	}
+	// 归属不匹配：与「订单不存在」同形回应（防枚举，§I Q16），服务端留审计。
+	if detail.OwnerID != naturalPersonID {
+		common.SysError("wischoicer wallet unified order owner mismatch: user=" + strconv.Itoa(userID) +
+			" orderNo=" + detail.OrderNo)
+		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "订单不存在")
+		return nil, true
+	}
+	return detail, false
+}
+
+// walletUnifiedOrderDetailView 是查单投影：与建单响应同一冻结字段口径
+// （status=aggregateStatus、时间 Unix 秒、金额人民币分）。clientRequestId 在
+// billing canonical 查单契约中不存在，恒为空串保持 JSON 形状稳定。
+func projectWalletUnifiedOrderDetailView(d *service.BillingUnifiedOrderDetail) walletUnifiedRechargeView {
+	if d == nil {
+		return walletUnifiedRechargeView{}
+	}
+	view := walletUnifiedRechargeView{
+		walletRechargeView: walletRechargeView{
+			OrderNo:        d.OrderNo,
+			Currency:       d.Currency,
+			Status:         d.AggregateStatus,
+			PayAmountCents: d.PayAmountCents,
+		},
+	}
+	if d.AmountCents <= math.MaxInt64 {
+		view.AmountCents = int64(d.AmountCents)
+	}
+	if t, err := time.Parse(time.RFC3339, d.ExpireTime); err == nil {
+		view.ExpireTime = t.Unix()
+	}
+	if t, err := time.Parse(time.RFC3339, d.CreatedAt); err == nil {
+		view.CreateTime = t.Unix()
+	}
+	if t, err := time.Parse(time.RFC3339, d.PaidTime); err == nil {
+		view.PaidTime = t.Unix()
+	}
+	return view
+}
+
+// GetWischoicerWalletUnifiedRecharge — GET /api/wallet/unified-recharges/:orderNo
+//
+// 新链路订单轮询/恢复。归属先经 fetchUnifiedOrderForUser 校验；响应只投影
+// 冻结安全字段。
+func GetWischoicerWalletUnifiedRecharge(c *gin.Context) {
+	// 纵深防御：与路由挂载双闸同构（同 CreateWischoicerWalletUnifiedRecharge）。
+	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerUnifiedRechargeEnabled {
+		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "充值入口暂不可用")
+		return
+	}
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletUnifiedError(c, http.StatusUnauthorized, walletUnifiedCodeUnauthorized, "请先登录")
+		return
+	}
+	detail, handled := fetchUnifiedOrderForUser(c, userID, c.Param("orderNo"))
+	if handled {
+		return
+	}
+	c.JSON(http.StatusOK, projectWalletUnifiedOrderDetailView(detail))
+}
+
+// 新链路取码路径新增的对客稳定码（WAC-403 封闭集合「仅增」；语义对齐 billing
+// §E.4 换码协议：409 三态 + 502 预支付失败归 503 可重试）。
+const (
+	walletUnifiedCodeOrderExpired          = "ORDER_EXPIRED"
+	walletUnifiedCodeAttemptSwitchProgress = "ATTEMPT_SWITCH_IN_PROGRESS"
+	walletUnifiedCodePayOrderNotPayable    = "PAY_ORDER_NOT_PAYABLE"
+)
+
+// walletUnifiedPaymentAttemptView 是取码投影：201 新码带 codeUrl/attemptSeq；
+// 200 orderAlreadyPaid 带 status（billing 已付分支的 aggregateStatus）。两种
+// 形状互斥；outTradeNo 绝不回显（billing 侧刻意不回显，本投影亦无此字段）。
+type walletUnifiedPaymentAttemptView struct {
+	OrderAlreadyPaid bool   `json:"orderAlreadyPaid,omitempty"`
+	OrderNo          string `json:"orderNo"`
+	AttemptSeq       uint32 `json:"attemptSeq,omitempty"`
+	CodeURL          string `json:"codeUrl,omitempty"`
+	Status           string `json:"status,omitempty"`
+	PayAmountCents   uint64 `json:"payAmountCents,omitempty"`
+	// ExpireTime 是二维码有效期（Unix 秒，钱包 façade 冻结口径）。
+	ExpireTime int64 `json:"expireTime,omitempty"`
+	// RetryAfterSeconds 仅在 409 ATTEMPT_SWITCH_IN_PROGRESS 出现：billing 镜像
+	// 真实调度退避的建议等待秒数，供前端节流重试。
+	RetryAfterSeconds int64 `json:"retryAfter,omitempty"`
+}
+
+// CreateWischoicerUnifiedPaymentAttempt — POST /api/wallet/unified-recharges/:orderNo/payment-attempts
+//
+// 首取码与换码同一入口（§E.4）。归属先校验（防跨用户刷码）；每次调用都可能
+// 推进真实换码，client 由 service 层保证不自动重试，重试由浏览器显式发起。
+func CreateWischoicerUnifiedPaymentAttempt(c *gin.Context) {
+	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerUnifiedRechargeEnabled {
+		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "充值入口暂不可用")
+		return
+	}
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		walletUnifiedError(c, http.StatusUnauthorized, walletUnifiedCodeUnauthorized, "请先登录")
+		return
+	}
+	orderNo := c.Param("orderNo")
+	detail, handled := fetchUnifiedOrderForUser(c, userID, orderNo)
+	if handled {
+		return
+	}
+
+	attempt, err := getWischoicerUnifiedBillingClient().CreateUnifiedPaymentAttempt(c.Request.Context(), detail.OrderNo)
+	if err != nil {
+		walletUnifiedRespondAttemptError(c, err)
+		return
+	}
+	view := walletUnifiedPaymentAttemptView{
+		OrderAlreadyPaid: attempt.OrderAlreadyPaid,
+		OrderNo:          attempt.OrderNo,
+		AttemptSeq:       attempt.AttemptSeq,
+		CodeURL:          attempt.CodeURL,
+		Status:           attempt.AggregateStatus,
+		PayAmountCents:   attempt.PayAmountCents,
+	}
+	if t, err := time.Parse(time.RFC3339, attempt.ExpireTime); err == nil {
+		view.ExpireTime = t.Unix()
+	}
+	status := http.StatusCreated
+	if attempt.OrderAlreadyPaid {
+		status = http.StatusOK
+		logger.LogInfo(c.Request.Context(), common.LogText("wischoicer unified payment attempt already paid user=%d orderNo=%s aggregateStatus=%s",
+			userID, attempt.OrderNo, attempt.AggregateStatus))
+	} else {
+		logger.LogInfo(c.Request.Context(), common.LogText("wischoicer unified payment attempt code issued user=%d orderNo=%s attemptSeq=%d",
+			userID, attempt.OrderNo, attempt.AttemptSeq))
+	}
+	c.JSON(status, view)
+}
+
+// walletUnifiedRespondAttemptError 把取码路径的 billing 错误映射为 WAC 平铺
+// 安全错误体。换码协议的错误集合与建单不同（§E.4/§C.6）：
+//   - 409 ATTEMPT_SWITCH_IN_PROGRESS：前尝试仍在关闭中，原样透出 billing 的
+//     retryAfter（真实退避，非内部细节）供前端节流；
+//   - 409 ORDER_EXPIRED / PAY_ORDER_NOT_PAYABLE：终态业务语义，逐码透出；
+//   - 404 ORDER_NOT_FOUND：归属校验已先行，走到这里只会是竞态删除/边界，仍按
+//     404 NOT_FOUND；
+//   - 502 PREPAY_FAILED（微信预支付失败，同号可重试）与部署错配码
+//     PRODUCT_TOKEN_MISMATCH / ORDER_FORBIDDEN：503 SERVICE_UNAVAILABLE；
+//   - 其余（传输/5xx/未知码/ctx 取消）沿用 walletUnifiedRespondBillingError
+//     的 fail-closed 口径。
+func walletUnifiedRespondAttemptError(c *gin.Context, err error) {
+	var berr *service.BillingRechargeError
+	if !errors.As(err, &berr) {
+		walletUnifiedRespondBillingError(c, err)
+		return
+	}
+	switch berr.Code {
+	case service.BillingErrAttemptSwitchInProgress:
+		logger.LogWarn(c.Request.Context(), common.LogText("wischoicer wallet unified attempt switch in progress user=%d retryAfter=%d",
+			c.GetInt("id"), berr.RetryAfterSeconds))
+		c.JSON(http.StatusConflict, gin.H{
+			"code":       walletUnifiedCodeAttemptSwitchProgress,
+			"message":    "二维码正在切换，请稍后重试",
+			"retryAfter": berr.RetryAfterSeconds,
+		})
+		return
+	case service.BillingErrOrderExpired:
+		walletUnifiedError(c, http.StatusConflict, walletUnifiedCodeOrderExpired, "订单已过期，请重新下单")
+		return
+	case service.BillingErrPayOrderNotPayable:
+		walletUnifiedError(c, http.StatusConflict, walletUnifiedCodePayOrderNotPayable, "订单当前不可支付，请联系客服")
+		return
+	case service.BillingErrOrderNotFound:
+		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "订单不存在")
+		return
+	}
+	walletUnifiedRespondBillingError(c, err)
+}

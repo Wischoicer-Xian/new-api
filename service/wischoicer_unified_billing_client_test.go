@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -410,4 +411,205 @@ func TestUnifiedBillingClient_ListSkus_ErrorMapped(t *testing.T) {
 	require.ErrorAs(t, err, &berr)
 	assert.Equal(t, BillingErrInternalError, berr.Code)
 	assert.True(t, berr.Retryable, "5xx must be retryable")
+}
+
+// ---------------------------------------------------------------------------
+// #125 查单（GET /internal/billing/orders/{orderNo}）与首取码/换码
+//（POST .../payment-attempts）
+// ---------------------------------------------------------------------------
+
+// TestUnifiedBillingClient_GetOrder_ParsesCanonicalDetail 钉住查单契约：GET 路径
+// 携带 Token A，canonical detail 安全子集落入 DTO（ownerId 供 controller 归属
+// 校验）；billing 误返的 creditAmount/pricing/skuId 等富化字段不进 DTO。
+func TestUnifiedBillingClient_GetOrder_ParsesCanonicalDetail(t *testing.T) {
+	var seenToken, seenPath, seenMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get(billingInternalTokenHeader)
+		seenPath, seenMethod = r.URL.Path, r.Method
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000","orderType":"QUOTA_TOPUP","productId":"token","sourceOrderId":"crid-1","ownerType":"USER","ownerId":"7777777777777777","operatorUserId":"7777777777777777","amountCents":23000,"payAmountCents":23000,"currency":"CNY","creditAmount":11500,"aggregateStatus":"PENDING_PAY","createdAt":"2026-12-23T04:30:00Z","paidTime":"","source":"pay_orders","skuId":"sku-quota-topup","quantity":230,"expireTime":"2026-12-23T05:00:00Z","attemptSeq":1,"attemptCount":1,"pricing":{"priceVersionId":"v1"}}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	detail, err := c.GetUnifiedOrder(context.Background(), "2A7B9C00000000000000")
+	require.NoError(t, err)
+	require.NotNil(t, detail)
+	assert.Equal(t, "2A7B9C00000000000000", detail.OrderNo)
+	assert.Equal(t, "7777777777777777", detail.OwnerID, "ownerId is required for the façade ownership check")
+	assert.Equal(t, "USER", detail.OwnerType)
+	assert.Equal(t, "CNY", detail.Currency)
+	assert.Equal(t, uint64(23000), detail.AmountCents)
+	assert.Equal(t, uint64(23000), detail.PayAmountCents)
+	assert.Equal(t, "PENDING_PAY", detail.AggregateStatus)
+	assert.Equal(t, "2026-12-23T05:00:00Z", detail.ExpireTime)
+	assert.Equal(t, "2026-12-23T04:30:00Z", detail.CreatedAt)
+	assert.Empty(t, detail.PaidTime)
+
+	assert.Equal(t, "token-A-secret", seenToken)
+	assert.Equal(t, billingUnifiedOrderDetailPath+"2A7B9C00000000000000", seenPath)
+	assert.Equal(t, http.MethodGet, seenMethod)
+}
+
+// billing 404 ORDER_NOT_FOUND：4xx 业务终态，透传不重试。
+func TestUnifiedBillingClient_GetOrder_NotFoundNotRetried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"ORDER_NOT_FOUND","message":"order not found"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	_, err := c.GetUnifiedOrder(context.Background(), "2A7B9C00000000000000")
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, BillingErrOrderNotFound, berr.Code)
+	assert.False(t, berr.Retryable)
+	assert.Equal(t, 1, calls, "terminal 4xx must not be retried")
+}
+
+// 5xx 查询结果未知：只读幂等路径同语义自动重试。
+func TestUnifiedBillingClient_GetOrder_Retries5xx(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000","ownerId":"7777777777777777","aggregateStatus":"PENDING_PAY","createdAt":"2026-12-23T04:30:00Z"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	detail, err := c.GetUnifiedOrder(context.Background(), "2A7B9C00000000000000")
+	require.NoError(t, err)
+	require.NotNil(t, detail)
+	assert.Equal(t, 2, calls)
+}
+
+// TestUnifiedBillingClient_CreatePaymentAttempt 钉住取码契约：POST
+// /internal/billing/orders/{orderNo}/payment-attempts（§E.4 首取码/换码唯一入口），
+// 无请求体；201 新码解析 codeUrl/attemptSeq。
+func TestUnifiedBillingClient_CreatePaymentAttempt_PostsPath(t *testing.T) {
+	var seenToken, seenPath, seenMethod string
+	var seenBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get(billingInternalTokenHeader)
+		seenPath, seenMethod = r.URL.Path, r.Method
+		seenBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000","attemptSeq":2,"codeUrl":"weixin://wxpay/bizpayurl?pr=x","payAmountCents":23000,"expireTime":"2026-12-23T05:00:00Z","outTradeNo":"SHOULD_NOT_MAP"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	attempt, err := c.CreateUnifiedPaymentAttempt(context.Background(), "2A7B9C00000000000000")
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	assert.False(t, attempt.OrderAlreadyPaid)
+	assert.Equal(t, uint32(2), attempt.AttemptSeq)
+	assert.Equal(t, "weixin://wxpay/bizpayurl?pr=x", attempt.CodeURL)
+	assert.Equal(t, uint64(23000), attempt.PayAmountCents)
+	assert.Empty(t, attempt.PaymentStatus, "201 branch carries no payment status")
+	assert.Empty(t, attempt.AggregateStatus)
+
+	assert.Equal(t, "token-A-secret", seenToken)
+	assert.Equal(t, billingUnifiedOrderDetailPath+"2A7B9C00000000000000"+billingUnifiedOrderAttemptSuffix, seenPath)
+	assert.Equal(t, http.MethodPost, seenMethod)
+	assert.Empty(t, seenBody, "the switch protocol takes no request body")
+}
+
+// TestUnifiedBillingClient_CreatePaymentAttempt_NeverAutoRetries 换码推进不可自动
+// 重发：5xx「结果未知」时绝不重试（server 计数必须为 1），决策交调用方。
+func TestUnifiedBillingClient_CreatePaymentAttempt_NeverAutoRetries(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"code":"PREPAY_FAILED","message":"wechat prepay failed"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	_, err := c.CreateUnifiedPaymentAttempt(context.Background(), "2A7B9C00000000000000")
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, BillingErrPrepayFailed, berr.Code)
+	assert.Equal(t, 1, calls, "a code switch must never be replayed blindly on unknown outcome")
+}
+
+// 200 orderAlreadyPaid：已付分支解析 paymentStatus/aggregateStatus，无码字段。
+func TestUnifiedBillingClient_CreatePaymentAttempt_AlreadyPaid200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderAlreadyPaid":true,"orderNo":"2A7B9C00000000000000","paymentStatus":"PAID","aggregateStatus":"COMPLETED","payAmountCents":23000,"expireTime":"2026-12-23T05:00:00Z"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	attempt, err := c.CreateUnifiedPaymentAttempt(context.Background(), "2A7B9C00000000000000")
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	assert.True(t, attempt.OrderAlreadyPaid)
+	assert.Equal(t, "PAID", attempt.PaymentStatus)
+	assert.Equal(t, "COMPLETED", attempt.AggregateStatus)
+	assert.Empty(t, attempt.CodeURL)
+	assert.Empty(t, attempt.AttemptSeq)
+}
+
+// 409 ATTEMPT_SWITCH_IN_PROGRESS：retryAfter 整型秒镜像 billing 真实调度退避，
+// 解析进 RetryAfterSeconds。
+func TestUnifiedBillingClient_CreatePaymentAttempt_SwitchingRetryAfterParsed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"ATTEMPT_SWITCH_IN_PROGRESS","message":"the previous payment attempt is still closing; retry shortly","retryAfter":3}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	_, err := c.CreateUnifiedPaymentAttempt(context.Background(), "2A7B9C00000000000000")
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, BillingErrAttemptSwitchInProgress, berr.Code)
+	assert.Equal(t, int64(3), berr.RetryAfterSeconds)
+}
+
+// 畸形成功响应（200 但既无 codeUrl 也无 orderAlreadyPaid）：结果未知，返回可
+// 重试错误交调用方决策，绝不伪造一个空码成功。
+func TestUnifiedBillingClient_CreatePaymentAttempt_MalformedSuccessIsUnknown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000"}`))
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	_, err := c.CreateUnifiedPaymentAttempt(context.Background(), "2A7B9C00000000000000")
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.True(t, berr.Retryable, "malformed success is an unknown outcome")
+}
+
+// 本地参数校验：空 / 超长 orderNo 不发请求。
+func TestUnifiedBillingClient_CreatePaymentAttempt_AndGet_RejectBadOrderNo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("billing must not be called for a malformed orderNo")
+	}))
+	defer srv.Close()
+
+	c := newUnifiedTestClient(t, srv.URL, "token-A-secret")
+	for _, orderNo := range []string{"", strings.Repeat("A", 65)} {
+		_, err := c.CreateUnifiedPaymentAttempt(context.Background(), orderNo)
+		var berr *BillingRechargeError
+		require.ErrorAs(t, err, &berr, "orderNo %q", orderNo)
+		assert.Equal(t, BillingErrInvalidArgument, berr.Code)
+
+		_, err = c.GetUnifiedOrder(context.Background(), orderNo)
+		require.ErrorAs(t, err, &berr, "orderNo %q", orderNo)
+		assert.Equal(t, BillingErrInvalidArgument, berr.Code)
+	}
 }

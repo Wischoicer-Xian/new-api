@@ -35,27 +35,47 @@ For commercial licensing, please contact support@quantumnous.com
 //
 // This file is dependency-free so it can be unit-tested directly with Bun.
 
-/** Locked RMB tiers in cents (¥50 / ¥100 / ¥200 / ¥500). UI-only mirror of the
- * server whitelist (`common.WischoicerRechargeAllowedAmountCents`); the server
- * still enforces it, so tampering client-side is rejected upstream. ¥1 (100
- * cents) is a server-side test-only path and is intentionally absent here. */
+/** Six quick-pick RMB tiers in cents (¥10 / ¥20 / ¥50 / ¥100 / ¥200 / ¥500).
+ * #125: these are quick-fill shortcuts only — the user may enter any whole yuan
+ * amount within the unified bounds below. UI mirror of the server whitelist
+ * (`common.WischoicerRechargeAllowedAmountCents`); the server still enforces it.
+ * ¥1 (100 cents) is a server-side test-only path and is intentionally absent. */
 export const WISCHOICER_RECHARGE_TIERS_CENTS = [
-  5000, 10000, 20000, 50000,
+  1000, 2000, 5000, 10000, 20000, 50000,
 ] as const
-export const WISCHOICER_RECHARGE_MIN_CENTS = 5000
+export const WISCHOICER_RECHARGE_MIN_CENTS = 1000
 export const WISCHOICER_RECHARGE_MAX_CENTS = 50000
 
-/** Whether an amount (in cents) is one of the locked UI tiers. UI guard only —
- * the server authoritatively enforces the whitelist, so a tampered value is
- * rejected upstream regardless of this check. */
+/** Unified-checkout amount bounds in cents (mirror of the server's
+ * `IsUnifiedRechargeQuantityAllowed`, #116 Q14=A): any whole yuan from ¥1 to
+ * ¥100000. The server authoritatively enforces these; this check is the UI
+ * guard so an out-of-range entry never leaves the browser. */
+export const WISCHOICER_UNIFIED_MIN_CENTS = 100
+export const WISCHOICER_UNIFIED_MAX_CENTS = 10_000_000
+
+/** Whether an amount (in cents) is a valid unified-checkout recharge: a whole
+ * yuan (no decimals, no fractional yuan) between ¥1 and ¥100000 inclusive. */
+export function isWischoicerUnifiedAmountCents(amountCents: number): boolean {
+  return (
+    Number.isInteger(amountCents) &&
+    amountCents >= WISCHOICER_UNIFIED_MIN_CENTS &&
+    amountCents <= WISCHOICER_UNIFIED_MAX_CENTS &&
+    amountCents % 100 === 0
+  )
+}
+
+/** Whether an amount (in cents) is one of the six quick-pick tiers. UI guard
+ * only — the server authoritatively enforces its whitelist. */
 export function isWischoicerRechargeTier(amountCents: number): boolean {
   return WISCHOICER_RECHARGE_TIERS_CENTS.includes(
     amountCents as (typeof WISCHOICER_RECHARGE_TIERS_CENTS)[number]
   )
 }
 
-/** Backend order status strings projected by billing (`model.AggregateStatus`).
- * These are the only values the wallet façade surfaces as `status`. */
+/** Backend order status strings. Legacy Token-A façade projects the five
+ * `PENDING_PAYMENT`-family values; the unified-checkout façade (#125) projects
+ * billing's 12-value `aggregateStatus` enum. Both vocabularies map into the
+ * same small user-facing phase below. */
 export const WischoicerRechargeStatus = {
   PendingPayment: 'PENDING_PAYMENT',
   Crediting: 'CREDITING',
@@ -63,18 +83,37 @@ export const WischoicerRechargeStatus = {
   Closed: 'CLOSED',
   CreditFailed: 'CREDIT_FAILED',
 } as const
+
+/** Unified-checkout `aggregateStatus` enum (#101/#125; billing §D.2). */
+export const WischoicerUnifiedRechargeStatus = {
+  PendingPay: 'PENDING_PAY',
+  Closed: 'CLOSED',
+  PaymentSuccessFulfilling: 'PAYMENT_SUCCESS_FULFILLING',
+  Fulfilling: 'FULFILLING',
+  Completed: 'COMPLETED',
+  PaymentException: 'PAYMENT_EXCEPTION',
+  FulfillingRetrying: 'FULFILLING_RETRYING',
+  AwaitingManualRefund: 'AWAITING_MANUAL_REFUND',
+  RefundFencing: 'REFUND_FENCING',
+  RefundVerifying: 'REFUND_VERIFYING',
+  RefundBlockedReview: 'REFUND_BLOCKED_REVIEW',
+  Refunded: 'REFUNDED',
+} as const
+
 export type WischoicerRechargeStatusValue =
   (typeof WischoicerRechargeStatus)[keyof typeof WischoicerRechargeStatus]
 
 /** Small, stable user-facing phase the UI branches on. Unknown backend values
  * collapse to `'unknown'` and are treated as "still processing, keep polling"
- * with a neutral label — never as success or failure. */
+ * with a neutral label — never as success or failure. `refunded` is a terminal
+ * phase only the unified checkout can reach (money went back to WeChat). */
 export type WischoicerRechargePhase =
   | 'pending_payment'
   | 'crediting'
   | 'success'
   | 'closed'
   | 'credit_failed'
+  | 'refunded'
   | 'unknown'
 
 export function getWischoicerRechargePhase(
@@ -82,16 +121,28 @@ export function getWischoicerRechargePhase(
 ): WischoicerRechargePhase {
   switch (status) {
     case WischoicerRechargeStatus.PendingPayment:
+    case WischoicerUnifiedRechargeStatus.PendingPay:
       return 'pending_payment'
     case WischoicerRechargeStatus.Crediting:
+    case WischoicerUnifiedRechargeStatus.PaymentSuccessFulfilling:
+    case WischoicerUnifiedRechargeStatus.Fulfilling:
+    case WischoicerUnifiedRechargeStatus.FulfillingRetrying:
       return 'crediting'
     case WischoicerRechargeStatus.Success:
+    case WischoicerUnifiedRechargeStatus.Completed:
       return 'success'
     case WischoicerRechargeStatus.Closed:
+    case WischoicerUnifiedRechargeStatus.Closed:
       return 'closed'
     case WischoicerRechargeStatus.CreditFailed:
+    case WischoicerUnifiedRechargeStatus.PaymentException:
       return 'credit_failed'
+    case WischoicerUnifiedRechargeStatus.Refunded:
+      return 'refunded'
     default:
+      // Refund-in-flight states (AWAITING_MANUAL_REFUND / REFUND_FENCING /
+      // REFUND_VERIFYING / REFUND_BLOCKED_REVIEW) are still moving — keep
+      // polling under the neutral phase instead of faking a terminal answer.
       return 'unknown'
   }
 }
@@ -100,7 +151,12 @@ export function getWischoicerRechargePhase(
 export function isWischoicerRechargeTerminal(
   phase: WischoicerRechargePhase
 ): boolean {
-  return phase === 'success' || phase === 'closed' || phase === 'credit_failed'
+  return (
+    phase === 'success' ||
+    phase === 'closed' ||
+    phase === 'credit_failed' ||
+    phase === 'refunded'
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +192,11 @@ export interface PersistedPendingRecharge {
   orderNo?: string
   /** Unix seconds — filled from the create-order response's expireTime. */
   expireTime?: number
+  /** #125: true when the intent was placed on the unified-checkout façade
+   * (`/api/wallet/unified-recharges`). Recovery/polling must use the matching
+   * channel — a unified order is invisible to the legacy façade until billing's
+   * two-table adapter is enabled. Absent = legacy. */
+  unified?: boolean
 }
 
 /** Mint a fresh idempotency key (1–64 chars, the server's limit). One per order
@@ -202,6 +263,9 @@ export function readPendingRecharge(): PersistedPendingRecharge | null {
       if (typeof parsed.expireTime === 'number') {
         out.expireTime = parsed.expireTime
       }
+      if (parsed.unified === true) {
+        out.unified = true
+      }
       return out
     }
   } catch {
@@ -230,6 +294,9 @@ export function writePendingRecharge(order: PersistedPendingRecharge): void {
     }
     if (typeof order.expireTime === 'number') {
       payload.expireTime = order.expireTime
+    }
+    if (order.unified === true) {
+      payload.unified = true
     }
     ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(payload))
   } catch {
@@ -501,4 +568,81 @@ export function rechargeSavingsCents(
   order: WischoicerWalletRechargeView
 ): number {
   return Math.max(0, order.amountCents - authoritativePayAmountCents(order))
+}
+
+// ---------------------------------------------------------------------------
+// Payment attempt result (#125) — the unified checkout fetches its QR code via
+// POST /api/wallet/unified-recharges/:orderNo/payment-attempts (first code and
+// re-code share the §E.4 switch entry; each call may advance a real switch).
+// ---------------------------------------------------------------------------
+
+/** Discriminated outcome of a payment-attempt call. `switching` carries the
+ * server's own backoff (seconds) so retries stay throttled honestly. */
+export type WischoicerPaymentAttemptResult =
+  | {
+      kind: 'code'
+      codeUrl: string
+      attemptSeq?: number
+      expireTime?: number
+      payAmountCents?: number
+    }
+  | { kind: 'alreadyPaid'; status?: string }
+  | { kind: 'switching'; retryAfterSeconds: number }
+  | { kind: 'expired' }
+  | { kind: 'notPayable' }
+  | { kind: 'notFound' }
+  | { kind: 'error' }
+
+/** Project an HTTP response down to the discriminated attempt outcome. Only
+ * fields the browser may render survive; internal codes other than the four
+ * documented switch-protocol codes never surface as anything but a generic
+ * error. */
+export function parseWischoicerPaymentAttempt(
+  status: number,
+  payload: unknown
+): WischoicerPaymentAttemptResult {
+  const o = (payload ?? {}) as Record<string, unknown>
+  const code = typeof o.code === 'string' ? o.code : ''
+  if (status === 201) {
+    if (typeof o.codeUrl === 'string' && o.codeUrl.length > 0) {
+      const out: WischoicerPaymentAttemptResult & { kind: 'code' } = {
+        kind: 'code',
+        codeUrl: o.codeUrl,
+      }
+      if (typeof o.attemptSeq === 'number' && Number.isFinite(o.attemptSeq)) {
+        out.attemptSeq = o.attemptSeq
+      }
+      if (typeof o.expireTime === 'number' && Number.isFinite(o.expireTime)) {
+        out.expireTime = o.expireTime
+      }
+      if (
+        typeof o.payAmountCents === 'number' &&
+        Number.isFinite(o.payAmountCents)
+      ) {
+        out.payAmountCents = o.payAmountCents
+      }
+      return out
+    }
+    // A 201 without a code is an unknown outcome — never render an empty QR.
+    return { kind: 'error' }
+  }
+  if (status === 200 && o.orderAlreadyPaid === true) {
+    return {
+      kind: 'alreadyPaid',
+      status: typeof o.status === 'string' ? o.status : undefined,
+    }
+  }
+  if (status === 409) {
+    if (code === 'ATTEMPT_SWITCH_IN_PROGRESS') {
+      const retryAfter =
+        typeof o.retryAfter === 'number' && Number.isFinite(o.retryAfter)
+          ? o.retryAfter
+          : 0
+      return { kind: 'switching', retryAfterSeconds: Math.max(0, retryAfter) }
+    }
+    if (code === 'ORDER_EXPIRED') return { kind: 'expired' }
+    if (code === 'PAY_ORDER_NOT_PAYABLE') return { kind: 'notPayable' }
+  }
+  if (status === 404) return { kind: 'notFound' }
+  return { kind: 'error' }
 }

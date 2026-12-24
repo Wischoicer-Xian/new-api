@@ -35,6 +35,7 @@ import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 
 import {
   formatCountdown,
+  type WischoicerPaymentAttemptResult,
   type WischoicerRechargePhase,
   type WischoicerWalletRechargeView,
 } from '../../lib/wischoicer-recharge'
@@ -51,6 +52,12 @@ interface WischoicerRechargeQrDialogProps {
   remainingSeconds: number
   expired: boolean
   onReset: () => void
+  /** #125: fetch/re-fetch the QR code for a unified order (first code or
+   * re-code). Absent for legacy orders, which always carry a code already. */
+  onFetchCode?: (
+    orderNo: string
+  ) => Promise<WischoicerPaymentAttemptResult>
+  fetchingCode?: boolean
 }
 
 export function WischoicerRechargeQrDialog(
@@ -64,6 +71,13 @@ export function WischoicerRechargeQrDialog(
   const awaitingPayment =
     props.phase === 'pending_payment' || props.phase === 'unknown'
   const showQr = awaitingPayment && !!props.order?.codeUrl && !props.expired
+  // A unified order whose code could not be fetched (switch in progress,
+  // failure): offer an explicit retry instead of an indefinite spinner.
+  const needsCodeFetch =
+    awaitingPayment &&
+    !props.order?.codeUrl &&
+    !props.expired &&
+    !!props.onFetchCode
   const amountLines = props.order
     ? getWischoicerRechargeAmountLines(props.order)
     : null
@@ -98,6 +112,31 @@ export function WischoicerRechargeQrDialog(
           <div className='text-muted-foreground mt-1 text-xs'>
             {t('The payment window has closed. Start a new recharge.')}
           </div>
+        </div>
+      )
+    }
+    if (needsCodeFetch) {
+      return (
+        <div className='flex flex-col items-center gap-3 py-4'>
+          {props.fetchingCode ? (
+            <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
+          ) : null}
+          <div className='text-muted-foreground text-sm'>
+            {t('The QR code is not ready yet. Fetch it to continue.')}
+          </div>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={props.fetchingCode}
+            onClick={() => {
+              if (orderNo && props.onFetchCode) {
+                void props.onFetchCode(orderNo)
+              }
+            }}
+          >
+            <RefreshCw className='h-4 w-4' />
+            {t('Get QR code')}
+          </Button>
         </div>
       )
     }

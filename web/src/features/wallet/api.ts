@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import axios, { type AxiosResponse } from 'axios'
+
 import { api } from '@/lib/api'
 
 import type {
@@ -341,4 +343,96 @@ export async function isWischoicerRechargeAvailable(): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+// ============================================================================
+// Wischoicer unified checkout (#125) — `/api/wallet/unified-recharges*`.
+//
+// The unified façade speaks the flat WAC protocol (no success/data envelope),
+// and the hook must distinguish HTTP 404 (façade unmounted → fall back to the
+// legacy six-tier chain) from business errors. So these calls resolve BOTH
+// success and failure into a plain {status, body} result instead of throwing.
+// ============================================================================
+
+/** A resolved (never-thrown) unified-façade response. */
+export interface WischoicerUnifiedCall {
+  status: number
+  body: Record<string, unknown> | undefined
+}
+
+/** Resolve an axios call into a plain {status, body}: 2xx keeps the parsed
+ * body, any HTTP error resolves with its status + error body (the flat WAC
+ * {code, message[, retryAfter]}), and only a non-HTTP failure rejects. */
+async function callWischoicerUnified(
+  request: () => Promise<AxiosResponse>
+): Promise<WischoicerUnifiedCall> {
+  try {
+    const res = await request()
+    return {
+      status: res.status,
+      body: (res.data ?? {}) as Record<string, unknown>,
+    }
+  } catch (error) {
+    if (axios.isAxiosError(error)) {
+      return {
+        status: error.response?.status ?? 0,
+        body: error.response?.data as Record<string, unknown> | undefined,
+      }
+    }
+    throw error
+  }
+}
+
+/**
+ * Create (or idempotently re-fetch) a unified-checkout recharge order. 201 =
+ * order resource object; 404 = façade unmounted (caller falls back to legacy).
+ */
+export async function createWischoicerUnifiedRecharge(
+  request: WischoicerCreateRechargeRequest
+): Promise<WischoicerUnifiedCall> {
+  return callWischoicerUnified(() =>
+    api.post('/api/wallet/unified-recharges', request, {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    } as Record<string, unknown>)
+  )
+}
+
+/**
+ * Get a unified-checkout order by orderNo (ownership enforced server-side).
+ */
+export async function getWischoicerUnifiedRecharge(
+  orderNo: string
+): Promise<WischoicerUnifiedCall> {
+  return callWischoicerUnified(() =>
+    api.get(
+      `/api/wallet/unified-recharges/${encodeURIComponent(orderNo)}`,
+      {
+        skipBusinessError: true,
+        skipErrorHandler: true,
+        disableDuplicate: true,
+      } as Record<string, unknown>
+    )
+  )
+}
+
+/**
+ * First code / re-code entry (§E.4): POST …/payment-attempts. 201 = new QR
+ * code; 200 = order already paid; 409 = switch-in-progress / expired /
+ * not-payable (body carries the protocol code + retryAfter).
+ */
+export async function createWischoicerUnifiedPaymentAttempt(
+  orderNo: string
+): Promise<WischoicerUnifiedCall> {
+  return callWischoicerUnified(() =>
+    api.post(
+      `/api/wallet/unified-recharges/${encodeURIComponent(orderNo)}/payment-attempts`,
+      {},
+      {
+        skipBusinessError: true,
+        skipErrorHandler: true,
+        disableDuplicate: true,
+      } as Record<string, unknown>
+    )
+  )
 }
