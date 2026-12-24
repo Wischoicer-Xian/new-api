@@ -1,0 +1,26 @@
+id: no-hardcoded-internal-service-token
+language: Go
+severity: error
+message: >-
+  Cross-repo service tokens must come from env/config, never a hardcoded string.
+  Use os.Getenv(<TOKEN_ENV>) or config.Load(), not a string literal.
+files:
+  - "**/*.go"
+  - "!**/*_test.go"
+  - "!rules/**"
+rule:
+  any:
+    - pattern: $ENV = $VAL
+      constraints:
+        ENV:
+          regex: "^(?i).*(SERVICE_TOKEN|INTERNAL_TOKEN|SECRET_TOKEN|ServiceToken|InternalToken|SecretToken)$"
+          not:
+            regex: "(?i)(_ENV|_HEADER|HEADER|ENV)$"
+        VAL:
+          regex: "^\"[A-Za-z0-9_./+=~-]{12,}\"$"
+    - pattern: os.Setenv($NAME, $VAL)
+      constraints:
+        NAME:
+          regex: "^\"(?i).*(SERVICE_TOKEN|INTERNAL_TOKEN|SECRET_TOKEN).*\"$"
+        VAL:
+          regex: "^\"[A-Za-z0-9_./+=~-]{12,}\"$"
