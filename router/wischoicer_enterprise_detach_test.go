@@ -82,6 +82,7 @@ func TestEnterpriseDetachPersonalCredentials(t *testing.T) {
 	assert.Empty(t, updated.Email)
 	assert.Empty(t, updated.GitHubId)
 	assert.Nil(t, updated.AccessToken)
+	assert.Equal(t, "ent_"+cloudID, updated.Username, "企业托管户应改名为 ent_<org_id> 腾出自然人用户名")
 	assert.True(t, common.ValidatePasswordAndHash(password, updated.Password))
 	assert.Equal(t, 123456, updated.Quota)
 	assert.Equal(t, 789, updated.UsedQuota)
