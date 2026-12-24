@@ -78,6 +78,13 @@ export function getWischoicerPhaseStatus(
           'Payment was received but crediting failed. Please contact support.'
         ),
       }
+    case 'refunded':
+      // Unified checkout only (#125): the payment was sent back to WeChat.
+      return {
+        label: t('Recharge refunded'),
+        variant: 'neutral',
+        hint: t('This payment has been refunded to your WeChat account.'),
+      }
     default:
       return {
         label: t('Processing'),

@@ -98,6 +98,10 @@ type BillingRechargeError struct {
 	Code       string
 	Message    string
 	Retryable  bool
+	// RetryAfterSeconds 是 billing 明确给出的建议退避秒数（#125 换码 409
+	// ATTEMPT_SWITCH_IN_PROGRESS 的 retryAfter 字段，镜像真实调度退避）。
+	// 仅新链路取码路径填充；legacy 解析路径不读此字段，保持零影响。
+	RetryAfterSeconds int64
 }
 
 func (e *BillingRechargeError) Error() string {

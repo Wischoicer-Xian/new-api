@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { Check, Copy, Loader2, RefreshCw } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
@@ -35,6 +35,7 @@ import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 
 import {
   formatCountdown,
+  type WischoicerPaymentAttemptResult,
   type WischoicerRechargePhase,
   type WischoicerWalletRechargeView,
 } from '../../lib/wischoicer-recharge'
@@ -51,6 +52,19 @@ interface WischoicerRechargeQrDialogProps {
   remainingSeconds: number
   expired: boolean
   onReset: () => void
+  /** #125: fetch/re-fetch the QR code for a unified order (first code or
+   * re-code). Absent for legacy orders, which always carry a code already. */
+  onFetchCode?: (
+    orderNo: string
+  ) => Promise<WischoicerPaymentAttemptResult>
+  fetchingCode?: boolean
+  /** #125 R1 (m2): the hook-level error from the LAST automatic fetch (e.g.
+   * the create-time first attempt). The dialog prefers an explicit manual
+   * attempt outcome, then this, then the neutral prompt. */
+  fetchError?: string | null
+  /** #125 R1 (m2): the hook's latest automatic outcome (first fetch), so the
+   * precise copy and the switching backoff apply without a manual click. */
+  attemptResult?: WischoicerPaymentAttemptResult | null
 }
 
 export function WischoicerRechargeQrDialog(
@@ -58,22 +72,100 @@ export function WischoicerRechargeQrDialog(
 ) {
   const { t } = useTranslation()
   const { copyToClipboard, copiedText } = useCopyToClipboard({ notify: false })
+  // #125 R1 (m2/I-2): the latest payment-attempt outcome is rendered, not
+  // discarded — every protocol answer gets its own precise copy, and a
+  // switch-in-progress starts the server-provided backoff countdown on the
+  // button instead of allowing an immediate hammer. A manual click overrides
+  // the hook's automatic outcome until the next result lands.
+  const [manualAttempt, setManualAttempt] =
+    useState<WischoicerPaymentAttemptResult | null>(null)
+  const [retryIn, setRetryIn] = useState(0)
+  const lastAttempt = manualAttempt ?? props.attemptResult ?? null
+
+  // A different order (or a fresh code landing) drops the manual override.
+  // React's official "adjust state during render" reset — no effect needed.
+  const orderNo = props.order?.orderNo ?? ''
+  const codeUrl = props.order?.codeUrl
+  const chainKey = `${orderNo}|${codeUrl ?? ''}`
+  const [seenChainKey, setSeenChainKey] = useState(chainKey)
+  if (seenChainKey !== chainKey) {
+    setSeenChainKey(chainKey)
+    setManualAttempt(null)
+  }
+
+  // Server-provided backoff for ATTEMPT_SWITCH_IN_PROGRESS: EVERY new outcome
+  // (object identity — automatic or manual) re-arms the countdown, so a second
+  // switching answer after the first backoff expired disables the button again
+  // with the fresh retryAfter. The countdown value itself is derived at render
+  // time; only the ticking interval lives in an effect. Never persisted.
+  const [seenAttempt, setSeenAttempt] =
+    useState<WischoicerPaymentAttemptResult | null>(null)
+  if (seenAttempt !== lastAttempt) {
+    setSeenAttempt(lastAttempt)
+    setRetryIn(
+      lastAttempt?.kind === 'switching' && lastAttempt.retryAfterSeconds > 0
+        ? lastAttempt.retryAfterSeconds
+        : 0
+    )
+  }
+
+  // Backoff countdown ticker: only the interval lives in an effect; the value
+  // itself is derived at render time from the latest outcome. It lives with
+  // the dialog, never persisted.
+  useEffect(() => {
+    if (retryIn <= 0) return
+    const timer = setInterval(() => {
+      setRetryIn((n) => (n <= 1 ? 0 : n - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [retryIn])
 
   const status = getWischoicerPhaseStatus(props.phase, t)
-  const orderNo = props.order?.orderNo ?? ''
-  const awaitingPayment =
-    props.phase === 'pending_payment' || props.phase === 'unknown'
-  const showQr = awaitingPayment && !!props.order?.codeUrl && !props.expired
+  // #125 R1 (m8): only a genuinely pending_payment order counts as "waiting
+  // for the QR window". The refund-in-flight family lands on `unknown` — an expired
+  // countdown there must NOT show "QR expired, start a new recharge".
+  const pendingWindow = props.phase === 'pending_payment'
+  const showQr = pendingWindow && !!codeUrl && !props.expired
+  // A unified order whose code could not be fetched (switch in progress,
+  // failure): offer an explicit retry instead of an indefinite spinner.
+  const needsCodeFetch =
+    pendingWindow && !codeUrl && !props.expired && !!props.onFetchCode
   const amountLines = props.order
     ? getWischoicerRechargeAmountLines(props.order)
     : null
 
+  const handleFetchClick = () => {
+    if (!orderNo || !props.onFetchCode) return
+    const resultPromise = props.onFetchCode(orderNo)
+    void resultPromise.then((result) => {
+      setManualAttempt(result)
+    })
+  }
+
+  const attemptMessage = (): string | null => {
+    if (!lastAttempt) return props.fetchError ?? null
+    switch (lastAttempt.kind) {
+      case 'switching':
+        return t('Switching QR code, please retry shortly')
+      case 'expired':
+        return t('Order expired, please start a new recharge')
+      case 'notPayable':
+        return t('This order cannot be paid right now. Please contact support.')
+      case 'notFound':
+        return t('Order not found')
+      case 'alreadyPaid':
+        return null // the phase area already shows the paid state
+      default:
+        return t('Failed to load the QR code, please retry')
+    }
+  }
+
   const renderStatusBody = (): ReactNode => {
-    if (showQr && props.order?.codeUrl) {
+    if (showQr && codeUrl) {
       return (
         <>
           <div className='rounded-xl border bg-white p-3'>
-            <QRCodeSVG value={props.order.codeUrl} size={200} />
+            <QRCodeSVG value={codeUrl} size={200} />
           </div>
           <div className='text-center'>
             <div className='text-muted-foreground text-xs'>
@@ -89,7 +181,7 @@ export function WischoicerRechargeQrDialog(
         </>
       )
     }
-    if (props.expired && awaitingPayment) {
+    if (props.expired && pendingWindow) {
       return (
         <div className='text-center'>
           <div className='text-foreground text-sm font-medium'>
@@ -98,6 +190,33 @@ export function WischoicerRechargeQrDialog(
           <div className='text-muted-foreground mt-1 text-xs'>
             {t('The payment window has closed. Start a new recharge.')}
           </div>
+        </div>
+      )
+    }
+    if (needsCodeFetch) {
+      const message = attemptMessage()
+      return (
+        <div className='flex flex-col items-center gap-3 py-4'>
+          {props.fetchingCode ? (
+            <Loader2 className='text-muted-foreground h-8 w-8 animate-spin' />
+          ) : null}
+          <div className='text-muted-foreground text-sm'>
+            {message ?? t('The QR code is not ready yet. Fetch it to continue.')}
+          </div>
+          {lastAttempt?.kind === 'switching' && retryIn > 0 ? (
+            <div className='text-muted-foreground text-xs tabular-nums'>
+              {t('Retrying in {{seconds}}s', { seconds: retryIn })}
+            </div>
+          ) : null}
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={props.fetchingCode || retryIn > 0}
+            onClick={handleFetchClick}
+          >
+            <RefreshCw className='h-4 w-4' />
+            {t('Get QR code')}
+          </Button>
         </div>
       )
     }

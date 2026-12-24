@@ -137,10 +137,17 @@ func SetApiRouter(router *gin.Engine) {
 		// （Token A + 基址齐备）且新链路开关显式开启时挂载（默认关闭时本块整体
 		// 不存在，旧六档链路行为逐字节不变）。金额边界按任意整数元 1..100000 由
 		// 服务端权威校验（见 controller/wischoicer_wallet.go），浏览器 body 无任何
-		// 切换链路或绕过门禁的字段。
+		// 切换链路或绕过门禁的字段。#125 补齐查单轮询与首取码/换码代理：新链路
+		// 建单响应不含 codeUrl，二维码经 payment-attempts 唯一入口获取，归属由
+		// façade 先校验（billing 内部链只锚 Token product）。
 		if common.WischoicerWalletRechargeEnabled && common.WischoicerUnifiedRechargeEnabled {
 			unifiedWalletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			unifiedWalletRoute.POST("/unified-recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletUnifiedRecharge)
+			unifiedWalletRoute.GET("/unified-recharges/:orderNo", controller.GetWischoicerWalletUnifiedRecharge)
+			// #125 R1（m1）：取码是资金敏感动作且一次充值会多次调用（首码 + 显式
+			// 重试），与登录共用的按 IP CriticalRateLimit 桶会被同一出口 IP 的取码
+			// 重试挤占；改为按用户 ID 的独立 scope 桶（UserAuth 之后的按用户限流）。
+			unifiedWalletRoute.POST("/unified-recharges/:orderNo/payment-attempts", middleware.UserCriticalRateLimit("unified-recharge"), controller.CreateWischoicerUnifiedPaymentAttempt)
 		}
 
 		userRoute := apiRouter.Group("/user")

@@ -1179,16 +1179,40 @@ func TestWalletList_MixedLinksProjectCreateTimeNoSourceNoCrossQR(t *testing.T) {
 
 // mockUnifiedBillingClient 记录新链路 façade 下发的请求，返回预设订单/错误。
 type mockUnifiedBillingClient struct {
-	lastCreateReq *service.BillingUnifiedCreateOrderRequest
-	lastSkuCalls  int
-	order         *service.BillingUnifiedOrder
-	skus          *service.BillingUnifiedSkuPage
-	err           error
+	lastCreateReq  *service.BillingUnifiedCreateOrderRequest
+	lastSkuCalls   int
+	lastDetailReq  string
+	lastAttemptReq string
+	detail         *service.BillingUnifiedOrderDetail
+	attempt        *service.BillingUnifiedPaymentAttempt
+	attemptCalls   int
+	order          *service.BillingUnifiedOrder
+	skus           *service.BillingUnifiedSkuPage
+	err            error
+	detailErr      error
+	attemptErr     error
 }
 
 func (m *mockUnifiedBillingClient) CreateUnifiedOrder(ctx context.Context, req service.BillingUnifiedCreateOrderRequest) (*service.BillingUnifiedOrder, error) {
 	m.lastCreateReq = &req
 	return m.order, m.err
+}
+
+func (m *mockUnifiedBillingClient) GetUnifiedOrder(ctx context.Context, orderNo string) (*service.BillingUnifiedOrderDetail, error) {
+	m.lastDetailReq = orderNo
+	if m.detailErr != nil {
+		return nil, m.detailErr
+	}
+	return m.detail, nil
+}
+
+func (m *mockUnifiedBillingClient) CreateUnifiedPaymentAttempt(ctx context.Context, orderNo string) (*service.BillingUnifiedPaymentAttempt, error) {
+	m.lastAttemptReq = orderNo
+	m.attemptCalls++
+	if m.attemptErr != nil {
+		return nil, m.attemptErr
+	}
+	return m.attempt, nil
 }
 
 func (m *mockUnifiedBillingClient) ListUnifiedSkus(ctx context.Context) (*service.BillingUnifiedSkuPage, error) {
@@ -1757,4 +1781,324 @@ func TestWalletUnifiedCreate_CrossRepoBillingCreateContract(t *testing.T) {
 	assert.JSONEq(t,
 		`{"skuId":"sku-quota-topup","quantity":230,"sourceOrderId":"crid-contract","clientRequestId":"crid-contract","owner":{"type":"USER","id":"7777777777777777"},"operatorUserId":"7777777777777777"}`,
 		string(gotBody), "captured wire body must match the billing PR #26 contract exactly")
+}
+
+// ---------------------------------------------------------------------------
+// #125 统一收银台查单（GET）与首取码/换码（POST payment-attempts）
+// ---------------------------------------------------------------------------
+
+const testUnifiedNaturalPersonID = "7777777777777777" // 用户 42 经身份夹具解析的自然人 ID
+
+func callUnifiedGet(t *testing.T, userID int, orderNo string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("id", userID)
+	c.Request = httptest.NewRequest("GET", "/api/wallet/unified-recharges/"+orderNo, nil)
+	c.Params = gin.Params{{Key: "orderNo", Value: orderNo}}
+	GetWischoicerWalletUnifiedRecharge(c)
+	return w
+}
+
+func callUnifiedAttempt(t *testing.T, userID int, orderNo string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set("id", userID)
+	c.Request = httptest.NewRequest("POST", "/api/wallet/unified-recharges/"+orderNo+"/payment-attempts", nil)
+	c.Params = gin.Params{{Key: "orderNo", Value: orderNo}}
+	CreateWischoicerUnifiedPaymentAttempt(c)
+	return w
+}
+
+// testUnifiedOrderDetail 的 AggregateStatus 用非首枚举值（#125 R1 G11：与常量
+// 相同的夹具值会让「投影写死 PENDING_PAY」的变异存活）。
+func testUnifiedOrderDetail(ownerID string) *service.BillingUnifiedOrderDetail {
+	return &service.BillingUnifiedOrderDetail{
+		OrderNo:         "2A7B9C00000000000000",
+		OwnerID:         ownerID,
+		OwnerType:       "USER",
+		Currency:        "CNY",
+		AmountCents:     23000,
+		PayAmountCents:  23000,
+		AggregateStatus: "PAYMENT_SUCCESS_FULFILLING",
+		ExpireTime:      "2026-12-23T05:00:00Z",
+		CreatedAt:       "2026-12-23T04:30:00Z",
+	}
+}
+
+// 查单投影：owner 本人 200，拿到冻结安全字段（status=aggregateStatus、时间 Unix
+// 秒、人民币分）；ownerId/ownerType 等服务端归属字段绝不出境；clientRequestId
+// 形状稳定（billing canonical 查单契约无此字段，恒空串）。
+func TestWalletUnifiedGet_ProjectsSafeFieldsForOwner(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID)}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedGet(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	assert.Equal(t, "2A7B9C00000000000000", mock.lastDetailReq, "façade must query the path orderNo")
+	var body map[string]any
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "2A7B9C00000000000000", body["orderNo"])
+	assert.Equal(t, "PAYMENT_SUCCESS_FULFILLING", body["status"], "status must project aggregateStatus")
+	assert.Equal(t, "CNY", body["currency"])
+	assert.Equal(t, float64(23000), body["amountCents"])
+	assert.Equal(t, float64(23000), body["payAmountCents"])
+	assert.Equal(t, float64(1798002000), body["expireTime"], "RFC 3339 must be converted to Unix seconds")
+	assert.Equal(t, float64(1798000200), body["createTime"])
+	assert.Equal(t, "", body["clientRequestId"], "canonical detail has no clientRequestId; shape stays stable")
+	assert.NotContains(t, w.Body.String(), "ownerId", "server-side ownership field must never reach the browser")
+	assert.NotContains(t, w.Body.String(), `"success"`, "flat WAC response, no legacy envelope")
+}
+
+// 归属防越权（资金安全面）：A 查/取 B 的单与「订单不存在」同形 404（防枚举），
+// 服务端留 SysError 审计；且绝不进入取码调用。
+func TestWalletUnifiedGet_ForeignOwnerIs404NotLeakingExistence(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{detail: testUnifiedOrderDetail("9999999999999999")}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedGet(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 404, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"code":"NOT_FOUND"`)
+
+	w = callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 404, w.Code, "foreign-owner order must be blocked before any code switch")
+	assert.Equal(t, 0, mock.attemptCalls, "code switch must never be reached for a foreign order")
+}
+
+// billing 侧 404（订单真不存在 / 产品边界过滤）按 404 NOT_FOUND 透出。
+func TestWalletUnifiedGet_BillingNotFoundPropagates(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{detailErr: &service.BillingRechargeError{HTTPStatus: 404, Code: service.BillingErrOrderNotFound}}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedGet(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 404, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"code":"NOT_FOUND"`)
+}
+
+// 身份映射缺失（无绑定用户）fail-closed 409，与建单同口径。
+func TestWalletUnifiedGet_IdentityMissingIs409(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID)}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedGet(t, 44, "2A7B9C00000000000000")
+	require.Equal(t, 409, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"code":"WALLET_MAPPING_NOT_FOUND"`)
+	assert.Empty(t, mock.lastDetailReq, "identity gate must come before any billing call")
+}
+
+// 双闸关闭：查单/取码 handler 纵深守卫 404，下游零调用（与建单同构）。
+func TestWalletUnifiedGetAndAttempt_GatesClosedFailClosed(t *testing.T) {
+	mock := &mockUnifiedBillingClient{detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID)}
+	injectMockUnifiedBillingClient(t, mock)
+
+	wGet := callUnifiedGet(t, 42, "2A7B9C00000000000000")
+	assert.Equal(t, 404, wGet.Code)
+	wAttempt := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+	assert.Equal(t, 404, wAttempt.Code)
+	assert.Empty(t, mock.lastDetailReq)
+	assert.Equal(t, 0, mock.attemptCalls)
+}
+
+// 路径参数形态：空 / 超长 orderNo 一律 400，绝不触达下游。
+func TestWalletUnifiedGet_MalformedOrderNoIs400(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID)}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedGet(t, 42, strings.Repeat("A", 65))
+	require.Equal(t, 400, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"code":"INVALID_ARGUMENT"`)
+	assert.Empty(t, mock.lastDetailReq)
+}
+
+// 首取码：201 新码投影 codeUrl/attemptSeq/payAmountCents 与 Unix 秒 expireTime；
+// 归属校验先于取码（查单 → 比对 → 换码的调用顺序）。
+func TestWalletUnifiedAttempt_CodeIssued201(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{
+		detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+		attempt: &service.BillingUnifiedPaymentAttempt{
+			OrderNo:        "2A7B9C00000000000000",
+			AttemptSeq:     1,
+			CodeURL:        "weixin://wxpay/bizpayurl?pr=abc123",
+			PayAmountCents: 23000,
+			ExpireTime:     "2026-12-23T05:00:00Z",
+		},
+	}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 201, w.Code, w.Body.String())
+	assert.Equal(t, "2A7B9C00000000000000", mock.lastDetailReq, "ownership check must run before the switch")
+	assert.Equal(t, "2A7B9C00000000000000", mock.lastAttemptReq)
+	assert.Equal(t, 1, mock.attemptCalls)
+
+	var body map[string]any
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "weixin://wxpay/bizpayurl?pr=abc123", body["codeUrl"])
+	assert.Equal(t, float64(1), body["attemptSeq"])
+	assert.Equal(t, float64(23000), body["payAmountCents"])
+	assert.Equal(t, float64(1798002000), body["expireTime"])
+	assert.NotContains(t, w.Body.String(), "outTradeNo", "merchant number must never be echoed")
+	assert.NotContains(t, w.Body.String(), "ownerId")
+}
+
+// 已付单：200 orderAlreadyPaid + aggregateStatus 投影，无新码字段。
+func TestWalletUnifiedAttempt_AlreadyPaid200(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{
+		detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+		attempt: &service.BillingUnifiedPaymentAttempt{
+			OrderAlreadyPaid: true,
+			OrderNo:          "2A7B9C00000000000000",
+			PaymentStatus:    "PAID",
+			AggregateStatus:  "PAYMENT_SUCCESS_FULFILLING",
+			PayAmountCents:   23000,
+			ExpireTime:       "2026-12-23T05:00:00Z",
+		},
+	}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	var body map[string]any
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, true, body["orderAlreadyPaid"])
+	assert.Equal(t, "PAYMENT_SUCCESS_FULFILLING", body["status"])
+	assert.NotContains(t, w.Body.String(), "codeUrl", "paid orders must not carry a QR code")
+	assert.NotContains(t, w.Body.String(), "attemptSeq")
+}
+
+// 409 ATTEMPT_SWITCH_IN_PROGRESS：对客 409 且 retryAfter 镜像 billing 建议退避
+// （真实调度值透传，非硬编码）。
+func TestWalletUnifiedAttempt_SwitchInProgress409CarriesRetryAfter(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{
+		detail:     testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+		attemptErr: &service.BillingRechargeError{HTTPStatus: 409, Code: service.BillingErrAttemptSwitchInProgress, RetryAfterSeconds: 3},
+	}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 409, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"code":"ATTEMPT_SWITCH_IN_PROGRESS"`)
+	assert.Contains(t, w.Body.String(), `"retryAfter":3`)
+}
+
+// 409 ORDER_EXPIRED / PAY_ORDER_NOT_PAYABLE：终态业务语义逐码透出。
+func TestWalletUnifiedAttempt_Terminal409Codes(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	for name, tc := range map[string]struct {
+		code    string
+		status  int
+		outCode string
+	}{
+		"expired":    {service.BillingErrOrderExpired, 409, "ORDER_EXPIRED"},
+		"notPayable": {service.BillingErrPayOrderNotPayable, 409, "PAY_ORDER_NOT_PAYABLE"},
+	} {
+		mock := &mockUnifiedBillingClient{
+			detail:     testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+			attemptErr: &service.BillingRechargeError{HTTPStatus: tc.status, Code: tc.code},
+		}
+		injectMockUnifiedBillingClient(t, mock)
+		w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+		require.Equal(t, tc.status, w.Code, name)
+		assert.Contains(t, w.Body.String(), `"code":"`+tc.outCode+`"`, name)
+	}
+}
+
+// 502 PREPAY_FAILED（微信预支付失败，同号可重试）对客归 503 可重试语义；
+// 部署错配码（PRODUCT_TOKEN_MISMATCH / ORDER_FORBIDDEN）fail-closed 503 绝不透传。
+// #125 R1（M-2/II-6）：输入对齐 billing 真实状态码——billing
+// payment_attempts.go 对 PRODUCT_TOKEN_MISMATCH / ORDER_FORBIDDEN 发 403、
+// 未知码随 5xx；fail-closed 503 的结论不变，但码表 fall-through 分支必须被
+// 真实输入执行到，而不是靠 Retryable 捷径。
+func TestWalletUnifiedAttempt_UpstreamAndMisconfigAre503(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	for name, tc := range map[string]struct {
+		status int
+		code   string
+	}{
+		"prepayFailed":  {http.StatusBadGateway, service.BillingErrPrepayFailed},
+		"tokenMismatch": {http.StatusForbidden, service.BillingErrProductTokenMismatch},
+		"forbidden":     {http.StatusForbidden, service.BillingErrOrderForbidden},
+		"unknown":       {http.StatusInternalServerError, "SOME_FUTURE_CODE"},
+	} {
+		mock := &mockUnifiedBillingClient{
+			detail:     testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+			attemptErr: &service.BillingRechargeError{HTTPStatus: tc.status, Code: tc.code},
+		}
+		injectMockUnifiedBillingClient(t, mock)
+		w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+		require.Equal(t, 503, w.Code, name+", body: "+w.Body.String())
+		assert.Contains(t, w.Body.String(), `"code":"SERVICE_UNAVAILABLE"`, name)
+		assert.NotContains(t, w.Body.String(), tc.code, name+" must not leak the billing wire code")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #125 R1 补钉：OwnerType 纵深守卫（II-2）、未登录守卫（G09/G10）、
+// 取码遇 billing 404（G19）
+// ---------------------------------------------------------------------------
+
+// ownerType != USER（纵深防御）：本 façade 只建 USER 单，非 USER 形态只可能
+// 是配置错配——与不存在同形 404，绝不开口子。
+func TestWalletUnifiedGetAndAttempt_NonUserOwnerIs404(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	for name, ownerType := range map[string]string{
+		"organization": "ORGANIZATION",
+		"empty":        "",
+	} {
+		detail := testUnifiedOrderDetail(testUnifiedNaturalPersonID)
+		detail.OwnerType = ownerType
+		mock := &mockUnifiedBillingClient{detail: detail}
+		injectMockUnifiedBillingClient(t, mock)
+
+		wGet := callUnifiedGet(t, 42, "2A7B9C00000000000000")
+		require.Equal(t, 404, wGet.Code, name+", body: "+wGet.Body.String())
+		assert.Contains(t, wGet.Body.String(), `"code":"NOT_FOUND"`, name)
+
+		wAttempt := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+		require.Equal(t, 404, wAttempt.Code, name)
+		assert.Equal(t, 0, mock.attemptCalls, name+" must never reach the switch")
+	}
+}
+
+// 未登录（UserAuth 缺失 / userID<=0）：查单与取码 handler 各自的纵深守卫 401，
+// 下游零调用（#125 R1 G09/G10）。
+func TestWalletUnifiedGetAndAttempt_UnauthenticatedIs401(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID)}
+	injectMockUnifiedBillingClient(t, mock)
+
+	wGet := callUnifiedGet(t, 0, "2A7B9C00000000000000")
+	assert.Equal(t, 401, wGet.Code, wGet.Body.String())
+	assert.Empty(t, mock.lastDetailReq)
+
+	wAttempt := callUnifiedAttempt(t, 0, "2A7B9C00000000000000")
+	assert.Equal(t, 401, wAttempt.Code, wAttempt.Body.String())
+	assert.Empty(t, mock.lastDetailReq)
+	assert.Equal(t, 0, mock.attemptCalls)
+}
+
+// 归属闸门已先行时取码再遇 billing 404（归属校验与取码之间的竞态删除/边界）：
+// 按 404 NOT_FOUND 回应（#125 R1 G19）。
+func TestWalletUnifiedAttempt_BillingNotFoundIs404(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	mock := &mockUnifiedBillingClient{
+		detail:     testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+		attemptErr: &service.BillingRechargeError{HTTPStatus: 404, Code: service.BillingErrOrderNotFound},
+	}
+	injectMockUnifiedBillingClient(t, mock)
+
+	w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+	require.Equal(t, 404, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"code":"NOT_FOUND"`)
 }

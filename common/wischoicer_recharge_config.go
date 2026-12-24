@@ -101,11 +101,13 @@ var (
 	// WischoicerCacheRetryInterval 是缓存删除后台扫描任务的执行间隔（秒）。
 	WischoicerCacheRetryInterval = 60
 
-	// WischoicerUnifiedRechargeEnabled 是「统一收银台新链路」放行开关（#123）：开启后
-	// 钱包 façade 才挂载 POST /api/wallet/unified-recharges，金额边界按任意整数元
-	// 1..100000（IsUnifiedRechargeQuantityAllowed）服务端权威校验，不经旧六档门禁。
-	// 默认 false：legacy 六档链路行为逐字节不变（#125 切流前保持回退能力）。开关只由
-	// 服务端环境变量控制，浏览器请求体里的任何标志都不能切换链路。
+	// WischoicerUnifiedRechargeEnabled 是「统一收银台新链路」放行开关（#123/#125）：
+	// 开启后钱包 façade 挂载建单/查单/取码三端点（POST /api/wallet/unified-recharges、
+	// GET /api/wallet/unified-recharges/:orderNo、POST /api/wallet/unified-recharges/:orderNo/payment-attempts），
+	// 金额边界按任意整数元 1..100000（IsUnifiedRechargeQuantityAllowed）服务端权威
+	// 校验，不经旧六档门禁。默认 false：legacy 六档链路行为不变（#125 切流前保持
+	// 回退能力；前端经会话级探测回落 legacy 姿态）。开关只由服务端环境变量控制，
+	// 浏览器请求体里的任何标志都不能切换链路。
 	WischoicerUnifiedRechargeEnabled = false
 
 	// WischoicerUnifiedRechargeSkuID 是新链路建单使用的 QUOTA_TOPUP SKU ID（billing

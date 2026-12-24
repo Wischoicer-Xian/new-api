@@ -28,15 +28,18 @@ import {
   WISCHOICER_RECHARGE_MAX_CENTS,
   WISCHOICER_RECHARGE_MIN_CENTS,
   WISCHOICER_RECHARGE_TIERS_CENTS,
+  WISCHOICER_UNIFIED_MAX_CENTS,
+  WISCHOICER_UNIFIED_MIN_CENTS,
   clearPendingRecharge,
   formatCentsAsYuan,
   formatCountdown,
   getCountdown,
   getWischoicerRechargePhase,
   isWischoicerRechargeTerminal,
-  isWischoicerRechargeTier,
+  isWischoicerUnifiedAmountCents,
   isIntentForUser,
   newClientRequestId,
+  parseWischoicerPaymentAttempt,
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
@@ -77,28 +80,49 @@ function installFakeLocalStorage() {
   ;(globalThis as { localStorage?: Storage }).localStorage = ls
 }
 
-describe('wischoicer recharge — tiers', () => {
-  it('exposes exactly the locked RMB tiers and no ¥1 test tier', () => {
+describe('wischoicer recharge — tiers (#125 six quick-pick shortcuts)', () => {
+  it('exposes exactly the six server tiers and no ¥1 test tier', () => {
     expect([...WISCHOICER_RECHARGE_TIERS_CENTS]).toEqual([
-      5000, 10000, 20000, 50000,
+      1000, 2000, 5000, 10000, 20000, 50000,
     ])
     expect(WISCHOICER_RECHARGE_TIERS_CENTS).not.toContain(100)
   })
 
-  it('min/max bounds match the tier edges', () => {
-    expect(WISCHOICER_RECHARGE_MIN_CENTS).toBe(5000)
+  it('quick-pick edges bound the tier range', () => {
+    expect(WISCHOICER_RECHARGE_MIN_CENTS).toBe(1000)
     expect(WISCHOICER_RECHARGE_MAX_CENTS).toBe(50000)
   })
 
-  it('accepts only the locked tiers and rejects tampered / test amounts', () => {
+  it('every tier value is also a valid unified whole-yuan amount', () => {
+    // The quick picks are a subset of the unified input domain: a tier button
+    // can pre-fill the unified input without tripping its validation.
     for (const cents of WISCHOICER_RECHARGE_TIERS_CENTS) {
-      expect(isWischoicerRechargeTier(cents)).toBe(true)
+      expect(isWischoicerUnifiedAmountCents(cents)).toBe(true)
     }
-    // ¥1 test amount (100) and arbitrary amounts must be rejected client-side.
-    expect(isWischoicerRechargeTier(100)).toBe(false)
-    expect(isWischoicerRechargeTier(3000)).toBe(false)
-    expect(isWischoicerRechargeTier(0)).toBe(false)
-    expect(isWischoicerRechargeTier(-5000)).toBe(false)
+  })
+})
+
+describe('wischoicer recharge — unified whole-yuan bounds (#125 Q14=A)', () => {
+  it('mirrors the server bounds 1..100000 yuan in cents', () => {
+    expect(WISCHOICER_UNIFIED_MIN_CENTS).toBe(100)
+    expect(WISCHOICER_UNIFIED_MAX_CENTS).toBe(10_000_000)
+  })
+
+  it('accepts any whole yuan inside 1..100000 including non-tier amounts', () => {
+    expect(isWischoicerUnifiedAmountCents(100)).toBe(true) // ¥1
+    expect(isWischoicerUnifiedAmountCents(1700)).toBe(true) // ¥17 — six tiers reject this
+    expect(isWischoicerUnifiedAmountCents(23000)).toBe(true) // ¥230 spec amount
+    expect(isWischoicerUnifiedAmountCents(10_000_000)).toBe(true) // ¥100000 upper bound
+  })
+
+  it('rejects zero, negatives, fractional yuan, non-integers and the upper bound +1', () => {
+    expect(isWischoicerUnifiedAmountCents(0)).toBe(false)
+    expect(isWischoicerUnifiedAmountCents(-100)).toBe(false)
+    expect(isWischoicerUnifiedAmountCents(1050)).toBe(false) // ¥10.5 fractional yuan
+    expect(isWischoicerUnifiedAmountCents(17.5)).toBe(false) // non-integer cents
+    expect(isWischoicerUnifiedAmountCents(10_000_100)).toBe(false) // ¥100001
+    expect(isWischoicerUnifiedAmountCents(Number.NaN)).toBe(false)
+    expect(isWischoicerUnifiedAmountCents(Number.POSITIVE_INFINITY)).toBe(false)
   })
 })
 
@@ -113,6 +137,35 @@ describe('wischoicer recharge — status state machine', () => {
     expect(getWischoicerRechargePhase('CREDIT_FAILED')).toBe('credit_failed')
   })
 
+  it('maps the unified aggregateStatus enum onto the same phases (#125)', () => {
+    // Pending pay: still awaiting the scan.
+    expect(getWischoicerRechargePhase('PENDING_PAY')).toBe('pending_payment')
+    // Fulfillment family: money received, crediting in progress.
+    expect(getWischoicerRechargePhase('PAYMENT_SUCCESS_FULFILLING')).toBe(
+      'crediting'
+    )
+    expect(getWischoicerRechargePhase('FULFILLING')).toBe('crediting')
+    expect(getWischoicerRechargePhase('FULFILLING_RETRYING')).toBe('crediting')
+    expect(getWischoicerRechargePhase('COMPLETED')).toBe('success')
+    expect(getWischoicerRechargePhase('CLOSED')).toBe('closed')
+    // Settlement anomaly is a user-facing failure.
+    expect(getWischoicerRechargePhase('PAYMENT_EXCEPTION')).toBe(
+      'credit_failed'
+    )
+  })
+
+  it('maps REFUNDED to its own terminal phase and refund-in-flight states to unknown', () => {
+    expect(getWischoicerRechargePhase('REFUNDED')).toBe('refunded')
+    for (const inFlight of [
+      'AWAITING_MANUAL_REFUND',
+      'REFUND_FENCING',
+      'REFUND_VERIFYING',
+      'REFUND_BLOCKED_REVIEW',
+    ]) {
+      expect(getWischoicerRechargePhase(inFlight)).toBe('unknown')
+    }
+  })
+
   it('collapses unknown / missing status to a neutral phase (not success)', () => {
     expect(getWischoicerRechargePhase('SOMETHING_NEW')).toBe('unknown')
     expect(getWischoicerRechargePhase(undefined)).toBe('unknown')
@@ -120,10 +173,11 @@ describe('wischoicer recharge — status state machine', () => {
     expect(getWischoicerRechargePhase('')).toBe('unknown')
   })
 
-  it('treats only success / closed / credit_failed as terminal', () => {
+  it('treats success / closed / credit_failed / refunded as terminal', () => {
     expect(isWischoicerRechargeTerminal('success')).toBe(true)
     expect(isWischoicerRechargeTerminal('closed')).toBe(true)
     expect(isWischoicerRechargeTerminal('credit_failed')).toBe(true)
+    expect(isWischoicerRechargeTerminal('refunded')).toBe(true)
     // Pending, crediting and unknown must keep polling.
     expect(isWischoicerRechargeTerminal('pending_payment')).toBe(false)
     expect(isWischoicerRechargeTerminal('crediting')).toBe(false)
@@ -147,9 +201,13 @@ describe('wischoicer recharge — RMB formatting', () => {
 })
 
 describe('wischoicer recharge — clientRequestId idempotency & recovery', () => {
-  beforeEach(installFakeLocalStorage)
+  beforeEach(() => {
+    installFakeLocalStorage()
+    globalThis.sessionStorage?.clear()
+  })
   afterEach(() => {
     clearPendingRecharge()
+    globalThis.sessionStorage?.clear()
   })
 
   it('mints a unique key per call within the 1–64 char server limit', () => {
@@ -533,5 +591,105 @@ describe('wischoicer recharge — authoritative payment & promotion config (#98)
     expect(toSafePromotion({ discountBasisPoints: 4999, active: true })).toBeNull()
     expect(toSafePromotion({ discountBasisPoints: 10001, active: true })).toBeNull()
     expect(toSafePromotion({ discountBasisPoints: Number.NaN })).toBeNull()
+  })
+})
+
+describe('wischoicer recharge — unified intent flag round-trip (#125)', () => {
+  beforeEach(() => {
+    installFakeLocalStorage()
+    globalThis.sessionStorage?.clear()
+  })
+  afterEach(() => {
+    clearPendingRecharge()
+    globalThis.sessionStorage?.clear()
+  })
+
+  it('persists and reads back the unified flag with the intent', () => {
+    writePendingRecharge({
+      clientRequestId: 'crid-unified',
+      amountCents: 23000,
+      uid: '42',
+      orderNo: '2A7B9C00000000000000',
+      expireTime: 1798002000,
+      unified: true,
+    })
+    const pending = readPendingRecharge()
+    expect(pending?.unified).toBe(true)
+    expect(pending?.orderNo).toBe('2A7B9C00000000000000')
+  })
+
+  it('leaves the flag absent for legacy intents', () => {
+    writePendingRecharge({ clientRequestId: 'crid-legacy', amountCents: 5000 })
+    const pending = readPendingRecharge()
+    expect(pending?.unified).toBeUndefined()
+  })
+})
+
+describe('wischoicer recharge — payment attempt protocol (#125)', () => {
+  it('parses a 201 new code with only the renderable fields', () => {
+    const result = parseWischoicerPaymentAttempt(201, {
+      orderNo: '2A7B9C00000000000000',
+      attemptSeq: 2,
+      codeUrl: 'weixin://wxpay/bizpayurl?pr=x',
+      payAmountCents: 23000,
+      expireTime: 1798002000,
+      outTradeNo: 'SHOULD_NOT_SURFACE',
+    })
+    expect(result).toEqual({
+      kind: 'code',
+      codeUrl: 'weixin://wxpay/bizpayurl?pr=x',
+      attemptSeq: 2,
+      expireTime: 1798002000,
+      payAmountCents: 23000,
+    })
+  })
+
+  it('treats a 201 without a codeUrl as an unknown outcome, never an empty QR', () => {
+    expect(parseWischoicerPaymentAttempt(201, { orderNo: 'X' })).toEqual({
+      kind: 'error',
+    })
+  })
+
+  it('parses the paid branch and the three documented 409 codes', () => {
+    expect(
+      parseWischoicerPaymentAttempt(200, {
+        orderAlreadyPaid: true,
+        orderNo: 'X',
+        status: 'PAYMENT_SUCCESS_FULFILLING',
+      })
+    ).toEqual({ kind: 'alreadyPaid', status: 'PAYMENT_SUCCESS_FULFILLING' })
+    expect(
+      parseWischoicerPaymentAttempt(409, {
+        code: 'ATTEMPT_SWITCH_IN_PROGRESS',
+        retryAfter: 3,
+      })
+    ).toEqual({ kind: 'switching', retryAfterSeconds: 3 })
+    expect(
+      parseWischoicerPaymentAttempt(409, { code: 'ORDER_EXPIRED' })
+    ).toEqual({ kind: 'expired' })
+    expect(
+      parseWischoicerPaymentAttempt(409, { code: 'PAY_ORDER_NOT_PAYABLE' })
+    ).toEqual({ kind: 'notPayable' })
+  })
+
+  it('maps 404 and unknown codes to non-leaking fallbacks', () => {
+    expect(parseWischoicerPaymentAttempt(404, { code: 'NOT_FOUND' })).toEqual({
+      kind: 'notFound',
+    })
+    expect(
+      parseWischoicerPaymentAttempt(503, {
+        code: 'SERVICE_UNAVAILABLE',
+        message: '充值服务暂不可用',
+      })
+    ).toEqual({ kind: 'error' })
+    expect(parseWischoicerPaymentAttempt(409, { code: 'FUTURE_CODE' })).toEqual(
+      { kind: 'error' }
+    )
+  })
+
+  it('defaults a missing retryAfter to zero without crashing', () => {
+    expect(
+      parseWischoicerPaymentAttempt(409, { code: 'ATTEMPT_SWITCH_IN_PROGRESS' })
+    ).toEqual({ kind: 'switching', retryAfterSeconds: 0 })
   })
 })

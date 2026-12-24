@@ -79,6 +79,43 @@ type BillingUnifiedOrder struct {
 	CreatedAt  string `json:"createdAt"`
 }
 
+// BillingUnifiedOrderDetail 是 GET /internal/billing/orders/{orderNo} 的安全子集
+// （对齐 billing #122 canonicalDetailResponse，#125 取码代理用）。OwnerID 只在
+// 服务端用于归属校验（ownerId == 当前用户自然人 ID，不匹配按 404 防枚举），
+// 绝不进入浏览器投影；creditAmount/baseQuotaTotal 等记账字段刻意不进 DTO，
+// billing 误返即被丢弃。
+type BillingUnifiedOrderDetail struct {
+	OrderNo         string `json:"orderNo"`
+	OwnerID         string `json:"ownerId"`
+	OwnerType       string `json:"ownerType"`
+	Currency        string `json:"currency"`
+	AmountCents     uint64 `json:"amountCents"`
+	PayAmountCents  uint64 `json:"payAmountCents"`
+	AggregateStatus string `json:"aggregateStatus"`
+	ExpireTime      string `json:"expireTime,omitempty"`
+	CreatedAt       string `json:"createdAt"`
+	PaidTime        string `json:"paidTime,omitempty"`
+}
+
+// BillingUnifiedPaymentAttempt 是 POST /internal/billing/orders/{orderNo}/
+// payment-attempts 的响应安全子集（对齐 billing #120 PaymentAttemptHandler，
+// §E.4 首取码与换码同一入口）。两种结果互斥：
+//   - 201 SwitchCodeIssued：{orderNo, attemptSeq, codeUrl, payAmountCents, expireTime}
+//   - 200 SwitchAlreadyPaid：{orderAlreadyPaid=true, orderNo, paymentStatus,
+//     aggregateStatus, payAmountCents, expireTime}——主单确实已权威收款，
+//     绝不签新码；outTradeNo 刻意不回显（billing 侧防商户号暴露），DTO 亦无此字段。
+type BillingUnifiedPaymentAttempt struct {
+	OrderAlreadyPaid bool   `json:"orderAlreadyPaid,omitempty"`
+	OrderNo          string `json:"orderNo"`
+	AttemptSeq       uint32 `json:"attemptSeq,omitempty"`
+	CodeURL          string `json:"codeUrl,omitempty"`
+	PaymentStatus    string `json:"paymentStatus,omitempty"`
+	AggregateStatus  string `json:"aggregateStatus,omitempty"`
+	PayAmountCents   uint64 `json:"payAmountCents,omitempty"`
+	// ExpireTime 是 billing RFC 3339 UTC 字符串；controller 换算 Unix 秒。
+	ExpireTime string `json:"expireTime,omitempty"`
+}
+
 // BillingUnifiedSku 是 SKU 字典条目安全子集（对齐 billing SkuCatalogDTO）。
 type BillingUnifiedSku struct {
 	SkuID          string          `json:"skuId"`
@@ -114,6 +151,13 @@ const (
 	BillingErrPriceVersionChanged      = "PRICE_VERSION_CHANGED"
 	BillingErrPriceHashMismatch        = "PRICE_HASH_MISMATCH"
 	BillingErrInternalError            = "INTERNAL_ERROR"
+	// #125 取码/换码路径的 billing 线码（对齐 internal/api/handler/
+	// payment_attempts.go writeError，billing @7778cec2）。
+	BillingErrAttemptSwitchInProgress = "ATTEMPT_SWITCH_IN_PROGRESS"
+	BillingErrOrderExpired            = "ORDER_EXPIRED"
+	BillingErrPayOrderNotPayable      = "PAY_ORDER_NOT_PAYABLE"
+	BillingErrPrepayFailed            = "PREPAY_FAILED"
+	BillingErrOrderForbidden          = "ORDER_FORBIDDEN"
 )
 
 const (
@@ -121,6 +165,10 @@ const (
 	// 内部接口路径（WAC 去 /v1：/internal/billing 直接挂子路径）。
 	billingUnifiedCreateOrderPath = "/internal/billing/orders"
 	billingUnifiedSkusPath        = "/internal/billing/skus"
+	// #125 取码/查单路径：首取码与换码同一入口（§E.4）；查单用于代理侧
+	// 用户归属校验（内部链自身只锚 Token product，不做用户校验）。
+	billingUnifiedOrderDetailPath    = "/internal/billing/orders/"
+	billingUnifiedOrderAttemptSuffix = "/payment-attempts"
 	// 字典条目数远小于 100，单页取全即可；billing 若收紧上限会在响应里分页。
 	billingUnifiedSkusPageSize = 100
 	billingUnifiedMaxKeyLen    = 64
@@ -134,6 +182,13 @@ const (
 type WischoicerUnifiedBillingClient interface {
 	CreateUnifiedOrder(ctx context.Context, req BillingUnifiedCreateOrderRequest) (*BillingUnifiedOrder, error)
 	ListUnifiedSkus(ctx context.Context) (*BillingUnifiedSkuPage, error)
+	// GetUnifiedOrder 读一笔新链路订单的安全子集（#125：代理侧用户归属校验
+	// 与前端轮询）。
+	GetUnifiedOrder(ctx context.Context, orderNo string) (*BillingUnifiedOrderDetail, error)
+	// CreateUnifiedPaymentAttempt 首取码/换码（§E.4 唯一入口）。结果未知
+	// （超时/5xx）时绝不自动重试：每次调用都可能推进真实换码（关旧码签新码），
+	// 重试决策交给调用方（前端显式动作），与建单的同幂等键自动重试刻意不同。
+	CreateUnifiedPaymentAttempt(ctx context.Context, orderNo string) (*BillingUnifiedPaymentAttempt, error)
 }
 
 // httpUnifiedBillingClient 是 WischoicerUnifiedBillingClient 的 HTTP 实现。
@@ -193,7 +248,7 @@ func (c *httpUnifiedBillingClient) CreateUnifiedOrder(ctx context.Context, req B
 	}
 
 	var order *BillingUnifiedOrder
-	if err := c.doUnifiedWithRetry(ctx, http.MethodPost, billingUnifiedCreateOrderPath, body, &order); err != nil {
+	if err := c.doUnified(ctx, http.MethodPost, billingUnifiedCreateOrderPath, body, &order, c.maxRetries); err != nil {
 		return nil, err
 	}
 	if order == nil || order.OrderNo == "" {
@@ -209,7 +264,7 @@ func (c *httpUnifiedBillingClient) ListUnifiedSkus(ctx context.Context) (*Billin
 	q.Set("page", "1")
 	q.Set("pageSize", fmt.Sprintf("%d", billingUnifiedSkusPageSize))
 	var page *BillingUnifiedSkuPage
-	if err := c.doUnifiedWithRetry(ctx, http.MethodGet, billingUnifiedSkusPath+"?"+q.Encode(), nil, &page); err != nil {
+	if err := c.doUnified(ctx, http.MethodGet, billingUnifiedSkusPath+"?"+q.Encode(), nil, &page, c.maxRetries); err != nil {
 		return nil, err
 	}
 	if page == nil {
@@ -218,22 +273,66 @@ func (c *httpUnifiedBillingClient) ListUnifiedSkus(ctx context.Context) (*Billin
 	return page, nil
 }
 
-// billingFlatError 是 billing 新链路的平铺错误体（WAC-401：{code,message}）。
-type billingFlatError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+// GetUnifiedOrder 读一笔新链路订单的安全子集。orderNo 只做形态校验（非空且
+// ≤64）；billing 按 token 绑定 productId 过滤产品边界，用户归属由 controller
+// 依据返回的 ownerId 校验。
+func (c *httpUnifiedBillingClient) GetUnifiedOrder(ctx context.Context, orderNo string) (*BillingUnifiedOrderDetail, error) {
+	if orderNo == "" || len(orderNo) > billingUnifiedMaxKeyLen {
+		return nil, &BillingRechargeError{Code: BillingErrInvalidArgument}
+	}
+	var detail *BillingUnifiedOrderDetail
+	// 查单是只读幂等操作，结果未知（网络/5xx）同路径重试与建单同语义。
+	if err := c.doUnified(ctx, http.MethodGet, billingUnifiedOrderDetailPath+url.PathEscape(orderNo), nil, &detail, c.maxRetries); err != nil {
+		return nil, err
+	}
+	if detail == nil || detail.OrderNo == "" {
+		return nil, &BillingRechargeError{Message: "empty unified order detail response", Retryable: true}
+	}
+	return detail, nil
 }
 
-// doUnifiedWithRetry 执行一次（带重试）HTTP 调用，按 WAC 平铺协议解析。
+// CreateUnifiedPaymentAttempt 首取码/换码（§E.4 唯一入口）。billing 对该入口
+// 不设幂等键——每次调用都可能推进真实换码（关旧码 + 微信 Close + 新 Prepay），
+// 因此这里 maxRetries=0：请求超时/5xx 保持「结果未知」上抛，绝不自动重发。
+func (c *httpUnifiedBillingClient) CreateUnifiedPaymentAttempt(ctx context.Context, orderNo string) (*BillingUnifiedPaymentAttempt, error) {
+	if orderNo == "" || len(orderNo) > billingUnifiedMaxKeyLen {
+		return nil, &BillingRechargeError{Code: BillingErrInvalidArgument}
+	}
+	var attempt *BillingUnifiedPaymentAttempt
+	if err := c.doUnified(ctx, http.MethodPost,
+		billingUnifiedOrderDetailPath+url.PathEscape(orderNo)+billingUnifiedOrderAttemptSuffix,
+		nil, &attempt, 0); err != nil {
+		return nil, err
+	}
+	if attempt == nil || attempt.OrderNo == "" || (attempt.CodeURL == "" && !attempt.OrderAlreadyPaid) {
+		// billing 契约：新码必带 codeUrl，已付必带 orderAlreadyPaid。空响应
+		// 属于「结果未知」（码可能已签发但响应损坏），上抛由调用方决策。
+		return nil, &BillingRechargeError{Message: "malformed unified payment attempt response", Retryable: true}
+	}
+	return attempt, nil
+}
+
+// billingFlatError 是 billing 新链路的平铺错误体（WAC-401：{code,message}）。
+// RetryAfter 仅出现在 409 ATTEMPT_SWITCH_IN_PROGRESS（#120 换码协议）。
+type billingFlatError struct {
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	RetryAfter int64  `json:"retryAfter,omitempty"`
+}
+
+// doUnified 执行一次（带 maxRetries 次重试）HTTP 调用，按 WAC 平铺协议解析。
+// maxRetries 由调用方决定：建单/查单用 c.maxRetries（同幂等键安全重试）；取码
+// 传 0（换码推进不可自动重发）。
 //   - 2xx：body 直接 Unmarshal 到 into（无信封）。
-//   - 非 2xx：解析平铺 {code,message}；429/5xx/网络/超时/坏响应可重试（同幂等键），
-//     其余 4xx 业务终态不重试。
+//   - 非 2xx：解析平铺 {code,message}（ATTEMPT_SWITCH_IN_PROGRESS 另带
+//     retryAfter，镜像 billing 真实调度退避）；429/5xx/网络/超时/坏响应对调用方
+//     标记可重试，其余 4xx 业务终态不重试。
 //   - 3xx：不跟随（Token 不出 billing），非可重试。
-func (c *httpUnifiedBillingClient) doUnifiedWithRetry(ctx context.Context, method, pathWithQuery string, body []byte, into any) error {
+func (c *httpUnifiedBillingClient) doUnified(ctx context.Context, method, pathWithQuery string, body []byte, into any, maxRetries int) error {
 	fullURL := c.baseURL + pathWithQuery
 
 	var lastErr error
-	attempts := 1 + c.maxRetries
+	attempts := 1 + maxRetries
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			// 指数退避：同幂等键重试，绝不新建订单。
@@ -312,10 +411,16 @@ func (c *httpUnifiedBillingClient) doUnifiedWithRetry(ctx context.Context, metho
 
 // parseBillingFlatError 解析平铺错误体（{code,message}）；空/非 JSON 响应保持
 // Code 为空（由调用方按 HTTP 状态决定是否可重试，façade 归 503 SERVICE_UNAVAILABLE）。
+// ATTEMPT_SWITCH_IN_PROGRESS（#125 换码 409）额外解析 retryAfter 整型秒
+// （billing 镜像真实调度退避，非硬编码猜测）；缺失或非法按 0 处理。
 func parseBillingFlatError(body []byte) *BillingRechargeError {
 	var fe billingFlatError
 	if err := common.Unmarshal(body, &fe); err != nil || fe.Code == "" {
 		return &BillingRechargeError{Message: "non-json error response"}
 	}
-	return &BillingRechargeError{Code: fe.Code, Message: fe.Message}
+	berr := &BillingRechargeError{Code: fe.Code, Message: fe.Message}
+	if fe.Code == BillingErrAttemptSwitchInProgress {
+		berr.RetryAfterSeconds = fe.RetryAfter
+	}
+	return berr
 }

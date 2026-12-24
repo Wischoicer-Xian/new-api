@@ -7888,6 +7888,19 @@
     "Discounted WeChat payment": "Discounted WeChat payment",
     "You save this time": "You save this time",
     "Actual payment": "Actual payment",
-    "Price unavailable, please try again later": "Price unavailable, please try again later"
+    "Price unavailable, please try again later": "Price unavailable, please try again later",
+    "Recharge amount must be a whole number between 1 and 100000 yuan": "Số tiền nạp phải là số nguyên yuan từ 1 đến 100000",
+    "Switching QR code, please retry shortly": "Đang đổi mã QR, vui lòng thử lại sau",
+    "Order expired, please start a new recharge": "Đơn hàng đã hết hạn, vui lòng đặt lại",
+    "This order cannot be paid right now. Please contact support.": "Đơn hàng này hiện không thể thanh toán. Vui lòng liên hệ hỗ trợ.",
+    "Order not found": "Không tìm thấy đơn hàng",
+    "Failed to load the QR code, please retry": "Tải mã QR thất bại, vui lòng thử lại",
+    "Custom amount (¥1 - ¥100000)": "Số tiền tùy chỉnh (¥1 - ¥100000)",
+    "Any whole yuan from ¥{{min}} to ¥{{max}} per recharge": "Mỗi lần nạp từ ¥{{min}} đến ¥{{max}}, chỉ nhận số nguyên",
+    "Recharge refunded": "Khoản nạp đã được hoàn tiền",
+    "This payment has been refunded to your WeChat account.": "Khoản thanh toán này đã được hoàn lại vào tài khoản WeChat của bạn.",
+    "The QR code is not ready yet. Fetch it to continue.": "Mã QR chưa sẵn sàng. Hãy lấy mã để tiếp tục.",
+    "Get QR code": "Lấy mã QR",
+    "Retrying in {{seconds}}s": "Thử lại sau {{seconds}} giây"
   }
 }

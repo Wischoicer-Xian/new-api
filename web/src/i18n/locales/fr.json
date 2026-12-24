@@ -7888,6 +7888,19 @@
     "Discounted WeChat payment": "Discounted WeChat payment",
     "You save this time": "You save this time",
     "Actual payment": "Actual payment",
-    "Price unavailable, please try again later": "Price unavailable, please try again later"
+    "Price unavailable, please try again later": "Price unavailable, please try again later",
+    "Recharge amount must be a whole number between 1 and 100000 yuan": "Le montant doit être un nombre entier d'yuans entre 1 et 100 000",
+    "Switching QR code, please retry shortly": "Rotation du code QR en cours, veuillez réessayer bientôt",
+    "Order expired, please start a new recharge": "Commande expirée, veuillez recommencer",
+    "This order cannot be paid right now. Please contact support.": "Cette commande ne peut pas être payée pour le moment. Veuillez contacter le support.",
+    "Order not found": "Commande introuvable",
+    "Failed to load the QR code, please retry": "Échec du chargement du code QR, veuillez réessayer",
+    "Custom amount (¥1 - ¥100000)": "Montant personnalisé (¥1 - ¥100000)",
+    "Any whole yuan from ¥{{min}} to ¥{{max}} per recharge": "Recharge en yuans entiers de ¥{{min}} à ¥{{max}} par transaction",
+    "Recharge refunded": "Recharge remboursée",
+    "This payment has been refunded to your WeChat account.": "Ce paiement a été remboursé sur votre compte WeChat.",
+    "The QR code is not ready yet. Fetch it to continue.": "Le code QR n'est pas encore prêt. Récupérez-le pour continuer.",
+    "Get QR code": "Obtenir le code QR",
+    "Retrying in {{seconds}}s": "Nouvelle tentative dans {{seconds}} s"
   }
 }
