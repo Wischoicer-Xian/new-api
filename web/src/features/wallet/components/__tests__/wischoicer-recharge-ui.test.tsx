@@ -24,7 +24,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { AxiosError } from 'axios'
 import i18next, { createInstance } from 'i18next'
-import { I18nextProvider, initReactI18next } from 'react-i18next'
+import { initReactI18next } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import zh from '@/i18n/locales/zh.json'
@@ -41,7 +41,7 @@ let calls: Call[]
 
 function httpError(status: number, data: unknown) {
   return new AxiosError(
-    'Request failed with status code ' + status,
+    `Request failed with status code ${status}`,
     'ERR_BAD_REQUEST',
     undefined,
     undefined,
@@ -68,7 +68,7 @@ function mockReads() {
       // Unified detail polling: answered by the per-test post spy's scenario.
       return { status: 200, data: unifiedPollBody() } as never
     }
-    throw new Error('unexpected GET ' + url)
+    throw new Error(`unexpected GET ${url}`)
   })
 }
 
@@ -163,7 +163,7 @@ it('entering a whole yuan amount orders exactly that amount', async () => {
         },
       }
     }
-    throw new Error('unexpected POST ' + url)
+    throw new Error(`unexpected POST ${url}`)
   })
 
   await renderCard()
@@ -234,7 +234,7 @@ it('a codeless unified order offers the get-code entry and renders its protocol 
       // Second (explicit retry): order expired on the billing side.
       return { status: 409, data: { code: 'ORDER_EXPIRED' } }
     }
-    throw new Error('unexpected POST ' + url)
+    throw new Error(`unexpected POST ${url}`)
   })
 
   unifiedPollBody = () => ({
@@ -294,7 +294,7 @@ it('renders the legacy posture from the session flag: six direct-order tiers, no
         },
       }
     }
-    throw new Error('unexpected POST ' + url)
+    throw new Error(`unexpected POST ${url}`)
   })
 
   await renderCard()
@@ -334,7 +334,7 @@ it('switches to the legacy posture after a live 404 and skips the probe next tim
         },
       }
     }
-    throw new Error('unexpected POST ' + url)
+    throw new Error(`unexpected POST ${url}`)
   })
 
   await renderCard()

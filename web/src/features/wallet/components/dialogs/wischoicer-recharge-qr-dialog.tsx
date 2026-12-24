@@ -83,27 +83,33 @@ export function WischoicerRechargeQrDialog(
   const lastAttempt = manualAttempt ?? props.attemptResult ?? null
 
   // A different order (or a fresh code landing) invalidates the last outcome.
+  // React's official "adjust state during render" reset — no effect needed.
   const orderNo = props.order?.orderNo ?? ''
   const codeUrl = props.order?.codeUrl
-  useEffect(() => {
+  const outcomeKey = `${orderNo}|${codeUrl ?? ''}|${lastAttempt ? '1' : '0'}`
+  const [seenOutcomeKey, setSeenOutcomeKey] = useState(outcomeKey)
+  if (seenOutcomeKey !== outcomeKey) {
+    setSeenOutcomeKey(outcomeKey)
     setManualAttempt(null)
-    setRetryIn(0)
-  }, [orderNo, codeUrl])
+    // Server-provided backoff for ATTEMPT_SWITCH_IN_PROGRESS: the countdown
+    // starts from the outcome itself and ticks down once per second below.
+    setRetryIn(
+      lastAttempt?.kind === 'switching' && lastAttempt.retryAfterSeconds > 0
+        ? lastAttempt.retryAfterSeconds
+        : 0
+    )
+  }
 
-  // Server-provided backoff for ATTEMPT_SWITCH_IN_PROGRESS: the countdown is
-  // derived from the latest outcome (automatic or manual) and ticks down once
-  // per second; it lives with the dialog, never persisted.
+  // Backoff countdown ticker: only the interval lives in an effect; the value
+  // itself is derived at render time from the latest outcome. It lives with
+  // the dialog, never persisted.
   useEffect(() => {
-    if (lastAttempt?.kind !== 'switching' || lastAttempt.retryAfterSeconds <= 0) {
-      setRetryIn(0)
-      return
-    }
-    setRetryIn(lastAttempt.retryAfterSeconds)
+    if (retryIn <= 0) return
     const timer = setInterval(() => {
       setRetryIn((n) => (n <= 1 ? 0 : n - 1))
     }, 1000)
     return () => clearInterval(timer)
-  }, [lastAttempt])
+  }, [retryIn])
 
   const status = getWischoicerPhaseStatus(props.phase, t)
   // #125 R1 (m8): only a genuinely pending_payment order counts as "waiting
