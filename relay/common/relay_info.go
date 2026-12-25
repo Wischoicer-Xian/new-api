@@ -337,6 +337,10 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// Per-attempt only. Leave StreamStatus to the transport and preserve
 	// request-wide diagnostics, LastError, pricing and the reservation.
 	info.SendResponseCount = 0
+	info.ClaudeConvertInfo = nil
+	if info.RelayFormat == types.RelayFormatClaude {
+		info.EnsureClaudeConvertInfo()
+	}
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	info.RequestPluginHeaders = nil
@@ -548,9 +552,7 @@ func GenRelayInfoClaude(c *gin.Context, request dto.Request) *RelayInfo {
 	info := genBaseRelayInfo(c, request)
 	info.RelayFormat = types.RelayFormatClaude
 	info.ShouldIncludeUsage = false
-	info.ClaudeConvertInfo = &ClaudeConvertInfo{
-		LastMessagesType: LastMessageTypeNone,
-	}
+	info.EnsureClaudeConvertInfo()
 	info.IsClaudeBetaQuery = c.Query("beta") == "true"
 	return info
 }
