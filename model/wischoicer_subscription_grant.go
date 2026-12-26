@@ -122,11 +122,11 @@ func validateSentinelPlan(plan *SubscriptionPlan) error {
 	}
 	if plan.Title != WischoicerCreditGrantPlanTitle ||
 		plan.Enabled ||
-		NormalizeResetPeriod(plan.QuotaResetPeriod) != SubscriptionResetNever ||
+		plan.QuotaResetPeriod != SubscriptionResetNever ||
 		plan.DurationUnit != SubscriptionDurationCustom ||
 		plan.CustomSeconds != 86400 ||
-		(plan.AllowBalancePay != nil && *plan.AllowBalancePay) ||
-		(plan.AllowWalletOverflow != nil && !*plan.AllowWalletOverflow) ||
+		(plan.AllowBalancePay == nil || *plan.AllowBalancePay) ||
+		(plan.AllowWalletOverflow == nil || !*plan.AllowWalletOverflow) ||
 		plan.UpgradeGroup != "" ||
 		plan.DowngradeGroup != "" {
 		return fmt.Errorf("%w: sentinel plan attributes corrupted", ErrWischoicerGrantInconsistent)

@@ -212,3 +212,43 @@ func TestWischoicerSubscriptionGrantStartTimeGateAndVoid(t *testing.T) {
 	assert.Equal(t, int64(0), snapAfterVoid.ActiveRemaining)
 	assert.Empty(t, snapAfterVoid.Buckets)
 }
+
+func TestValidateSentinelPlanStrictAttributes(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	validPlan := func() *SubscriptionPlan {
+		return &SubscriptionPlan{
+			Title:               WischoicerCreditGrantPlanTitle,
+			Enabled:             false,
+			QuotaResetPeriod:    SubscriptionResetNever,
+			DurationUnit:        SubscriptionDurationCustom,
+			CustomSeconds:       86400,
+			AllowBalancePay:     boolPtr(false),
+			AllowWalletOverflow: boolPtr(true),
+			UpgradeGroup:        "",
+			DowngradeGroup:      "",
+		}
+	}
+
+	require.NoError(t, validateSentinelPlan(validPlan()))
+
+	cases := []struct {
+		name   string
+		mutate func(p *SubscriptionPlan)
+	}{
+		{name: "empty quota reset period", mutate: func(p *SubscriptionPlan) { p.QuotaResetPeriod = "" }},
+		{name: "unknown quota reset period", mutate: func(p *SubscriptionPlan) { p.QuotaResetPeriod = "unknown" }},
+		{name: "nil allow balance pay", mutate: func(p *SubscriptionPlan) { p.AllowBalancePay = nil }},
+		{name: "true allow balance pay", mutate: func(p *SubscriptionPlan) { p.AllowBalancePay = boolPtr(true) }},
+		{name: "nil allow wallet overflow", mutate: func(p *SubscriptionPlan) { p.AllowWalletOverflow = nil }},
+		{name: "false allow wallet overflow", mutate: func(p *SubscriptionPlan) { p.AllowWalletOverflow = boolPtr(false) }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validPlan()
+			tc.mutate(p)
+			err := validateSentinelPlan(p)
+			assert.ErrorIs(t, err, ErrWischoicerGrantInconsistent)
+		})
+	}
+}
