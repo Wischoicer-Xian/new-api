@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 
@@ -117,13 +118,18 @@ func SafeAddInt64(a, b int64) (int64, bool) {
 
 func validateSentinelPlan(plan *SubscriptionPlan) error {
 	if plan == nil {
-		return ErrWischoicerGrantInconsistent
+		return fmt.Errorf("%w: sentinel plan missing", ErrWischoicerGrantInconsistent)
 	}
-	if plan.Enabled ||
+	if plan.Title != WischoicerCreditGrantPlanTitle ||
+		plan.Enabled ||
 		NormalizeResetPeriod(plan.QuotaResetPeriod) != SubscriptionResetNever ||
+		plan.DurationUnit != SubscriptionDurationCustom ||
+		plan.CustomSeconds != 86400 ||
+		(plan.AllowBalancePay != nil && *plan.AllowBalancePay) ||
+		(plan.AllowWalletOverflow != nil && !*plan.AllowWalletOverflow) ||
 		plan.UpgradeGroup != "" ||
 		plan.DowngradeGroup != "" {
-		return ErrWischoicerGrantInconsistent
+		return fmt.Errorf("%w: sentinel plan attributes corrupted", ErrWischoicerGrantInconsistent)
 	}
 	return nil
 }
@@ -227,10 +233,7 @@ func loadExistingGrantView(db *gorm.DB, existing *WischoicerSubscriptionGrant, r
 	}
 	var sub UserSubscription
 	if err := db.Where("id = ?", existing.UserSubscriptionId).First(&sub).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrWischoicerGrantInconsistent
-		}
-		return nil, err
+		return nil, fmt.Errorf("%w: user subscription lookup: %v", ErrWischoicerGrantInconsistent, err)
 	}
 	return buildGrantView(existing, &sub, true, false), nil
 }
@@ -393,10 +396,7 @@ func GetWischoicerSubscriptionGrant(ctx context.Context, productCode, grantKey s
 	}
 	var sub UserSubscription
 	if err := db.Where("id = ?", grant.UserSubscriptionId).First(&sub).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrWischoicerGrantInconsistent
-		}
-		return nil, err
+		return nil, fmt.Errorf("%w: user subscription lookup: %v", ErrWischoicerGrantInconsistent, err)
 	}
 	return buildGrantView(&grant, &sub, false, false), nil
 }
@@ -430,10 +430,7 @@ func VoidWischoicerSubscriptionGrant(ctx context.Context, productCode, grantKey,
 		}
 		var sub UserSubscription
 		if err := lockForUpdate(tx).Where("id = ?", grant.UserSubscriptionId).First(&sub).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrWischoicerGrantInconsistent
-			}
-			return err
+			return fmt.Errorf("%w: user subscription lookup: %v", ErrWischoicerGrantInconsistent, err)
 		}
 		if grant.Status == WischoicerGrantStatusVoided {
 			result = buildGrantView(&grant, &sub, false, true)
