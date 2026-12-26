@@ -74,6 +74,9 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/internal/wischoicer/fees/:id/tasks",
 	"GET /api/internal/wischoicer/fees/:id/details",
 	"GET /api/internal/wischoicer/fees/:id/analytics",
+	"POST /api/internal/wischoicer/subscriptions/grants",
+	"GET /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey",
+	"POST /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey/void",
 
 	// Payment callbacks.
 	"POST /api/stripe/webhook",
@@ -107,6 +110,9 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	walletRechargeEnabled := common.WischoicerWalletRechargeEnabled
 	common.WischoicerWalletRechargeEnabled = true
 	t.Cleanup(func() { common.WischoicerWalletRechargeEnabled = walletRechargeEnabled })
+	subGrantEnabled := common.WischoicerSubscriptionGrantEnabled
+	common.WischoicerSubscriptionGrantEnabled = true
+	t.Cleanup(func() { common.WischoicerSubscriptionGrantEnabled = subGrantEnabled })
 	// A permission route that is also in the static table panics here.
 	require.NotPanics(t, func() {
 		SetApiRouter(engine)
@@ -285,6 +291,14 @@ func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
 
 func TestManagedRoutesRejectDashboardCredentials(t *testing.T) {
 	t.Setenv("WISCHOICER_IDENTITY_TOKEN", strings.Repeat("x", 48))
+	origSubGrant := common.WischoicerSubscriptionGrantEnabled
+	origSubToken := common.WischoicerSubscriptionGrantToken
+	common.WischoicerSubscriptionGrantToken = strings.Repeat("g", 48)
+	common.WischoicerSubscriptionGrantEnabled = true
+	t.Cleanup(func() {
+		common.WischoicerSubscriptionGrantToken = origSubToken
+		common.WischoicerSubscriptionGrantEnabled = origSubGrant
+	})
 	r := newAccessTokenScopeTestEngine(t)
 	for _, route := range accessTokenExemptRoutes {
 		if !strings.Contains(route, "/internal/wischoicer/") {

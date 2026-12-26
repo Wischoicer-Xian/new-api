@@ -52,7 +52,7 @@ func planFunding(
 	lockAndPlanSubs := func() (foundSub *UserSubscription, allAllowOverflow bool, hasActive bool, pErr error) {
 		var subs []UserSubscription
 		if e := lockForUpdate(tx).
-			Where("user_id = ? AND status = ? AND end_time > ?", cmd.OwnerUserID, "active", now).
+			Where("user_id = ? AND status = ? AND start_time <= ? AND end_time > ?", cmd.OwnerUserID, "active", now, now).
 			Order("end_time asc, id asc").
 			Find(&subs).Error; e != nil {
 			return nil, false, false, fmt.Errorf("%w: subscription lookup: %v", ErrImageTaskBillingData, e)
