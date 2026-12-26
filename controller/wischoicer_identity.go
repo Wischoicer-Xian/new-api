@@ -83,7 +83,44 @@ func ManagedFeeOwner(c *gin.Context) {
 }
 
 func ManagedBalance(c *gin.Context) {
-	common.ApiSuccess(c, c.MustGet("balance"))
+	base, _ := c.MustGet("balance").(gin.H)
+	quota := int64(0)
+	usedQuota := int64(0)
+	if v, ok := base["quota"].(int); ok {
+		quota = int64(v)
+	} else if v, ok := base["quota"].(int64); ok {
+		quota = v
+	}
+	if v, ok := base["used_quota"].(int); ok {
+		usedQuota = int64(v)
+	} else if v, ok := base["used_quota"].(int64); ok {
+		usedQuota = v
+	}
+	subSnap, err := model.GetManagedSubscriptionBalanceSnapshot(
+		c.Request.Context(),
+		c.GetInt("id"),
+		model.GetDBTimestamp(),
+	)
+	if err != nil {
+		common.SysError("managed balance subscription snapshot failed: " + err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "BALANCE_UNAVAILABLE",
+			"message": "balance snapshot unavailable",
+		})
+		return
+	}
+	totalAvailable := quota + subSnap.ActiveRemaining
+	common.ApiSuccess(c, gin.H{
+		"quota":           quota,
+		"used_quota":      usedQuota,
+		"total_available": totalAvailable,
+		"wallet": gin.H{
+			"remaining": quota,
+			"used":      usedQuota,
+		},
+		"subscription": subSnap,
+	})
 }
 
 func UpdateManagedCredentials(revoke bool) gin.HandlerFunc {
@@ -103,32 +140,32 @@ func UpdateManagedCredentials(revoke bool) gin.HandlerFunc {
 			return
 		}
 		c.Status(http.StatusNoContent)
-}
+	}
 }
 
 // DetachEnterprisePersonalCredentials 供 wischoicer-user 迁移存量企业主调用：停自建普通 Key、
 // 清个人认证渠道与个人访问令牌，系统 Key 与受管子 Key 保持原权限（#115）。
 func DetachEnterprisePersonalCredentials(c *gin.Context) {
-		c.Header("Cache-Control", "no-store")
-		var req struct {
-			CloudID string `json:"cloud_id"`
-			UserID  int    `json:"user_id"`
-			TokenID int    `json:"token_id"`
-		}
-		if c.ShouldBindJSON(&req) != nil {
+	c.Header("Cache-Control", "no-store")
+	var req struct {
+		CloudID string `json:"cloud_id"`
+		UserID  int    `json:"user_id"`
+		TokenID int    `json:"token_id"`
+	}
+	if c.ShouldBindJSON(&req) != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	if err := model.DetachEnterprisePersonalCredentials(req.CloudID, req.UserID, req.TokenID); err != nil {
+		switch {
+		case errors.Is(err, model.ErrInvalidIdentity):
 			c.AbortWithStatus(http.StatusBadRequest)
-			return
+		case errors.Is(err, model.ErrIdentityConflict):
+			c.AbortWithStatus(http.StatusConflict)
+		default:
+			c.AbortWithStatus(http.StatusServiceUnavailable)
 		}
-		if err := model.DetachEnterprisePersonalCredentials(req.CloudID, req.UserID, req.TokenID); err != nil {
-			switch {
-			case errors.Is(err, model.ErrInvalidIdentity):
-						c.AbortWithStatus(http.StatusBadRequest)
-			case errors.Is(err, model.ErrIdentityConflict):
-						c.AbortWithStatus(http.StatusConflict)
-			default:
-						c.AbortWithStatus(http.StatusServiceUnavailable)
-			}
-			return
-		}
-		c.Status(http.StatusNoContent)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }

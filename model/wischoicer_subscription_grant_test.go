@@ -1,0 +1,162 @@
+package model
+
+import (
+	"context"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func setupSubGrantTestTables(t *testing.T) {
+	t.Helper()
+	require.NoError(t, DB.AutoMigrate(&User{}, &SubscriptionPlan{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &WischoicerSubscriptionGrant{}))
+	t.Cleanup(func() {
+		DB.Where("1 = 1").Delete(&WischoicerSubscriptionGrant{})
+		DB.Where("1 = 1").Delete(&SubscriptionPreConsumeRecord{})
+		DB.Where("1 = 1").Delete(&UserSubscription{})
+		DB.Where("title = ?", WischoicerCreditGrantPlanTitle).Delete(&SubscriptionPlan{})
+	})
+}
+
+func TestWischoicerSubscriptionGrantIdempotentAndConflict(t *testing.T) {
+	setupSubGrantTestTables(t)
+	user := seedWischoicerUser(t, 61001, 500000)
+	t.Cleanup(func() { DB.Unscoped().Delete(&User{}, user.Id) })
+
+	now := common.GetTimestamp()
+	req := WischoicerSubscriptionGrantRequest{
+		CloudId:             "p:stgfo:0123456789abcdef",
+		UserId:              user.Id,
+		ProductCode:         "stgfo",
+		GrantKey:            "stgfo:2026-12:pro",
+		AmountQuota:         3000000,
+		StartTime:           now - 60,
+		EndTime:             now + 86400,
+		AllowWalletOverflow: true,
+		Reason:              "pro monthly credits",
+	}
+
+	first, err := GrantWischoicerSubscription(context.Background(), req)
+	require.NoError(t, err)
+	assert.False(t, first.Duplicate)
+	assert.Equal(t, WischoicerGrantStatusGranted, first.Status)
+	assert.Equal(t, int64(3000000), first.AmountTotal)
+	assert.Equal(t, int64(0), first.AmountUsed)
+	require.Greater(t, first.SubscriptionId, 0)
+
+	// 相同参数幂等重放
+	replay, err := GrantWischoicerSubscription(context.Background(), req)
+	require.NoError(t, err)
+	assert.True(t, replay.Duplicate)
+	assert.Equal(t, first.SubscriptionId, replay.SubscriptionId)
+
+	// 相同 grant_key 但额度不同 → 冲突
+	conflictReq := req
+	conflictReq.AmountQuota = 4000000
+	_, err = GrantWischoicerSubscription(context.Background(), conflictReq)
+	assert.ErrorIs(t, err, ErrWischoicerGrantConflict)
+
+	// 校验哨兵计划不改写用户分组且禁用商店展示
+	var plan SubscriptionPlan
+	require.NoError(t, DB.Where("title = ?", WischoicerCreditGrantPlanTitle).First(&plan).Error)
+	assert.False(t, plan.Enabled)
+	assert.Equal(t, SubscriptionResetNever, plan.QuotaResetPeriod)
+	assert.Empty(t, plan.UpgradeGroup)
+	assert.Empty(t, plan.DowngradeGroup)
+
+	// 回查
+	got, err := GetWischoicerSubscriptionGrant(context.Background(), "stgfo", "stgfo:2026-12:pro")
+	require.NoError(t, err)
+	assert.Equal(t, first.SubscriptionId, got.SubscriptionId)
+	assert.Equal(t, WischoicerGrantStatusGranted, got.Status)
+}
+
+func TestWischoicerSubscriptionGrantStartTimeGateAndVoid(t *testing.T) {
+	setupSubGrantTestTables(t)
+	user := seedWischoicerUser(t, 61002, 500000)
+	t.Cleanup(func() { DB.Unscoped().Delete(&User{}, user.Id) })
+
+	now := common.GetTimestamp()
+	// 1. 未来生效订阅不应被预检/扣费/余额统计计入
+	future, err := GrantWischoicerSubscription(context.Background(), WischoicerSubscriptionGrantRequest{
+		CloudId:             "p:stgfo:abcdef0123456789",
+		UserId:              user.Id,
+		ProductCode:         "stgfo",
+		GrantKey:            "stgfo:future",
+		AmountQuota:         2000000,
+		StartTime:           now + 3600,
+		EndTime:             now + 86400,
+		AllowWalletOverflow: true,
+	})
+	require.NoError(t, err)
+
+	hasActive, err := HasActiveUserSubscription(user.Id)
+	require.NoError(t, err)
+	assert.False(t, hasActive)
+
+	activeList, err := GetAllActiveUserSubscriptions(user.Id)
+	require.NoError(t, err)
+	assert.Empty(t, activeList)
+
+	_, err = PreConsumeUserSubscription("req-future-1", user.Id, "gpt-4o", 0, 1000)
+	require.Error(t, err)
+
+	snapFuture, err := GetManagedSubscriptionBalanceSnapshot(context.Background(), user.Id, now)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), snapFuture.ActiveRemaining)
+	assert.Empty(t, snapFuture.Buckets)
+	assert.Greater(t, future.SubscriptionId, 0)
+
+	// 2. 当前生效订阅：可被扣费与双账户快照计入
+	active, err := GrantWischoicerSubscription(context.Background(), WischoicerSubscriptionGrantRequest{
+		CloudId:             "p:stgfo:abcdef0123456789",
+		UserId:              user.Id,
+		ProductCode:         "stgfo",
+		GrantKey:            "stgfo:active",
+		AmountQuota:         1000000,
+		StartTime:           now - 10,
+		EndTime:             now + 7200,
+		AllowWalletOverflow: true,
+	})
+	require.NoError(t, err)
+
+	res, err := PreConsumeUserSubscription("req-active-1", user.Id, "gpt-4o", 0, 300000)
+	require.NoError(t, err)
+	assert.Equal(t, active.SubscriptionId, res.UserSubscriptionId)
+
+	// 模拟后结算不改钱包 users.quota
+	require.NoError(t, PostConsumeSubscriptionQuota(active.SubscriptionId, 0, nil))
+	assert.Equal(t, 500000, reloadUserQuota(t, user.Id))
+
+	snapActive, err := GetManagedSubscriptionBalanceSnapshot(context.Background(), user.Id, now)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1000000), snapActive.ActiveTotal)
+	assert.Equal(t, int64(300000), snapActive.ActiveUsed)
+	assert.Equal(t, int64(700000), snapActive.ActiveRemaining)
+	assert.Len(t, snapActive.Buckets, 1)
+	assert.Equal(t, "stgfo:active", snapActive.Buckets[0].GrantKey)
+
+	// 3. 剩余 700000 不足以覆盖 900000，应拒绝单张订阅预扣（由上层按 allow_wallet_overflow 走钱包溢出）
+	_, err = PreConsumeUserSubscription("req-active-overflow", user.Id, "gpt-4o", 0, 900000)
+	require.Error(t, err)
+
+	// 4. 作废：剩余清零，已消耗 300000 不倒扣，重复作废幂等
+	voided, err := VoidWischoicerSubscriptionGrant(context.Background(), "stgfo", "stgfo:active", "refunded")
+	require.NoError(t, err)
+	assert.Equal(t, WischoicerGrantStatusVoided, voided.Status)
+	assert.False(t, voided.AlreadyVoided)
+	assert.Equal(t, int64(300000), voided.AmountUsed)
+	assert.Greater(t, voided.VoidedAt, int64(0))
+
+	voidReplay, err := VoidWischoicerSubscriptionGrant(context.Background(), "stgfo", "stgfo:active", "refunded again")
+	require.NoError(t, err)
+	assert.True(t, voidReplay.AlreadyVoided)
+	assert.Equal(t, int64(300000), voidReplay.AmountUsed)
+
+	snapAfterVoid, err := GetManagedSubscriptionBalanceSnapshot(context.Background(), user.Id, now)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), snapAfterVoid.ActiveRemaining)
+	assert.Empty(t, snapAfterVoid.Buckets)
+}

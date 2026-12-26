@@ -392,6 +392,7 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&WischoicerRechargeCredit{},
+		&WischoicerSubscriptionGrant{},
 		&TokenQuotaAdjustment{},
 		&TokenQuotaHold{},
 		&WischoicerIdentity{},

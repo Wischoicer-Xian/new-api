@@ -60,6 +60,14 @@ var (
 	// WischoicerFeeReadEnabled 标记 C5 fee-read 路由是否挂载（current 非空时 true）。
 	WischoicerFeeReadEnabled = false
 
+	// WischoicerSubscriptionGrantToken 是 user-service → new-api 订阅积分幂等发放/回查/作废
+	// （C-TOC-002）的入站服务凭据。独立、不复用 Token A/B、sso 或 fee-read。
+	WischoicerSubscriptionGrantToken = ""
+	// WischoicerSubscriptionGrantTokenNext 是 subscription-grant-token 的 next 槽（双槽轮换）。
+	WischoicerSubscriptionGrantTokenNext = ""
+	// WischoicerSubscriptionGrantEnabled 标记 C-TOC-002 路由是否挂载（current 非空且长度 >= 32）。
+	WischoicerSubscriptionGrantEnabled = false
+
 	// NewApiToBillingServiceToken 持有解析后的 Token A current（new-api → billing：
 	// /internal/new-api/v1/recharge-orders* 内部订单接口）。方向语义明确：仅 new-api
 	// 持有并发送，billing 仅用于验证 internal order 路由。为空时钱包 façade 不挂载（fail-closed）。
@@ -127,10 +135,12 @@ const (
 	EnvBillingToNewApiServiceTokenNext = "BILLING_TO_NEWAPI_SERVICE_TOKEN_NEXT"
 	EnvWischoicerBillingInternalToken  = "WISCHOICER_BILLING_INTERNAL_SERVICE_TOKEN"
 	// RFC v4 N2: user-service → new-api 入站服务凭据（C2 sso-service-token / C5 fee-read-token）。
-	EnvWischoicerSsoServiceToken     = "WISCHOICER_SSO_SERVICE_TOKEN"
-	EnvWischoicerSsoServiceTokenNext = "WISCHOICER_SSO_SERVICE_TOKEN_NEXT"
-	EnvWischoicerFeeReadToken        = "WISCHOICER_FEE_READ_TOKEN"
-	EnvWischoicerFeeReadTokenNext    = "WISCHOICER_FEE_READ_TOKEN_NEXT"
+	EnvWischoicerSsoServiceToken            = "WISCHOICER_SSO_SERVICE_TOKEN"
+	EnvWischoicerSsoServiceTokenNext        = "WISCHOICER_SSO_SERVICE_TOKEN_NEXT"
+	EnvWischoicerFeeReadToken               = "WISCHOICER_FEE_READ_TOKEN"
+	EnvWischoicerFeeReadTokenNext           = "WISCHOICER_FEE_READ_TOKEN_NEXT"
+	EnvWischoicerSubscriptionGrantToken     = "WISCHOICER_SUBSCRIPTION_GRANT_TOKEN"
+	EnvWischoicerSubscriptionGrantTokenNext = "WISCHOICER_SUBSCRIPTION_GRANT_TOKEN_NEXT"
 	// Token A（new-api → billing）方向语义主名 + next 槽。
 	EnvNewApiToBillingServiceToken      = "NEWAPI_TO_BILLING_SERVICE_TOKEN"
 	EnvNewApiToBillingServiceTokenNext  = "NEWAPI_TO_BILLING_SERVICE_TOKEN_NEXT"
@@ -217,6 +227,12 @@ func initWischoicerRechargeConfig() error {
 	WischoicerFeeReadToken = os.Getenv(EnvWischoicerFeeReadToken)
 	WischoicerFeeReadTokenNext = os.Getenv(EnvWischoicerFeeReadTokenNext)
 	WischoicerFeeReadEnabled = WischoicerFeeReadToken != ""
+
+	// C-TOC-002: user-service → new-api 订阅积分幂等发放/回查/作废入站服务凭据。
+	// current 为空或不足 32 字节时路由不挂载（fail-closed）。
+	WischoicerSubscriptionGrantToken = os.Getenv(EnvWischoicerSubscriptionGrantToken)
+	WischoicerSubscriptionGrantTokenNext = os.Getenv(EnvWischoicerSubscriptionGrantTokenNext)
+	WischoicerSubscriptionGrantEnabled = len(WischoicerSubscriptionGrantToken) >= 32
 
 	// Token A（new-api → billing）+ billing 基址：解析后决定钱包 façade 是否挂载。
 	NewApiToBillingServiceToken = os.Getenv(EnvNewApiToBillingServiceToken)

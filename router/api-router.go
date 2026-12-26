@@ -30,6 +30,12 @@ func SetApiRouter(router *gin.Engine) {
 	fees.GET("/tasks", controller.GetFeatureUsageTasks)
 	fees.GET("/details", controller.GetManagedFeatureUsageDetails)
 	fees.GET("/analytics", controller.GetFeatureUsageAnalytics)
+	if common.WischoicerSubscriptionGrantEnabled {
+		subGrants := ssoRouter.Group("/internal/wischoicer/subscriptions/grants", middleware.NoStore(), middleware.WischoicerSubscriptionGrantAuth())
+		subGrants.POST("", controller.PostWischoicerSubscriptionGrant)
+		subGrants.GET("/:productCode/:grantKey", controller.GetWischoicerSubscriptionGrant)
+		subGrants.POST("/:productCode/:grantKey/void", controller.PostWischoicerSubscriptionGrantVoid)
+	}
 	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
 	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
 	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
