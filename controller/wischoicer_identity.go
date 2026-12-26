@@ -110,7 +110,16 @@ func ManagedBalance(c *gin.Context) {
 		})
 		return
 	}
-	totalAvailable := quota + subSnap.ActiveRemaining
+	totalAvailable, ok := model.SafeAddInt64(quota, subSnap.ActiveRemaining)
+	if !ok {
+		common.SysError("managed balance total overflow")
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "BALANCE_UNAVAILABLE",
+			"message": "balance snapshot overflow",
+		})
+		return
+	}
 	common.ApiSuccess(c, gin.H{
 		"quota":           quota,
 		"used_quota":      usedQuota,

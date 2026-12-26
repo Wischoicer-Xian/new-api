@@ -24,7 +24,7 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	ssoRouter.Use(middleware.BodyStorageCleanup())
 	ssoRouter.Use(middleware.AnonymousRequestBodyLimit())
-	fees := ssoRouter.Group("/internal/wischoicer/fees/:id", middleware.WischoicerFeeReadAuth(), controller.ManagedFeeOwner)
+	fees := ssoRouter.Group("/internal/wischoicer/fees/:id", middleware.NoStore(), middleware.WischoicerFeeReadAuth(), controller.ManagedFeeOwner)
 	fees.GET("/balance", controller.ManagedBalance)
 	fees.GET("/summary", controller.GetFeatureUsageSummary)
 	fees.GET("/tasks", controller.GetFeatureUsageTasks)

@@ -15,9 +15,11 @@ import (
 
 func TestWischoicerSubscriptionGrantMySQLIntegration(t *testing.T) {
 	setupWischoicerIntegrationDB(t)
-	// 验证 AutoMigrate 连续跑两次幂等
-	require.NoError(t, DB.AutoMigrate(&SubscriptionPlan{}, &UserSubscription{}, &WischoicerSubscriptionGrant{}))
-	require.NoError(t, DB.AutoMigrate(&SubscriptionPlan{}, &UserSubscription{}, &WischoicerSubscriptionGrant{}))
+	// 既有 SubscriptionPreConsumeRecord 含无名 uniqueIndex，受 GORM MySQL 二次迁移已知 bug 影响只迁移一次；
+	// 本次新增表（WischoicerGrantPlanAnchor、WischoicerSubscriptionGrant）验证连续跑两次 AutoMigrate 幂等。
+	require.NoError(t, DB.AutoMigrate(&SubscriptionPreConsumeRecord{}))
+	require.NoError(t, DB.AutoMigrate(&SubscriptionPlan{}, &UserSubscription{}, &WischoicerGrantPlanAnchor{}, &WischoicerSubscriptionGrant{}))
+	require.NoError(t, DB.AutoMigrate(&SubscriptionPlan{}, &UserSubscription{}, &WischoicerGrantPlanAnchor{}, &WischoicerSubscriptionGrant{}))
 
 	user := seedWischoicerUser(t, 72001, 100000)
 	now := common.GetTimestamp()
@@ -60,7 +62,31 @@ func TestWischoicerSubscriptionGrantMySQLIntegration(t *testing.T) {
 	require.NoError(t, DB.Model(&WischoicerSubscriptionGrant{}).Where("product_code = ? AND grant_key = ?", "stgfo", "it:concurrent:1").Count(&grantCount).Error)
 	assert.Equal(t, int64(1), grantCount)
 
-	voidRes, err := VoidWischoicerSubscriptionGrant(context.Background(), "stgfo", "it:concurrent:1", "it void")
-	require.NoError(t, err)
-	assert.Equal(t, WischoicerGrantStatusVoided, voidRes.Status)
+	var anchorCount int64
+	require.NoError(t, DB.Model(&WischoicerGrantPlanAnchor{}).Count(&anchorCount).Error)
+	assert.Equal(t, int64(1), anchorCount)
+
+	var planCount int64
+	require.NoError(t, DB.Model(&SubscriptionPlan{}).Where("title = ?", WischoicerCreditGrantPlanTitle).Count(&planCount).Error)
+	assert.Equal(t, int64(1), planCount)
+
+	// 并发 Void vs PreConsume，验证无死锁且作废后新请求不会再选中已取消订阅
+	var raceWG sync.WaitGroup
+	raceWG.Add(2)
+	go func() {
+		defer raceWG.Done()
+		_, _ = VoidWischoicerSubscriptionGrant(context.Background(), "stgfo", "it:concurrent:1", "it void race")
+	}()
+	go func() {
+		defer raceWG.Done()
+		_, _ = PreConsumeUserSubscription("it-race-req-1", user.Id, "gpt-4o", 0, 100)
+	}()
+	raceWG.Wait()
+
+	var afterVoid WischoicerSubscriptionGrant
+	require.NoError(t, DB.Where("product_code = ? AND grant_key = ?", "stgfo", "it:concurrent:1").First(&afterVoid).Error)
+	assert.Equal(t, WischoicerGrantStatusVoided, afterVoid.Status)
+
+	_, err := PreConsumeUserSubscription("it-after-void-req", user.Id, "gpt-4o", 0, 100)
+	require.Error(t, err)
 }

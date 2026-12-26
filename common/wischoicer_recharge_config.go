@@ -229,9 +229,15 @@ func initWischoicerRechargeConfig() error {
 	WischoicerFeeReadEnabled = WischoicerFeeReadToken != ""
 
 	// C-TOC-002: user-service → new-api 订阅积分幂等发放/回查/作废入站服务凭据。
-	// current 为空或不足 32 字节时路由不挂载（fail-closed）。
+	// current / non-empty next 均须至少 32 字节，否则拒绝启动（fail-closed）；current 为空时路由不挂载。
 	WischoicerSubscriptionGrantToken = os.Getenv(EnvWischoicerSubscriptionGrantToken)
 	WischoicerSubscriptionGrantTokenNext = os.Getenv(EnvWischoicerSubscriptionGrantTokenNext)
+	if WischoicerSubscriptionGrantToken != "" && len(WischoicerSubscriptionGrantToken) < 32 {
+		return fmt.Errorf("%s must be at least 32 bytes when set", EnvWischoicerSubscriptionGrantToken)
+	}
+	if WischoicerSubscriptionGrantTokenNext != "" && len(WischoicerSubscriptionGrantTokenNext) < 32 {
+		return fmt.Errorf("%s must be at least 32 bytes when set", EnvWischoicerSubscriptionGrantTokenNext)
+	}
 	WischoicerSubscriptionGrantEnabled = len(WischoicerSubscriptionGrantToken) >= 32
 
 	// Token A（new-api → billing）+ billing 基址：解析后决定钱包 façade 是否挂载。

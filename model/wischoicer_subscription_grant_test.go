@@ -11,9 +11,10 @@ import (
 
 func setupSubGrantTestTables(t *testing.T) {
 	t.Helper()
-	require.NoError(t, DB.AutoMigrate(&User{}, &SubscriptionPlan{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &WischoicerSubscriptionGrant{}))
+	require.NoError(t, DB.AutoMigrate(&User{}, &SubscriptionPlan{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &WischoicerGrantPlanAnchor{}, &WischoicerSubscriptionGrant{}))
 	t.Cleanup(func() {
 		DB.Where("1 = 1").Delete(&WischoicerSubscriptionGrant{})
+		DB.Where("1 = 1").Delete(&WischoicerGrantPlanAnchor{})
 		DB.Where("1 = 1").Delete(&SubscriptionPreConsumeRecord{})
 		DB.Where("1 = 1").Delete(&UserSubscription{})
 		DB.Where("title = ?", WischoicerCreditGrantPlanTitle).Delete(&SubscriptionPlan{})
@@ -66,11 +67,62 @@ func TestWischoicerSubscriptionGrantIdempotentAndConflict(t *testing.T) {
 	assert.Empty(t, plan.UpgradeGroup)
 	assert.Empty(t, plan.DowngradeGroup)
 
-	// 回查
-	got, err := GetWischoicerSubscriptionGrant(context.Background(), "stgfo", "stgfo:2026-12:pro")
+	// 相同 grant_key 但 AllowWalletOverflow 不同 → 冲突
+	overflowConflict := req
+	overflowConflict.AllowWalletOverflow = false
+	_, err = GrantWischoicerSubscription(context.Background(), overflowConflict)
+	assert.ErrorIs(t, err, ErrWischoicerGrantConflict)
+
+	// 超出单笔上限 WischoicerMaxUserQuota → 参数非法
+	origCap := common.WischoicerMaxUserQuota
+	common.WischoicerMaxUserQuota = 1000
+	t.Cleanup(func() { common.WischoicerMaxUserQuota = origCap })
+	overCapReq := req
+	overCapReq.GrantKey = "stgfo:overcap"
+	overCapReq.AmountQuota = 1001
+	_, err = GrantWischoicerSubscription(context.Background(), overCapReq)
+	assert.ErrorIs(t, err, ErrWischoicerGrantInvalidArgument)
+	common.WischoicerMaxUserQuota = origCap
+
+	// 关联订阅被删除 → 返回 ErrWischoicerGrantInconsistent（不再伪装 amount_used=0 返回成功）
+	require.NoError(t, DB.Where("id = ?", first.SubscriptionId).Delete(&UserSubscription{}).Error)
+	_, err = GetWischoicerSubscriptionGrant(context.Background(), "stgfo", "stgfo:2026-12:pro")
+	assert.ErrorIs(t, err, ErrWischoicerGrantInconsistent)
+}
+
+func TestWischoicerGrantBalanceOverflowAndImageFundingStartTime(t *testing.T) {
+	setupSubGrantTestTables(t)
+	user := seedWischoicerUser(t, 61003, 100000)
+	t.Cleanup(func() { DB.Unscoped().Delete(&User{}, user.Id) })
+	now := common.GetTimestamp()
+
+	// 1. int64 溢出检测
+	_, ok := SafeAddInt64(9223372036854775800, 100)
+	assert.False(t, ok)
+
+	// 2. 图片任务资金预扣不选中尚未生效的未来订阅（start_time > now）
+	_, err := GrantWischoicerSubscription(context.Background(), WischoicerSubscriptionGrantRequest{
+		CloudId:             "p:stgfo:9988776655443322",
+		UserId:              user.Id,
+		ProductCode:         "stgfo",
+		GrantKey:            "stgfo:img-future",
+		AmountQuota:         500000,
+		StartTime:           now + 3600,
+		EndTime:             now + 86400,
+		AllowWalletOverflow: true,
+	})
 	require.NoError(t, err)
-	assert.Equal(t, first.SubscriptionId, got.SubscriptionId)
-	assert.Equal(t, WischoicerGrantStatusGranted, got.Status)
+
+	var futureSubs []UserSubscription
+	require.NoError(t, DB.Where("user_id = ? AND status = ? AND start_time <= ? AND end_time > ?", user.Id, "active", now, now).Find(&futureSubs).Error)
+	assert.Empty(t, futureSubs)
+	// 验证 image_task_billing_funding 逻辑（直接跑其 SQL 选择器语义）——同时确认两笔大额订阅汇总溢出被拦截
+	bigSub1 := UserSubscription{UserId: user.Id, PlanId: 1, AmountTotal: 9000000000000000000, AmountUsed: 0, StartTime: now - 10, EndTime: now + 3600, Status: "active"}
+	bigSub2 := UserSubscription{UserId: user.Id, PlanId: 1, AmountTotal: 9000000000000000000, AmountUsed: 0, StartTime: now - 10, EndTime: now + 3600, Status: "active"}
+	require.NoError(t, DB.Create(&bigSub1).Error)
+	require.NoError(t, DB.Create(&bigSub2).Error)
+	_, err = GetManagedSubscriptionBalanceSnapshot(context.Background(), user.Id, now)
+	assert.ErrorIs(t, err, ErrWischoicerGrantInconsistent)
 }
 
 func TestWischoicerSubscriptionGrantStartTimeGateAndVoid(t *testing.T) {

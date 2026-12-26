@@ -22,6 +22,7 @@ func setupSubGrantControllerDB(t *testing.T) (model.WischoicerIdentity, *model.U
 	require.NoError(t, db.AutoMigrate(
 		&model.SubscriptionPlan{},
 		&model.UserSubscription{},
+		&model.WischoicerGrantPlanAnchor{},
 		&model.WischoicerSubscriptionGrant{},
 	))
 	cloudID := "p:stgfo:1122334455667788"

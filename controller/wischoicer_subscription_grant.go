@@ -67,6 +67,9 @@ func PostWischoicerSubscriptionGrant(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "code": "INVALID_ARGUMENT", "message": err.Error()})
 	case errors.Is(err, model.ErrWischoicerGrantConflict):
 		c.JSON(http.StatusConflict, gin.H{"success": false, "code": "GRANT_CONFLICT", "message": err.Error()})
+	case errors.Is(err, model.ErrWischoicerGrantInconsistent):
+		common.SysError("wischoicer subscription grant inconsistent: " + err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "GRANT_INCONSISTENT", "message": "grant state inconsistent"})
 	case err != nil:
 		common.SysError("wischoicer subscription grant failed: " + err.Error())
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "GRANT_UNAVAILABLE", "message": "grant failed"})
@@ -88,6 +91,9 @@ func GetWischoicerSubscriptionGrant(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "code": "INVALID_ARGUMENT", "message": err.Error()})
 	case errors.Is(err, model.ErrWischoicerGrantNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "code": "GRANT_NOT_FOUND", "message": err.Error()})
+	case errors.Is(err, model.ErrWischoicerGrantInconsistent):
+		common.SysError("wischoicer subscription grant query inconsistent: " + err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "GRANT_INCONSISTENT", "message": "grant state inconsistent"})
 	case err != nil:
 		common.SysError("wischoicer subscription grant query failed: " + err.Error())
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "GRANT_UNAVAILABLE", "message": "query failed"})
@@ -117,6 +123,9 @@ func PostWischoicerSubscriptionGrantVoid(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "code": "INVALID_ARGUMENT", "message": err.Error()})
 	case errors.Is(err, model.ErrWischoicerGrantNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "code": "GRANT_NOT_FOUND", "message": err.Error()})
+	case errors.Is(err, model.ErrWischoicerGrantInconsistent):
+		common.SysError("wischoicer subscription grant void inconsistent: " + err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "GRANT_INCONSISTENT", "message": "grant state inconsistent"})
 	case err != nil:
 		common.SysError("wischoicer subscription grant void failed: " + err.Error())
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "code": "GRANT_UNAVAILABLE", "message": "void failed"})
