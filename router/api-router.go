@@ -47,7 +47,17 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/rotate", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RotateEnterprisePAT)
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RevokeEnterprisePAT)
-	ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
+	// WIS-1060（RFC v1）: legacy PAT→session 入口的分阶段收口在注册处二选一。消费 boot
+	// 解析好的 common.LegacySsoPatDisabled（InitEnv 一次性读取，此处不重复读 env）：
+	// true（cutover/fallback）只挂 NoStore + 410 终止处理器；false/未设置原样注册旧链。
+	// 拒绝分支不挂 SsoRateLimit——429 不得遮蔽 410，也不消耗与 /sso/wischoicer/start
+	// 共享的 SSO 桶；组级 AnonymousRequestBodyLimit 先行，413（超限）/400（读流失败）
+	// 优先级保持不变。
+	if common.LegacySsoPatDisabled {
+		ssoRouter.POST("/sso/login", middleware.NoStore(), controller.SsoLoginGone)
+	} else {
+		ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
+	}
 	// RFC v4 §2 N1: SSO v2 浏览器入口。仅在 WischoicerSsoEnabled=true（boot 已校验 origin/
 	// authorize-url 合法）时挂载；SsoRateLimit 先于 handler（429 不建 flow，不写 auth_flows）。
 	// C2 authorize 走另一条 internal-auth group（N2/N4），不在此。
