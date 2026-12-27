@@ -111,19 +111,20 @@ func SsoLogin(c *gin.Context) {
 
 // SsoLoginGone is the rejection handler installed for POST /api/sso/login while
 // common.LegacySsoPatDisabled is true (WIS-1060, RFC v1 cutover/fallback stage):
-// the legacy PAT→session entry is closed. It answers 410 Gone with no-store and
-// nothing else — no redirect, no cookie, no session, no last-login update, and
-// no token validation. The ssoRouter group chain still runs first, so
-// AnonymousRequestBodyLimit keeps its priority: an oversized body is answered
-// 413 and an unreadable stream 400 before this handler is reached; any readable
-// body (valid or malformed JSON) gets 410. It is registered without SsoRateLimit
-// so rejection traffic never consumes the SSO bucket shared with
-// /api/sso/wischoicer/start.
+// the legacy PAT→session entry is closed. It is registered as the pair
+// middleware.NoStore() → SsoLoginGone, so the terminal 410 below carries
+// Cache-Control: no-store (ASVS 4.0.3 V8.2.1) and nothing else happens — no
+// redirect, no cookie, no session, no last-login update, no token validation.
+// The ssoRouter group chain still runs first, so AnonymousRequestBodyLimit keeps
+// its priority: an oversized body is answered 413 and an unreadable stream 400
+// before this handler is reached; any readable body (valid or malformed JSON)
+// gets 410. It is registered without SsoRateLimit so rejection traffic never
+// consumes the SSO bucket shared with /api/sso/wischoicer/start (RFC v1: no 429
+// may shadow the 410).
 func SsoLoginGone(c *gin.Context) {
-	setAuthNoStore(c)
-	c.JSON(http.StatusGone, gin.H{
+	c.AbortWithStatusJSON(http.StatusGone, gin.H{
 		"success": false,
-		"message": "legacy SSO login is no longer available",
+		"message": "Legacy PAT login is disabled",
 	})
 }
 

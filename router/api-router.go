@@ -49,11 +49,12 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RevokeEnterprisePAT)
 	// WIS-1060（RFC v1）: legacy PAT→session 入口的分阶段收口在注册处二选一。消费 boot
 	// 解析好的 common.LegacySsoPatDisabled（InitEnv 一次性读取，此处不重复读 env）：
-	// true（cutover/fallback）只注册 410 拒绝处理器；false/未设置原样注册旧链。
-	// 拒绝处理器不挂 SsoRateLimit——410 不消耗与 /sso/wischoicer/start 共享的 SSO 桶；
-	// 组级 AnonymousRequestBodyLimit 先行，413（超限）/400（读流失败）优先级保持不变。
+	// true（cutover/fallback）只挂 NoStore + 410 终止处理器；false/未设置原样注册旧链。
+	// 拒绝分支不挂 SsoRateLimit——429 不得遮蔽 410，也不消耗与 /sso/wischoicer/start
+	// 共享的 SSO 桶；组级 AnonymousRequestBodyLimit 先行，413（超限）/400（读流失败）
+	// 优先级保持不变。
 	if common.LegacySsoPatDisabled {
-		ssoRouter.POST("/sso/login", controller.SsoLoginGone)
+		ssoRouter.POST("/sso/login", middleware.NoStore(), controller.SsoLoginGone)
 	} else {
 		ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
 	}

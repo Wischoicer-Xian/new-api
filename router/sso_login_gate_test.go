@@ -71,6 +71,8 @@ func TestSsoLoginGateRegistrationStates(t *testing.T) {
 				engine.ServeHTTP(rec, req)
 
 				assert.Equal(t, http.StatusGone, rec.Code, rec.Body.String())
+				// RFC v1 契约的精确响应体：成功态 false + 固定 message，无任何附加字段。
+				assert.JSONEq(t, `{"success":false,"message":"Legacy PAT login is disabled"}`, rec.Body.String(), rec.Body.String())
 				assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 				assert.Empty(t, rec.Header().Get("Location"), "must not redirect")
 				assert.Empty(t, rec.Header().Values("Set-Cookie"), "must not write cookies")

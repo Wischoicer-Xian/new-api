@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bytes"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -274,9 +273,10 @@ func TestSsoLoginGoneHandlerContract(t *testing.T) {
 	db, user, pat := setupSsoTestDB(t)
 
 	engine := gin.New()
-	engine.POST("/api/sso/login", SsoLoginGone)
+	// 镜像生产注册对（router: NoStore → SsoLoginGone），no-store 断言才在控制器级有意义。
+	engine.POST("/api/sso/login", middleware.NoStore(), SsoLoginGone)
 
-	body, err := json.Marshal(map[string]any{"access_token": pat, "redirect": "/console"})
+	body, err := common.Marshal(map[string]any{"access_token": pat, "redirect": "/console"})
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/sso/login", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -285,6 +285,8 @@ func TestSsoLoginGoneHandlerContract(t *testing.T) {
 	engine.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusGone, rec.Code, rec.Body.String())
+	// RFC v1 契约的精确响应体：成功态 false + 固定 message，无任何附加字段。
+	assert.JSONEq(t, `{"success":false,"message":"Legacy PAT login is disabled"}`, rec.Body.String(), rec.Body.String())
 	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	assert.Empty(t, rec.Header().Get("Location"), "must not redirect")
 	assert.Empty(t, rec.Header().Values("Set-Cookie"), "must not write cookies")
