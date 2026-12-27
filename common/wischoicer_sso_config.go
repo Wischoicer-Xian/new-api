@@ -21,6 +21,7 @@ var (
 	// LegacySsoPatDisabled 控制 legacy POST /api/sso/login（PAT→session）的分阶段 sunset：
 	// pre/dual-track 透传（false）→ cutover/fallback 才 410（true）。与 WischoicerSsoEnabled
 	// 互不推导——独立 true/false。RFC v4 D1：绝不一开始静态 deny，按 gate 分阶段。
+	// 消费点：router.SetApiRouter 的 /sso/login 注册分支（WIS-1060）。
 	LegacySsoPatDisabled = false
 
 	// WischoicerSsoPublicOrigin 是 SSO callback 的公网**纯 origin**（https＋host，path 仅空或 /）。

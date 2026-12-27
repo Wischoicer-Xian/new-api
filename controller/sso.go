@@ -109,6 +109,24 @@ func SsoLogin(c *gin.Context) {
 	c.Redirect(http.StatusFound, redirectPath)
 }
 
+// SsoLoginGone is the rejection handler installed for POST /api/sso/login while
+// common.LegacySsoPatDisabled is true (WIS-1060, RFC v1 cutover/fallback stage):
+// the legacy PAT→session entry is closed. It answers 410 Gone with no-store and
+// nothing else — no redirect, no cookie, no session, no last-login update, and
+// no token validation. The ssoRouter group chain still runs first, so
+// AnonymousRequestBodyLimit keeps its priority: an oversized body is answered
+// 413 and an unreadable stream 400 before this handler is reached; any readable
+// body (valid or malformed JSON) gets 410. It is registered without SsoRateLimit
+// so rejection traffic never consumes the SSO bucket shared with
+// /api/sso/wischoicer/start.
+func SsoLoginGone(c *gin.Context) {
+	setAuthNoStore(c)
+	c.JSON(http.StatusGone, gin.H{
+		"success": false,
+		"message": "legacy SSO login is no longer available",
+	})
+}
+
 // safeSameOriginRedirect validates and normalizes a user-supplied redirect
 // target for use as a 302 Location, confining it to a same-origin path.
 //

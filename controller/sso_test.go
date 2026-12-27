@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -260,4 +262,36 @@ func TestSsoLogin_RetiredTokenCannotCreateSession(t *testing.T) {
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 	require.Equal(t, http.StatusUnauthorized, callSsoLogin(pat, "/").Code)
 	require.Zero(t, countUserSessions(t, user.Id))
+}
+
+// TestSsoLoginGoneHandlerContract pins the rejection handler's single-point
+// contract (WIS-1060): even a fully valid legacy request — the exact body the
+// old chain would use to mint a session — only gets 410 + no-store. No
+// redirect, no cookie, no session row, no last-login update, no token
+// validation. The 413/400 priority lives in the group middleware chain and is
+// pinned at the router level (TestSsoLoginGoneBodyProtectionPriority).
+func TestSsoLoginGoneHandlerContract(t *testing.T) {
+	db, user, pat := setupSsoTestDB(t)
+
+	engine := gin.New()
+	engine.POST("/api/sso/login", SsoLoginGone)
+
+	body, err := json.Marshal(map[string]any{"access_token": pat, "redirect": "/console"})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/sso/login", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusGone, rec.Code, rec.Body.String())
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	assert.Empty(t, rec.Header().Get("Location"), "must not redirect")
+	assert.Empty(t, rec.Header().Values("Set-Cookie"), "must not write cookies")
+
+	assert.Zero(t, countUserSessions(t, user.Id), "no session row may be created")
+
+	var after model.User
+	require.NoError(t, db.First(&after, user.Id).Error)
+	assert.Zero(t, after.LastLoginAt, "last login time must not be updated")
 }
