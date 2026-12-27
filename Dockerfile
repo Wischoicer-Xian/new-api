@@ -48,6 +48,7 @@ RUN set -eu; \
       bun install --frozen-lockfile --registry="$BUN_REGISTRY"; \
     fi
 COPY ./web ./
+COPY ./pkg/billingexpr/holiday-cn.json /build/pkg/billingexpr/holiday-cn.json
 COPY ./VERSION /build/VERSION
 RUN set -eu; \
     case "$NODE_BUILD_RESOURCE_MODE" in auto|low|normal) ;; *) echo "invalid NODE_BUILD_RESOURCE_MODE=$NODE_BUILD_RESOURCE_MODE (expected auto|low|normal)" >&2; exit 1 ;; esac; \
