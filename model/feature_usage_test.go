@@ -629,3 +629,21 @@ func TestFeatureUsageDetails_CarriesLogIDAndTaskID(t *testing.T) {
 		assert.Contains(t, item, "task_id", "items[%d]", i)
 	}
 }
+
+// split_by_token keeps one biz_task_id from merging logs paid by different keys.
+func TestGetFeatureUsageTasksSplitByToken(t *testing.T) {
+	base := int64(1_700_001_000)
+	const attr = `"internal_function":true,"source_service":"content-workstation","feature_code":"image_creation","operation_code":"image_creation.regenerate","biz_task_id":"task-shared","account_id":"acct"`
+	require.NoError(t, LOG_DB.Create(&Log{UserId: 7220, CreatedAt: base + 1, Type: LogTypeConsume, TokenId: 126, Quota: 44000, Other: `{"wischoicer":{` + attr + `,"app_user_id":"member-1","billing_stage":"submit"}}`}).Error)
+	require.NoError(t, LOG_DB.Create(&Log{UserId: 7220, CreatedAt: base + 2, Type: LogTypeConsume, TokenId: 65, Quota: 44000, Other: `{"wischoicer":{` + attr + `,"app_user_id":"owner-1","billing_stage":"submit"}}`}).Error)
+
+	merged, err := GetFeatureUsageTasks(7220, base, base+100, FeatureUsageTasksFilter{}, 1, 20)
+	require.NoError(t, err)
+	require.Len(t, merged.Items, 1, "default keeps task-level aggregation")
+	assert.Equal(t, 88000, merged.Items[0].Quota)
+
+	split, err := GetFeatureUsageTasks(7220, base, base+100, FeatureUsageTasksFilter{SplitByToken: true}, 1, 20)
+	require.NoError(t, err)
+	require.Len(t, split.Items, 2, "split_by_token separates different paying keys")
+	assert.ElementsMatch(t, []int{65, 126}, []int{split.Items[0].TokenID, split.Items[1].TokenID})
+}

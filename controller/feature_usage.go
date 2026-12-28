@@ -159,6 +159,7 @@ func featureUsageTasks(c *gin.Context, managed bool) {
 		OperationCode:       c.Query("operation_code"),
 		TokenID:             tokenID,
 		IncludeUnattributed: includeUnattributed,
+		SplitByToken:        managed && c.Query("split_by_token") == "true",
 	}, page, pageSize)
 	if err != nil {
 		common.ApiError(c, err)
