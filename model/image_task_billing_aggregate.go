@@ -45,6 +45,26 @@ type ImageTaskReserveCommand struct {
 	Now               int64
 }
 
+// imageTaskPrivateDataProjection is the Task.PrivateData compatibility
+// projection of an image task. Besides the funding source and token it carries
+// the submit request id and the attribution, which the task receipt reads for
+// subject.request_id, its log entries and attribution.
+func imageTaskPrivateDataProjection(fundingSource string, tokenID, subscriptionID int, requestID string, attribution json.RawMessage) TaskPrivateData {
+	projection := TaskPrivateData{
+		BillingSource:   fundingSource,
+		TokenId:         tokenID,
+		SubscriptionId:  subscriptionID,
+		SubmitRequestId: requestID,
+	}
+	if len(attribution) > 0 {
+		var attr common.WischoicerAttribution
+		if err := common.Unmarshal(attribution, &attr); err == nil && attr.IsAttributed() {
+			projection.Wischoicer = &attr
+		}
+	}
+	return projection
+}
+
 // ImageTaskReserveOutcome is the result of a reserve command.
 type ImageTaskReserveOutcome struct {
 	Task                *Task
@@ -248,11 +268,7 @@ func ReserveImageTask(ctx context.Context, cmd ImageTaskReserveCommand) (ImageTa
 			}
 
 			// Set Task.PrivateData compatibility projection (§5.3: derived, not truth).
-			task.PrivateData = TaskPrivateData{
-				BillingSource:  fundingSource,
-				TokenId:        cmd.CreationTokenID,
-				SubscriptionId: subscriptionID,
-			}
+			task.PrivateData = imageTaskPrivateDataProjection(fundingSource, cmd.CreationTokenID, subscriptionID, cmd.RequestID, cmd.Attribution)
 			if err := tx.Model(task).Where("id = ?", task.ID).Update("private_data", task.PrivateData).Error; err != nil {
 				return fmt.Errorf("%w: update task projection: %v", ErrImageTaskBillingData, err)
 			}

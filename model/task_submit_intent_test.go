@@ -114,6 +114,32 @@ func TestTaskSubmitIntentRecoverableStates(t *testing.T) {
 	assert.Equal(t, int64(2), count)
 }
 
+// 回收一条被拒绝的意向：令牌换成这次提交的令牌，回执时间窗也从这次提交起算。
+func TestCreateOrGetTaskSubmitIntentReclaimsRejectedForTheNewToken(t *testing.T) {
+	db := setupTaskSubmitIntentTestDB(t)
+	const old = int64(100)
+	_, first, err := CreateOrGetTaskSubmitIntent(&TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-1", RequestHash: "hash-a", TokenId: 11})
+	require.NoError(t, err)
+	require.NoError(t, MarkTaskSubmitIntentOutcome(first.ID, TaskSubmitIntentStateRejected, "local"))
+	require.NoError(t, db.Model(&TaskSubmitIntent{}).Where("id = ?", first.ID).Updates(map[string]any{
+		"created_at": old, "public_task_id": "stale_public", "upstream_task_id": "stale_upstream",
+	}).Error)
+
+	created, reclaimed, err := CreateOrGetTaskSubmitIntent(&TaskSubmitIntent{OwnerUserID: 1, Operation: "op", IdempotencyKey: "key-1", RequestHash: "hash-a", TokenId: 22})
+	require.NoError(t, err)
+	require.True(t, created)
+	require.Equal(t, first.ID, reclaimed.ID, "the rejected intent row is reused")
+
+	var stored TaskSubmitIntent
+	require.NoError(t, db.First(&stored, first.ID).Error)
+	assert.Equal(t, TaskSubmitIntentStateRecording, stored.State)
+	assert.Equal(t, 22, stored.TokenId, "the reusing token owns the receipt lookup")
+	assert.Greater(t, stored.CreatedAt, old, "the receipt lookback starts with this submission")
+	assert.Empty(t, stored.PublicTaskID)
+	assert.Empty(t, stored.UpstreamTaskID)
+	assert.Empty(t, stored.FailureCategory)
+}
+
 func TestInlineArtifactConflictRollsBackTask(t *testing.T) {
 	db := setupTaskSubmitIntentTestDB(t)
 	require.NoError(t, db.AutoMigrate(&Task{}, &TaskArtifactBlob{}))

@@ -582,3 +582,68 @@ func TestFeatureUsageAnalytics_UnknownFeatureAutoEnters(t *testing.T) {
 	}
 	assert.True(t, hasFuturePoint, "未知 feature 必须出现在 points，无需改前端枚举")
 }
+
+// WIS #83 / #88（§2.9）：明细带 log_id 与 task_id（other.task_id），fee-read 才能按提供方回执 ID 去重。
+// 两个字段是增量：request 阶段没有任务，task_id 为 null。
+func TestFeatureUsageDetails_CarriesLogIDAndTaskID(t *testing.T) {
+	baseTs := int64(1_700_000_600)
+	seedFeatureUsageLogs(t, 7137, baseTs)
+	require.NoError(t, LOG_DB.Create(&Log{
+		UserId: 7137, CreatedAt: baseTs + 70, Type: LogTypeRefund, ModelName: "doubao-seedance", Quota: 30,
+		RequestId: "req-submit",
+		Other: common.MapToJsonStr(map[string]any{
+			"task_id": "task_fee_dedup", "provider_task_id": "upstream-task-2",
+			"wischoicer": map[string]any{
+				"schema_version": 1, "source_service": "content-workstation", "internal_function": true,
+				"feature_code": "merch_video_clone", "operation_code": "step", "biz_task_id": "biz-1",
+				"account_id": "acct-1", "app_user_id": "acct-1", "billing_stage": common.WischoicerStageRefund,
+			},
+		}),
+	}).Error)
+
+	res, err := GetFeatureUsageDetails(7137, baseTs, baseTs+1000, FeatureUsageDetailsFilter{}, 1, 100)
+	require.NoError(t, err)
+
+	var withTask, withoutTask int
+	for _, item := range res.Items {
+		assert.NotZero(t, item.LogID, "every detail item names its usage log")
+		if item.TaskID != nil {
+			assert.Equal(t, "task_fee_dedup", *item.TaskID)
+			withTask++
+		} else {
+			withoutTask++
+		}
+	}
+	assert.Equal(t, 1, withTask)
+	assert.Equal(t, 5, withoutTask, "logs without other.task_id report no task")
+
+	wire, err := json.Marshal(res)
+	require.NoError(t, err)
+	var parsed struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(wire, &parsed))
+	require.Len(t, parsed.Items, 6)
+	for i, item := range parsed.Items {
+		assert.Contains(t, item, "log_id", "items[%d]", i)
+		assert.Contains(t, item, "task_id", "items[%d]", i)
+	}
+}
+
+// split_by_token keeps one biz_task_id from merging logs paid by different keys.
+func TestGetFeatureUsageTasksSplitByToken(t *testing.T) {
+	base := int64(1_700_001_000)
+	const attr = `"internal_function":true,"source_service":"content-workstation","feature_code":"image_creation","operation_code":"image_creation.regenerate","biz_task_id":"task-shared","account_id":"acct"`
+	require.NoError(t, LOG_DB.Create(&Log{UserId: 7220, CreatedAt: base + 1, Type: LogTypeConsume, TokenId: 126, Quota: 44000, Other: `{"wischoicer":{` + attr + `,"app_user_id":"member-1","billing_stage":"submit"}}`}).Error)
+	require.NoError(t, LOG_DB.Create(&Log{UserId: 7220, CreatedAt: base + 2, Type: LogTypeConsume, TokenId: 65, Quota: 44000, Other: `{"wischoicer":{` + attr + `,"app_user_id":"owner-1","billing_stage":"submit"}}`}).Error)
+
+	merged, err := GetFeatureUsageTasks(7220, base, base+100, FeatureUsageTasksFilter{}, 1, 20)
+	require.NoError(t, err)
+	require.Len(t, merged.Items, 1, "default keeps task-level aggregation")
+	assert.Equal(t, 88000, merged.Items[0].Quota)
+
+	split, err := GetFeatureUsageTasks(7220, base, base+100, FeatureUsageTasksFilter{SplitByToken: true}, 1, 20)
+	require.NoError(t, err)
+	require.Len(t, split.Items, 2, "split_by_token separates different paying keys")
+	assert.ElementsMatch(t, []int{65, 126}, []int{split.Items[0].TokenID, split.Items[1].TokenID})
+}

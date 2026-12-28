@@ -16,11 +16,14 @@ func SetTaskRouter(router *gin.Engine) {
 	taskSubmitRouter.Use(middleware.RouteTag("relay"), middleware.TokenAuth())
 	{
 		taskSubmitRouter.POST("/:key", middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), controller.RelayTask)
+		// WIS-ONLY: resolve the plugin from the model, then run the same chain.
+		taskSubmitRouter.POST("/_auto", controller.ResolveAutoTaskPluginKey(), middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), controller.RelayTask)
 	}
 
 	taskReadRouter := router.Group("/v1/tasks")
 	taskReadRouter.Use(middleware.RouteTag("relay"), middleware.TokenAuth())
 	{
+		taskReadRouter.GET("/image-models", controller.ListWisImageModels)
 		taskReadRouter.GET("/:key", controller.GetTask)
 		taskReadRouter.GET("/:key/artifacts", controller.GetTaskArtifacts)
 	}

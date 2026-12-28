@@ -17,15 +17,14 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// imageRevisionBuilderForTest mirrors the controller builder for the model
-// package's transactional save path: build a revision when the channel carries
-// an image execution config, nil otherwise. The adapter version is supplied
-// directly because the service registry lives outside the model package.
+// imageRevisionBuilderForTest always freezes a revision so the model package's
+// transactional save path is exercised end to end. Which channels opt in is a
+// controller policy (task-plugin binding), not a model concern, so the gating
+// tests below supply their own type-aware builder. The adapter version is
+// supplied directly because the service registry lives outside the model
+// package.
 func imageRevisionBuilderForTest(version string) ChannelRevisionBuilder {
 	return func(ch *Channel) (*ChannelRevisionCreate, error) {
-		if len(ch.ImageExecutionConfigBytes()) == 0 {
-			return nil, nil
-		}
 		input, err := ch.BuildImageChannelRevision(version)
 		if err != nil {
 			return nil, err
@@ -36,14 +35,12 @@ func imageRevisionBuilderForTest(version string) ChannelRevisionBuilder {
 
 func newImageChannelForTest(t *testing.T, name string) Channel {
 	t.Helper()
-	cfg := `{"defaults":{"generation":"sync","edit":"sync"}}`
 	return Channel{
-		Type:                 1, // ChannelTypeOpenAI
-		Key:                  "test-key",
-		Name:                 name,
-		Group:                "default",
-		Models:               "gpt-image-1",
-		ImageExecutionConfig: &cfg,
+		Type:   1, // ChannelTypeOpenAI
+		Key:    "test-key",
+		Name:   name,
+		Group:  "default",
+		Models: "gpt-image-1",
 	}
 }
 
@@ -373,18 +370,16 @@ func TestUpdateChannelWithImageRevision_BuilderErrorRollsBackUpdate(t *testing.T
 
 func TestImageRevision_FreezesRuntimeProviderFields(t *testing.T) {
 	truncateChannelRevisions(t)
-	cfg := `{"defaults":{"generation":"sync","edit":"sync"}}`
 	paramBefore := `{"quality":"standard"}`
 	headerBefore := `{"X-Tenant":"t1"}`
 	ch := Channel{
-		Type:                 1,
-		Key:                  "k",
-		Name:                 "freeze",
-		Group:                "default",
-		Models:               "m1",
-		ImageExecutionConfig: &cfg,
-		ParamOverride:        &paramBefore,
-		HeaderOverride:       &headerBefore,
+		Type:           1,
+		Key:            "k",
+		Name:           "freeze",
+		Group:          "default",
+		Models:         "m1",
+		ParamOverride:  &paramBefore,
+		HeaderOverride: &headerBefore,
 	}
 	require.NoError(t, InsertChannelWithImageRevision(&ch, imageRevisionBuilderForTest("v1")))
 
@@ -495,10 +490,9 @@ func TestUpdateChannelWithImageRevisionLocked_AppendUsesCurrentKeyAndKeepsStatus
 
 func TestBatchInsertChannelsWithImageRevision_AllSucceed(t *testing.T) {
 	truncateChannelRevisions(t)
-	cfg := `{"defaults":{"generation":"sync"}}`
 	channels := []Channel{
-		{Type: 1, Key: "k1", Name: "ok1", Group: "default", Models: "m", ImageExecutionConfig: &cfg},
-		{Type: 1, Key: "k2", Name: "ok2", Group: "default", Models: "m", ImageExecutionConfig: &cfg},
+		{Type: 1, Key: "k1", Name: "ok1", Group: "default", Models: "m"},
+		{Type: 1, Key: "k2", Name: "ok2", Group: "default", Models: "m"},
 	}
 	require.NoError(t, BatchInsertChannelsWithImageRevision(channels, imageRevisionBuilderForTest("v1")))
 
@@ -513,11 +507,10 @@ func TestBatchInsertChannelsWithImageRevision_AllSucceed(t *testing.T) {
 
 func TestBatchInsertChannelsWithImageRevision_NthFailureRollsBackWholeBatch(t *testing.T) {
 	truncateChannelRevisions(t)
-	cfg := `{"defaults":{"generation":"sync"}}`
 	channels := []Channel{
-		{Type: 1, Key: "k1", Name: "b1", Group: "default", Models: "m", ImageExecutionConfig: &cfg},
-		{Type: 1, Key: "k2", Name: "b2", Group: "default", Models: "m", ImageExecutionConfig: &cfg},
-		{Type: 1, Key: "k3", Name: "b3", Group: "default", Models: "m", ImageExecutionConfig: &cfg},
+		{Type: 1, Key: "k1", Name: "b1", Group: "default", Models: "m"},
+		{Type: 1, Key: "k2", Name: "b2", Group: "default", Models: "m"},
+		{Type: 1, Key: "k3", Name: "b3", Group: "default", Models: "m"},
 	}
 	// Builder fails on the 2nd channel, after the 1st is already created in tx.
 	calls := 0
@@ -545,30 +538,4 @@ func TestBatchInsertChannelsWithImageRevision_NthFailureRollsBackWholeBatch(t *t
 	var revCount int64
 	require.NoError(t, DB.Model(&ChannelRevision{}).Count(&revCount).Error)
 	assert.Zero(t, revCount)
-}
-
-func TestUpdateChannelWithImageRevision_ExplicitNullClearPersists(t *testing.T) {
-	truncateChannelRevisions(t)
-	ch := newImageChannelForTest(t, "img-clear")
-	require.NoError(t, InsertChannelWithImageRevision(&ch, imageRevisionBuilderForTest("v1")))
-	require.Equal(t, countRevisions(t, ch.Id), int64(1))
-	originalAbilityCount := countAbilities(t, ch.Id)
-
-	// Simulate an explicit PATCH {image_execution_config: null}: the field is
-	// cleared and the controller lists it in nullColumns so the write path
-	// persists SQL NULL instead of silently keeping the old value (GORM struct
-	// Updates would otherwise skip the nil pointer).
-	ch.ImageExecutionConfig = nil
-	err := UpdateChannelWithImageRevision(&ch, []string{"image_execution_config"}, imageRevisionBuilderForTest("v1"))
-	require.NoError(t, err)
-
-	// Re-query the DB and assert the column is actually NULL, not the old config.
-	var dbCh Channel
-	require.NoError(t, DB.First(&dbCh, ch.Id).Error)
-	assert.Nil(t, dbCh.ImageExecutionConfig, "explicit null must persist as SQL NULL, not the prior value")
-
-	// Clearing the config makes the channel non-image-capable: no new revision.
-	assert.Equal(t, countRevisions(t, ch.Id), int64(1), "no new revision after clearing config")
-	// Abilities are untouched by the config clear.
-	assert.Equal(t, originalAbilityCount, countAbilities(t, ch.Id))
 }

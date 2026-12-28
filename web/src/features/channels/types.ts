@@ -91,6 +91,7 @@ export const channelSchema = z.object({
   tag: z.string().nullish(),
   setting: z.string().nullish(),
   param_override: z.string().nullish(),
+  has_param_override: z.boolean().optional(),
   header_override: z.string().nullish(),
   remark: z.string().default(''),
   max_input_tokens: z.number().default(0),
@@ -101,7 +102,6 @@ export const channelSchema = z.object({
     multi_key_mode: 'random',
   }),
   settings: z.string().default('{}'), // other_settings JSON
-  image_execution_config: z.string().nullish(), // image task execution config JSON
 })
 
 export type Channel = z.infer<typeof channelSchema>

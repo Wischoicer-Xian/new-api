@@ -1,0 +1,8 @@
+version: 2
+
+ruleDirs:
+  - .
+
+testConfig:
+  testDirs:
+    - fixtures

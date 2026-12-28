@@ -20,7 +20,10 @@ For commercial licensing, please contact support@quantumnous.com
 // Wallet Type Definitions
 // ============================================================================
 
-import type { WischoicerWalletRechargeView } from './lib/wischoicer-recharge'
+import type {
+  WischoicerRechargePromotion,
+  WischoicerWalletRechargeView,
+} from './lib/wischoicer-recharge'
 
 /**
  * Generic API response
@@ -259,8 +262,10 @@ export interface TopupRecord {
   id: number
   /** User ID */
   user_id: number
-  /** Topup amount (quota) */
+  /** Price units at checkout, including fractional purchases. */
   amount: number
+  /** Exact credit on orders created with a quota snapshot. */
+  credit_quota?: number
   /** Payment amount (actual money paid) */
   money: number
   /** Trade/order number */
@@ -323,3 +328,7 @@ export interface WischoicerRechargeListData {
 /** Recharge history list response. */
 export type WischoicerRechargeListResponse =
   ApiResponse<WischoicerRechargeListData>
+
+/** Read-only promotion config response (GET /api/wallet/recharges/promotion). */
+export type WischoicerRechargePromotionResponse =
+  ApiResponse<WischoicerRechargePromotion>

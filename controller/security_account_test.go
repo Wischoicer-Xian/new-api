@@ -33,6 +33,7 @@ import (
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -913,4 +914,27 @@ func TestSecurityAccountUnbindPreservesUsableLoginMethod(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFrontendSelfPasswordChangeRehashesBcryptShapedPassword 钉住 I5：前台自助
+// 改密传入完整 BCrypt 形态字符串时仍按明文重新哈希，原串可登录。
+func TestFrontendSelfPasswordChangeRehashesBcryptShapedPassword(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	hash, err := bcrypt.GenerateFromPassword([]byte("self-change-plaintext"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	credential := string(hash)
+	proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopePasswordChange}, service.VerificationMethodPassword)
+	body, err := common.Marshal(map[string]string{"password": credential, "original_password": "enrollment-password"})
+	require.NoError(t, err)
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self", string(body), proof, identity, UpdateSelf)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	stored, err := model.GetUserById(user.Id, true)
+	require.NoError(t, err)
+	assert.NotEqual(t, credential, stored.Password, "public password change must re-hash even a BCrypt-shaped string")
+	assert.True(t, common.ValidatePasswordAndHash(credential, stored.Password), "the original string must authenticate")
+	assert.False(t, common.ValidatePasswordAndHash("self-change-plaintext", stored.Password))
 }

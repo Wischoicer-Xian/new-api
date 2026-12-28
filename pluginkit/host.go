@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"math"
+	"runtime"
 	"slices"
 	"sync/atomic"
 
@@ -22,13 +23,11 @@ var TypesV1 []byte
 
 // New API channel types a plugin may not declare in meta.channelTypes: a
 // task-plugin channel binds a plugin by key, and a type-60 New API channel
-// extends with plugins through its own setting. The fork keeps the
-// ApiNebula async image provider on 61 and moved the task-plugin channel to
-// 62, so this copy follows constant.ChannelTypeTaskPlugin instead of the
-// upstream number.
+// extends with plugins through its own setting. The task-plugin channel
+// number mirrors the upstream constant.ChannelTypeTaskPlugin.
 const (
 	ChannelTypeNewAPI     = 60
-	ChannelTypeTaskPlugin = 62
+	ChannelTypeTaskPlugin = 61
 )
 
 // MaxPluginKeyLength is the longest plugin key, in bytes.
@@ -55,12 +54,13 @@ func NewAPIReservedKeys() []string {
 }
 
 // Bounds of the usage facts a plugin reports and of its usage examples:
-// second facts at most MaxUsageSeconds, count facts at most MaxUsageCount,
-// token and credit facts at most MaxUsageQuota.
+// seconds default to one hour. Long recordings may have up to 12 hours
+// per independently metered track, bounded by the host's count limit.
 const (
-	MaxUsageSeconds = 3600
-	MaxUsageCount   = dto.MaxImageN
-	MaxUsageQuota   = math.MaxInt32
+	MaxUsageSeconds          = 3600
+	MaxUsageCount            = dto.MaxImageN
+	MaxUsageQuota            = math.MaxInt32
+	MaxAggregateUsageSeconds = 12 * 60 * 60 * MaxUsageCount
 )
 
 // Host is what the gateway running the plugins sets for all of them. A zero
@@ -70,6 +70,19 @@ type Host struct {
 	// may keep; 0 or less means no limit. Nil keeps 512 MiB. It is read when
 	// a runtime is created.
 	MemoryLimit func() int64
+	// Concurrency is how many JavaScript hook calls one plugin may run at
+	// once when Options.Concurrency is not set; 0 or less picks
+	// GOMAXPROCS clamped to [DefaultConcurrency, 32]. It is read dynamically,
+	// so values loaded after startup plugins compile still apply.
+	Concurrency func() int
+	// MaxParked is how many hook calls of one plugin may lend their execution
+	// slot while waiting in utils.fetch or utils.mediaText when
+	// Options.MaxParked is not set; 0 or less picks max(64, concurrency*4).
+	MaxParked func() int
+	// IdlePoolSize is how many idle runtimes one plugin keeps between calls
+	// when Options.IdlePoolSize is not set; 0 or less matches its effective
+	// concurrency.
+	IdlePoolSize func() int
 	// MaxRequestBodyBytes bounds a request a converter builds; 0 or less
 	// keeps 128 MiB. It is read on every conversion.
 	MaxRequestBodyBytes func() int
@@ -129,6 +142,42 @@ func callMemoryLimit() int64 {
 		return 512 << 20
 	}
 	return max(limit(), 0)
+}
+
+const (
+	defaultMaxAutoConcurrency = 32
+	defaultMinParked          = 64
+	defaultParkedMultiplier   = 4
+)
+
+func hostConcurrency() int {
+	if limit := hostConfig().Concurrency; limit != nil {
+		if n := limit(); n > 0 {
+			return n
+		}
+	}
+	return min(max(runtime.GOMAXPROCS(0), DefaultConcurrency), defaultMaxAutoConcurrency)
+}
+
+func hostMaxParked(concurrency int) int {
+	if limit := hostConfig().MaxParked; limit != nil {
+		if n := limit(); n > 0 {
+			return n
+		}
+	}
+	if concurrency > math.MaxInt/defaultParkedMultiplier {
+		return math.MaxInt
+	}
+	return max(defaultMinParked, concurrency*defaultParkedMultiplier)
+}
+
+func hostIdlePoolSize(concurrency int) int {
+	if limit := hostConfig().IdlePoolSize; limit != nil {
+		if n := limit(); n > 0 {
+			return n
+		}
+	}
+	return concurrency
 }
 
 func maxConvertedBodyBytes() int {

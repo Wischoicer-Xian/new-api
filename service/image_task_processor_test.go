@@ -93,14 +93,13 @@ func seedReservedProcessorExecution(t *testing.T, ownerID, tokenID int) *model.I
 
 	const chID = 8401
 	require.NoError(t, model.DB.Create(&model.Channel{
-		Id: chID, Type: constant.ChannelTypeApiNebula, Status: common.ChannelStatusEnabled,
+		Id: chID, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
 		Group: "default", Models: "dall-e-3", Key: "sk-channel",
 	}).Error)
-	cfg := `{"defaults":{"generation":"async_task","edit":"async_task"}}`
 	require.NoError(t, model.DB.Create(&model.ChannelRevision{
-		ChannelID: chID, RevisionNumber: 1, Endpoint: "https://apinebula.test",
+		ChannelID: chID, RevisionNumber: 1, Endpoint: "https://provider.test",
 		CredentialRef: "channel:" + itoa(chID), AdapterVersion: procTestAdapterVersion,
-		Settings: mustImageRevisionSettings(t, cfg),
+		Settings: mustImageRevisionSettings(t),
 	}).Error)
 
 	var rev model.ChannelRevision

@@ -2,6 +2,7 @@ package pluginkit
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -97,9 +98,11 @@ type Meta struct {
 	FetchMode            string                      `json:"fetchMode"`
 	AllowedHosts         []string                    `json:"allowedHosts"`
 	Upstreams            []string                    `json:"upstreams,omitempty"`
+	EarlyNativeError     bool                        `json:"earlyNativeError,omitempty"`
 	Routes               []Route                     `json:"routes"`
 	Protocols            []ProtocolClaim             `json:"protocols"`
 	UsageSchema          map[string]UsageFieldSchema `json:"usageSchema,omitempty"`
+	ImageCapabilities    *ImageCapabilities          `json:"imageCapabilities,omitempty"`
 	UsageExamples        []UsageExample              `json:"usageExamples,omitempty"`
 	UsageProfiles        []UsageProfile              `json:"usageProfiles,omitempty"`
 	Auth                 AuthMeta                    `json:"auth"`
@@ -469,15 +472,65 @@ type AuthMeta struct {
 type UsageFieldSchema struct {
 	Type        string                   `json:"type,omitempty"`
 	Unit        string                   `json:"unit,omitempty"`
+	MaxSeconds  int                      `json:"maxSeconds,omitempty"`
 	UnitLabel   LocalizedText            `json:"unitLabel,omitempty"`
 	Enum        []string                 `json:"enum,omitempty"`
 	Description LocalizedText            `json:"description,omitempty"`
 	EnumLabels  map[string]LocalizedText `json:"enumLabels,omitempty"`
 }
 
+// ImageCapabilities declares the image operations, aspect ratios and default
+// size a task plugin serves. An uploaded plugin's capabilities reach the host
+// through its meta, so readiness endpoints never guess from a model name.
+type ImageCapabilities struct {
+	Operations         []string          `json:"supported_operations,omitempty"`
+	AspectRatios       []string          `json:"supported_aspect_ratios,omitempty"`
+	DefaultSize        string            `json:"default_size,omitempty"`
+	DefaultSizeByModel map[string]string `json:"default_size_by_model,omitempty"`
+	SynchronousModels  []string          `json:"synchronous_models,omitempty"`
+	DefaultAspectRatio string            `json:"default_aspect_ratio,omitempty"`
+}
+
+// DefaultSizeFor reports the plugin-declared default size of one model.
+func (c ImageCapabilities) DefaultSizeFor(model string) string {
+	if size, ok := c.DefaultSizeByModel[model]; ok {
+		return size
+	}
+	return c.DefaultSize
+}
+
+// NeedsArtifactStorage reports whether this model's submit result is an
+// inline image that the host must persist with the task row.
+func (c ImageCapabilities) NeedsArtifactStorage(model string) bool {
+	return slices.Contains(c.SynchronousModels, model)
+}
+
+// NumberLimit is the inclusive ceiling used for usage examples, price
+// validation and runtime billing of a numeric field.
+func (field UsageFieldSchema) NumberLimit() int {
+	switch field.Unit {
+	case "count":
+		return MaxUsageCount
+	case "token", "credit":
+		return MaxUsageQuota
+	case "second":
+		if field.MaxSeconds > 0 {
+			return min(field.MaxSeconds, MaxAggregateUsageSeconds)
+		}
+	}
+	return MaxUsageSeconds
+}
+
 type LoadedPlugin struct {
 	Meta   Meta
 	Engine *Engine
+}
+
+// MediaReadHash is the SHA-256 of the exact source requesting media-read@1,
+// or empty when the plugin does not request it. The host may approve this
+// source separately for each instance.
+func (p *LoadedPlugin) MediaReadHash() string {
+	return p.Engine.mediaReadHash
 }
 
 // UsesSubmitEventDelta reports whether SSE submissions go through
@@ -518,6 +571,12 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 			return nil, fmt.Errorf("plugin %s export %q is not a function", meta.Key, stage)
 		}
 		meta.transformHooks = append(meta.transformHooks, stage)
+	}
+	if slices.Contains(meta.RequiredCapabilities, CapabilityMediaRead) {
+		if !slices.ContainsFunc(meta.transformHooks, func(hook string) bool { return slices.Contains(TransformStages, hook) }) {
+			return nil, fmt.Errorf("plugin %s media-read@1 requires ingress, request, outbound or egress", meta.Key)
+		}
+		engine.mediaReadHash = fmt.Sprintf("%x", sha256.Sum256([]byte(source)))
 	}
 	if configSchema != nil {
 		if !meta.HasTransformPart() {
@@ -642,6 +701,21 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 			if !has {
 				return nil, fmt.Errorf("plugin %s route %s %s references missing native %s %q", meta.Key, route.Method, route.Path, kind, member)
 			}
+		}
+	}
+	requiresError := ""
+	if meta.EarlyNativeError {
+		requiresError = "earlyNativeError"
+	} else if slices.ContainsFunc(meta.Routes, func(r Route) bool { return r.UpstreamError == RouteUpstreamErrorStructured }) {
+		requiresError = "upstreamError"
+	}
+	if requiresError != "" {
+		has, hasErr := engine.HasCallablePath(context.Background(), "native", "error")
+		if hasErr != nil {
+			return nil, hasErr
+		}
+		if !has {
+			return nil, fmt.Errorf("plugin %s meta %s requires native.error", meta.Key, requiresError)
 		}
 	}
 	for _, claim := range meta.Protocols {
@@ -774,7 +848,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 }
 
 // A provider without a task part may declare routes only for reads.
-var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "auth", "channelTypes", "upstreams"}
+var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "channelTypes", "upstreams", "earlyNativeError"}
 
 // ProviderHooks are the optional credential, relay and channel exports of a
 // plugin.
@@ -870,6 +944,14 @@ func cloneMeta(meta Meta) Meta {
 		profile.Schema = CloneUsageSchema(profile.Schema)
 		profile.Examples = CloneUsageExamples(profile.Examples)
 	}
+	if meta.ImageCapabilities != nil {
+		capabilities := *meta.ImageCapabilities
+		capabilities.Operations = slices.Clone(capabilities.Operations)
+		capabilities.AspectRatios = slices.Clone(capabilities.AspectRatios)
+		capabilities.DefaultSizeByModel = maps.Clone(capabilities.DefaultSizeByModel)
+		capabilities.SynchronousModels = slices.Clone(capabilities.SynchronousModels)
+		meta.ImageCapabilities = &capabilities
+	}
 	meta.Relay = cloneRelayRoutes(meta.Relay)
 	meta.RelayDefaultOff = slices.Clone(meta.RelayDefaultOff)
 	meta.transformHooks = slices.Clone(meta.transformHooks)
@@ -937,8 +1019,8 @@ func (e *UnknownMetaFieldError) Error() string {
 // v1.schema.json.
 var metaFields = []string{
 	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
-	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
-	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "auth", "relay", "configSchema", "optional",
+	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams", "earlyNativeError",
+	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "imageCapabilities", "auth", "relay", "configSchema", "optional",
 	"scope", "samples", "channelConfig", "keyHint",
 }
 
@@ -1059,6 +1141,11 @@ func decodeMeta(value any) (Meta, error) {
 	if err != nil {
 		return Meta{}, err
 	}
+	if value, exists := object["earlyNativeError"]; exists {
+		if meta.EarlyNativeError, ok = value.(bool); !ok {
+			return Meta{}, fmt.Errorf("plugin meta earlyNativeError must be a boolean")
+		}
+	}
 	meta.Routes, err = decodeRoutes(object["routes"])
 	if err != nil {
 		return Meta{}, err
@@ -1072,6 +1159,12 @@ func decodeMeta(value any) (Meta, error) {
 	}
 	if usageSchema, exists := object["usageSchema"]; exists {
 		meta.UsageSchema, err = decodeUsageSchema(usageSchema)
+		if err != nil {
+			return Meta{}, err
+		}
+	}
+	if capabilities, exists := object["imageCapabilities"]; exists {
+		meta.ImageCapabilities, err = decodeImageCapabilities(capabilities)
 		if err != nil {
 			return Meta{}, err
 		}
@@ -1616,7 +1709,7 @@ func decodeUsageSchema(value any) (map[string]UsageFieldSchema, error) {
 		}
 		for key := range fieldObject {
 			switch key {
-			case "type", "unit", "unitLabel", "enum", "description", "enumLabels":
+			case "type", "unit", "maxSeconds", "unitLabel", "enum", "description", "enumLabels":
 			default:
 				return nil, fmt.Errorf("plugin meta usageSchema field %q has unknown property %q", name, key)
 			}
@@ -1628,6 +1721,14 @@ func decodeUsageSchema(value any) (map[string]UsageFieldSchema, error) {
 		}
 		if field.Unit, err = stringMetaField(fieldObject, "unit"); err != nil {
 			return nil, err
+		}
+		if _, present := fieldObject["maxSeconds"]; present {
+			if field.MaxSeconds, err = integerMetaField(fieldObject, "maxSeconds"); err != nil {
+				return nil, err
+			}
+			if field.MaxSeconds == 0 {
+				return nil, fmt.Errorf("plugin meta usageSchema field %q maxSeconds must be positive", name)
+			}
 		}
 		if field.UnitLabel, err = localizedTextMetaField(fieldObject, "unitLabel", maxUsageFieldDescriptionRunes); err != nil {
 			return nil, err
@@ -1663,6 +1764,14 @@ func decodeUsageSchema(value any) (map[string]UsageFieldSchema, error) {
 }
 
 func validateUsageFieldSchema(name string, field UsageFieldSchema) error {
+	if field.MaxSeconds != 0 {
+		if field.Type != "number" || field.Unit != "second" {
+			return fmt.Errorf("plugin meta usageSchema field %q maxSeconds requires a number field with second unit", name)
+		}
+		if field.MaxSeconds < 1 || field.MaxSeconds > MaxAggregateUsageSeconds {
+			return fmt.Errorf("plugin meta usageSchema field %q maxSeconds must be between 1 and %d", name, MaxAggregateUsageSeconds)
+		}
+	}
 	if field.UnitLabel != nil {
 		if field.Type != "number" || field.Unit != "count" || field.Enum != nil {
 			return fmt.Errorf("plugin meta usageSchema field %q unitLabel requires a number field with count unit", name)
@@ -1837,13 +1946,7 @@ func validateUsageExampleValue(value any, field UsageFieldSchema) error {
 	if math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
 		return fmt.Errorf("must be a finite non-negative number")
 	}
-	limit := float64(MaxUsageSeconds)
-	if field.Unit == "count" {
-		limit = float64(MaxUsageCount)
-	} else if field.Unit == "token" || field.Unit == "credit" {
-		limit = float64(MaxUsageQuota)
-	}
-	if number > limit {
+	if number > float64(field.NumberLimit()) {
 		return fmt.Errorf("exceeds the host limit")
 	}
 	return nil
@@ -1883,7 +1986,7 @@ func decodeRoutes(value any) ([]Route, error) {
 		for key := range object {
 			switch key {
 			case "method", "path", "type", "render":
-			case "action", "decode", "taskIdParam", "models", "retainResult":
+			case "action", "decode", "taskIdParam", "models", "retainResult", "missing", "upstreamError":
 				if read {
 					return nil, fmt.Errorf("read route %d must not declare %s", index, key)
 				}
@@ -1943,6 +2046,20 @@ func decodeRoutes(value any) ([]Route, error) {
 				return nil, fmt.Errorf("plugin meta route %d retainResult must be a boolean", index)
 			}
 			route.RetainResult = &retain
+		}
+		if value, exists := object["missing"]; exists {
+			text, ok := value.(string)
+			if !ok || text != RouteMissingCollect {
+				return nil, fmt.Errorf("plugin meta route %d missing must be %q", index, RouteMissingCollect)
+			}
+			route.Missing = text
+		}
+		if value, exists := object["upstreamError"]; exists {
+			text, ok := value.(string)
+			if !ok || text != RouteUpstreamErrorStructured {
+				return nil, fmt.Errorf("plugin meta route %d upstreamError must be %q", index, RouteUpstreamErrorStructured)
+			}
+			route.UpstreamError = text
 		}
 		routes = append(routes, route)
 	}
@@ -2272,4 +2389,64 @@ func strictStringSlice(object map[string]any, name string) ([]string, error) {
 		result = append(result, text)
 	}
 	return result, nil
+}
+
+// decodeImageCapabilities reads the display-only capability declaration a
+// task plugin publishes for its image models.
+func decodeImageCapabilities(value any) (*ImageCapabilities, error) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("plugin meta imageCapabilities must be an object")
+	}
+	for field := range object {
+		if !slices.Contains([]string{"supported_operations", "supported_aspect_ratios", "default_size", "default_size_by_model", "synchronous_models", "default_aspect_ratio"}, field) {
+			return nil, fmt.Errorf("plugin meta imageCapabilities has unknown field %q", field)
+		}
+	}
+	capabilities := &ImageCapabilities{}
+	var err error
+	if _, exists := object["supported_operations"]; exists {
+		if capabilities.Operations, err = strictStringSlice(object, "supported_operations"); err != nil {
+			return nil, err
+		}
+	}
+	if _, exists := object["supported_aspect_ratios"]; exists {
+		if capabilities.AspectRatios, err = strictStringSlice(object, "supported_aspect_ratios"); err != nil {
+			return nil, err
+		}
+	}
+	if capabilities.DefaultSize, err = stringMetaField(object, "default_size"); err != nil {
+		return nil, err
+	}
+	if rawSizes, exists := object["default_size_by_model"]; exists {
+		sizes, ok := rawSizes.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("plugin meta imageCapabilities default_size_by_model must be an object")
+		}
+		capabilities.DefaultSizeByModel = make(map[string]string, len(sizes))
+		for model, rawSize := range sizes {
+			size, ok := rawSize.(string)
+			if !ok || strings.TrimSpace(size) == "" {
+				return nil, fmt.Errorf("plugin meta imageCapabilities default_size_by_model has invalid size for %q", model)
+			}
+			capabilities.DefaultSizeByModel[model] = size
+		}
+	}
+	if _, exists := object["synchronous_models"]; exists {
+		if capabilities.SynchronousModels, err = strictStringSlice(object, "synchronous_models"); err != nil {
+			return nil, err
+		}
+	}
+	if capabilities.DefaultAspectRatio, err = stringMetaField(object, "default_aspect_ratio"); err != nil {
+		return nil, err
+	}
+	if len(capabilities.Operations) == 0 {
+		return nil, fmt.Errorf("plugin meta imageCapabilities supported_operations must not be empty")
+	}
+	for _, operation := range capabilities.Operations {
+		if operation != "generate" && operation != "edit" {
+			return nil, fmt.Errorf("plugin meta imageCapabilities has unsupported operation %q", operation)
+		}
+	}
+	return capabilities, nil
 }

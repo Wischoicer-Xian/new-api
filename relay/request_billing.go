@@ -9,7 +9,6 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -40,33 +39,25 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 
 	tokens, err := service.EstimateRequestToken(c, meta, info)
 	if err != nil {
+		if service.IsMediaInputError(err) {
+			return types.NewError(err, types.ErrorCodeCountTokenFailed, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+		}
 		return types.NewError(err, types.ErrorCodeCountTokenFailed)
 	}
 	info.SetEstimatePromptTokens(tokens)
 	info.SetStrictPromptTokens(tokens)
 
-	priceData, err := helper.ModelPriceHelper(c, info, tokens, meta)
-	if err != nil {
-		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
-	}
-	if priceData.FreeModel {
-		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
-		return nil
-	}
-	quota, recompute, err := service.ApplyStrictQuotaCap(info, meta, priceData.QuotaToPreConsume)
+	// 定价与受限收紧走共享的纯估算函数，与只读报价（service.ComputePreflightQuote）同一份逻辑。
+	priceData, quota, err := service.EstimateRequestPreConsume(c, info, tokens, meta)
 	if err != nil {
 		if errors.Is(err, service.ErrStrictTokenQuotaInsufficient) {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
-	if recompute {
-		// tiered 表达式：按收紧后的输出上限重算预扣与快照，公式与首次估算完全一致。
-		priceData, err = helper.ModelPriceHelper(c, info, tokens, meta)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
-		}
-		quota = priceData.QuotaToPreConsume
+	if priceData.FreeModel {
+		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
+		return nil
 	}
 	return service.PreConsumeBilling(c, quota, info)
 }
@@ -85,14 +76,8 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 	return apiErr
 }
 
-// WaiveEmptyStreamFailure turns a stream the upstream ended without a single
-// event into a failed attempt when the channel does not charge such failures,
-// so the reserved quota is refunded and the attempt is logged as an error.
-// The error carries what the upstream sent instead, if anything. With the
-// switch off the stream settles on the estimate as before. When the handler
-// already ended the client's stream with its own final chunk, another
-// channel's answer would arrive after that end, so the attempt is not
-// retried.
+// WaiveEmptyStreamFailure 只保留上游一条 SSE 事件都未发送时原有的报错和重试逻辑。
+// 收到过事件但无输出的请求仍须正常响应，由 service.settleUsageQuota 判断是否免扣费。
 func WaiveEmptyStreamFailure(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	if !info.ChannelSetting.NoChargeEmptyFailure || !info.StreamStatus.EndedWithoutEvent() {
 		return nil

@@ -414,7 +414,8 @@ func TestManagedSSORejectsRoleEscalationAfterAuthorization(t *testing.T) {
 }
 
 func TestManagedFeeOwnership(t *testing.T) {
-	_, user := setupWischoicerSsoCallbackTestDB(t)
+	db, user := setupWischoicerSsoCallbackTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.UserSubscription{}, &model.WischoicerSubscriptionGrant{}))
 	r := gin.New()
 	r.GET("/fees/:id", ManagedFeeOwner, ManagedBalance)
 	for _, tc := range []struct {

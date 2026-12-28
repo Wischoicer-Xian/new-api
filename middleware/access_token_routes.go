@@ -198,6 +198,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
 
+	// router/api-router.go: /api/task-settlement-reviews
+	"GET /api/task-settlement-reviews":                  accessTokenScopeRule("ops:read"),
+	"POST /api/task-settlement-reviews/:id/resolutions": accessTokenScopeRule("ops:write"),
+
 	// router/api-router.go: /api/plugin/task
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),
 	"POST /api/plugin/task":                          accessTokenScopeRule("plugin:write"),
@@ -226,6 +230,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/wallet/recharges":                accessTokenScopeRule("wallet:write"),
 	"GET /api/wallet/recharges":                 accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/config":          accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharges/promotion":       accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/solvency":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo/credit": accessTokenScopeRule("wallet:read"),

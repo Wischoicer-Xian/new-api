@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Wischoicer 充值容量预留 + 幂等入账 + 钱包桥接相关配置。
@@ -59,6 +60,14 @@ var (
 	// WischoicerFeeReadEnabled 标记 C5 fee-read 路由是否挂载（current 非空时 true）。
 	WischoicerFeeReadEnabled = false
 
+	// WischoicerSubscriptionGrantToken 是 user-service → new-api 订阅积分幂等发放/回查/作废
+	// （C-TOC-002）的入站服务凭据。独立、不复用 Token A/B、sso 或 fee-read。
+	WischoicerSubscriptionGrantToken = ""
+	// WischoicerSubscriptionGrantTokenNext 是 subscription-grant-token 的 next 槽（双槽轮换）。
+	WischoicerSubscriptionGrantTokenNext = ""
+	// WischoicerSubscriptionGrantEnabled 标记 C-TOC-002 路由是否挂载（current 非空且长度 >= 32）。
+	WischoicerSubscriptionGrantEnabled = false
+
 	// NewApiToBillingServiceToken 持有解析后的 Token A current（new-api → billing：
 	// /internal/new-api/v1/recharge-orders* 内部订单接口）。方向语义明确：仅 new-api
 	// 持有并发送，billing 仅用于验证 internal order 路由。为空时钱包 façade 不挂载（fail-closed）。
@@ -99,6 +108,20 @@ var (
 
 	// WischoicerCacheRetryInterval 是缓存删除后台扫描任务的执行间隔（秒）。
 	WischoicerCacheRetryInterval = 60
+
+	// WischoicerUnifiedRechargeEnabled 是「统一收银台新链路」放行开关（#123/#125）：
+	// 开启后钱包 façade 挂载建单/查单/取码三端点（POST /api/wallet/unified-recharges、
+	// GET /api/wallet/unified-recharges/:orderNo、POST /api/wallet/unified-recharges/:orderNo/payment-attempts），
+	// 金额边界按任意整数元 1..100000（IsUnifiedRechargeQuantityAllowed）服务端权威
+	// 校验，不经旧六档门禁。默认 false：legacy 六档链路行为不变（#125 切流前保持
+	// 回退能力；前端经会话级探测回落 legacy 姿态）。开关只由服务端环境变量控制，
+	// 浏览器请求体里的任何标志都不能切换链路。
+	WischoicerUnifiedRechargeEnabled = false
+
+	// WischoicerUnifiedRechargeSkuID 是新链路建单使用的 QUOTA_TOPUP SKU ID（billing
+	// SKU 字典中的productId="token" 商品）。它是服务端策略配置，绝不由浏览器指定；
+	// 开关开启但此项为空时新链路 handler fail-closed（503），绝不猜测 SKU。
+	WischoicerUnifiedRechargeSkuID = ""
 )
 
 // wischoicerMaxUserQuotaCap 是 WischoicerMaxUserQuota 的硬上限（也是默认值）：¥1,000,000
@@ -112,10 +135,12 @@ const (
 	EnvBillingToNewApiServiceTokenNext = "BILLING_TO_NEWAPI_SERVICE_TOKEN_NEXT"
 	EnvWischoicerBillingInternalToken  = "WISCHOICER_BILLING_INTERNAL_SERVICE_TOKEN"
 	// RFC v4 N2: user-service → new-api 入站服务凭据（C2 sso-service-token / C5 fee-read-token）。
-	EnvWischoicerSsoServiceToken     = "WISCHOICER_SSO_SERVICE_TOKEN"
-	EnvWischoicerSsoServiceTokenNext = "WISCHOICER_SSO_SERVICE_TOKEN_NEXT"
-	EnvWischoicerFeeReadToken        = "WISCHOICER_FEE_READ_TOKEN"
-	EnvWischoicerFeeReadTokenNext    = "WISCHOICER_FEE_READ_TOKEN_NEXT"
+	EnvWischoicerSsoServiceToken            = "WISCHOICER_SSO_SERVICE_TOKEN"
+	EnvWischoicerSsoServiceTokenNext        = "WISCHOICER_SSO_SERVICE_TOKEN_NEXT"
+	EnvWischoicerFeeReadToken               = "WISCHOICER_FEE_READ_TOKEN"
+	EnvWischoicerFeeReadTokenNext           = "WISCHOICER_FEE_READ_TOKEN_NEXT"
+	EnvWischoicerSubscriptionGrantToken     = "WISCHOICER_SUBSCRIPTION_GRANT_TOKEN"
+	EnvWischoicerSubscriptionGrantTokenNext = "WISCHOICER_SUBSCRIPTION_GRANT_TOKEN_NEXT"
 	// Token A（new-api → billing）方向语义主名 + next 槽。
 	EnvNewApiToBillingServiceToken      = "NEWAPI_TO_BILLING_SERVICE_TOKEN"
 	EnvNewApiToBillingServiceTokenNext  = "NEWAPI_TO_BILLING_SERVICE_TOKEN_NEXT"
@@ -126,6 +151,9 @@ const (
 	EnvWischoicerMaxUserQuota           = "WISCHOICER_MAX_USER_QUOTA"
 	EnvWischoicerCacheSecondDeleteDelay = "WISCHOICER_CACHE_SECOND_DELETE_DELAY"
 	EnvWischoicerCacheRetryInterval     = "WISCHOICER_CACHE_RETRY_INTERVAL"
+	// #123 统一收银台新链路：放行开关 + 服务端策略 SKU。
+	EnvWischoicerUnifiedRechargeEnabled = "WISCHOICER_UNIFIED_RECHARGE_ENABLED"
+	EnvWischoicerUnifiedRechargeSkuID   = "WISCHOICER_UNIFIED_RECHARGE_SKU_ID"
 )
 
 // WischoicerRechargeAllowedAmountCents 是钱包对普通用户开放的固定人民币档位（分）：
@@ -200,6 +228,18 @@ func initWischoicerRechargeConfig() error {
 	WischoicerFeeReadTokenNext = os.Getenv(EnvWischoicerFeeReadTokenNext)
 	WischoicerFeeReadEnabled = WischoicerFeeReadToken != ""
 
+	// C-TOC-002: user-service → new-api 订阅积分幂等发放/回查/作废入站服务凭据。
+	// current / non-empty next 均须至少 32 字节，否则拒绝启动（fail-closed）；current 为空时路由不挂载。
+	WischoicerSubscriptionGrantToken = os.Getenv(EnvWischoicerSubscriptionGrantToken)
+	WischoicerSubscriptionGrantTokenNext = os.Getenv(EnvWischoicerSubscriptionGrantTokenNext)
+	if WischoicerSubscriptionGrantToken != "" && len(WischoicerSubscriptionGrantToken) < 32 {
+		return fmt.Errorf("%s must be at least 32 bytes when set", EnvWischoicerSubscriptionGrantToken)
+	}
+	if WischoicerSubscriptionGrantTokenNext != "" && len(WischoicerSubscriptionGrantTokenNext) < 32 {
+		return fmt.Errorf("%s must be at least 32 bytes when set", EnvWischoicerSubscriptionGrantTokenNext)
+	}
+	WischoicerSubscriptionGrantEnabled = len(WischoicerSubscriptionGrantToken) >= 32
+
 	// Token A（new-api → billing）+ billing 基址：解析后决定钱包 façade 是否挂载。
 	NewApiToBillingServiceToken = os.Getenv(EnvNewApiToBillingServiceToken)
 	// Token A next 槽（current/next 双槽轮换结构，WIS-547 R3 已锁）。current 为权威：
@@ -243,6 +283,56 @@ func initWischoicerRechargeConfig() error {
 		WischoicerCacheRetryInterval = 60
 	}
 
+	// #123 新链路开关：未配置恒为 false（legacy 行为不变）；非法布尔值 fail-fast，
+	// 绝不静默回退 false（配置错误必须在启动时暴露）。开关与 SKU 统一 TrimSpace。
+	rawEnabled := os.Getenv(EnvWischoicerUnifiedRechargeEnabled)
+	enabled, err := ParseWischoicerUnifiedRechargeEnabled(rawEnabled)
+	if err != nil {
+		return fmt.Errorf("%s must be a boolean, got %q", EnvWischoicerUnifiedRechargeEnabled, strings.TrimSpace(rawEnabled))
+	}
+	WischoicerUnifiedRechargeEnabled = enabled
+	WischoicerUnifiedRechargeSkuID = strings.TrimSpace(os.Getenv(EnvWischoicerUnifiedRechargeSkuID))
+	// 开关开启且 SKU 已配置时在启动期校验形态：超长/含空白或控制字符的 SKU 若放
+	// 到运行期，会被 client 本地校验拒成 400 INVALID_ARGUMENT（把服务端配置错误
+	// 误报成用户参数错误）。空 SKU 不 fail-fast——由 handler fail-closed 503（可
+	// 在录价准备期先开开关再补 SKU，行为见 handler SysError）。
+	if WischoicerUnifiedRechargeEnabled && WischoicerUnifiedRechargeSkuID != "" {
+		if err := validateUnifiedRechargeSkuID(WischoicerUnifiedRechargeSkuID); err != nil {
+			return fmt.Errorf("%s invalid: %w", EnvWischoicerUnifiedRechargeSkuID, err)
+		}
+	}
+
+	return nil
+}
+
+// ParseWischoicerUnifiedRechargeEnabled 解析 WISCHOICER_UNIFIED_RECHARGE_ENABLED
+// 取值（TrimSpace 后）：空串/未设置按未配置处理恒 false（显式回滚默认，含
+// "false"/"0"）；其余按 strconv.ParseBool 语义（true/1/T 等）；非法值返回错误，
+// 由 InitEnv fail-fast。导出供配置测试与路由挂载测试共用同一解析口径。
+func ParseWischoicerUnifiedRechargeEnabled(raw string) (bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(raw)
+}
+
+// wischoicerUnifiedRechargeSkuIDMaxLen 与 billing 侧 create.go validateShape 的
+// skuId 上限（64）对齐。
+const wischoicerUnifiedRechargeSkuIDMaxLen = 64
+
+// validateUnifiedRechargeSkuID 校验启动期 SKU 配置形态：≤64 字符且不含空白或
+// 控制字符（billing 的 skuId 线契约是任意非空 ≤64 字符串；空白/控制字符只可能
+// 是配置笔误）。
+func validateUnifiedRechargeSkuID(skuID string) error {
+	if len(skuID) > wischoicerUnifiedRechargeSkuIDMaxLen {
+		return fmt.Errorf("must be at most %d chars, got %d", wischoicerUnifiedRechargeSkuIDMaxLen, len(skuID))
+	}
+	for _, r := range skuID {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("must not contain whitespace or control characters")
+		}
+	}
 	return nil
 }
 
@@ -325,4 +415,22 @@ func IsWischoicerRechargeAmountAllowed(amountCents int64, userID int) bool {
 		return WischoicerRechargeAllowedAmountCents[i] >= amountCents
 	})
 	return idx < len(WischoicerRechargeAllowedAmountCents) && WischoicerRechargeAllowedAmountCents[idx] == amountCents
+}
+
+// 统一收银台新链路（#123 / #116 Q14=A）的金额边界：任意整数元 1..100000。
+// 以分表示：最小 100（¥1）、最大 10000000（¥100000）。
+const (
+	UnifiedRechargeMinAmountCents int64 = 100
+	UnifiedRechargeMaxAmountCents int64 = 10_000_000
+)
+
+// IsUnifiedRechargeQuantityAllowed 是新链路的独立旁路门禁（#123）：判断 amountCents
+// 是否对应合法的「任意整数元」充值步数（quantity = amountCents/100，步长 1 元）。
+// 0、负数、非整元分（如 1050 分 = ¥10.5）、超 ¥100000 一律拒绝；Billing 侧再按 SKU
+// 版本 benefitSpec（min/max/step）做第二层校验。它绝不替代也不修改 legacy 六档
+// IsWischoicerRechargeAmountAllowed——两条链路的门禁严格分离，开关回退即恢复旧门禁。
+func IsUnifiedRechargeQuantityAllowed(amountCents int64) bool {
+	return amountCents >= UnifiedRechargeMinAmountCents &&
+		amountCents <= UnifiedRechargeMaxAmountCents &&
+		amountCents%100 == 0
 }

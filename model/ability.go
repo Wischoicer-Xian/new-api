@@ -11,7 +11,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
-	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
@@ -228,71 +227,6 @@ func GetChannel(
 	return &channel, err
 }
 
-// filterAbilitiesByRequestPathAndModel is retained for the fork's explicit
-// request-path selection path. It applies the async-image fail-closed rule
-// before the generic task-plugin constraint predicate.
-func filterAbilitiesByRequestPathAndModel(abilities []Ability, requestPath string, model string) []Ability {
-	if requestPath == "" || len(abilities) == 0 {
-		return abilities
-	}
-
-	channelIDs := make([]int, 0, len(abilities))
-	seen := make(map[int]struct{}, len(abilities))
-	for _, ability := range abilities {
-		if _, ok := seen[ability.ChannelId]; ok {
-			continue
-		}
-		seen[ability.ChannelId] = struct{}{}
-		channelIDs = append(channelIDs, ability.ChannelId)
-	}
-
-	var channels []*Channel
-	err := DB.Where("id IN ?", channelIDs).Find(&channels).Error
-	return filterAbilitiesByChannelMetadata(abilities, requestPath, model, channels, err)
-}
-
-// filterAbilitiesByChannelMetadata applies fork-side request-path filtering
-// using already loaded channel metadata. Synchronous image requests fail
-// closed when metadata is unavailable or the channel is async-only; other
-// paths retain the historical best-effort behavior.
-func filterAbilitiesByChannelMetadata(abilities []Ability, requestPath string, model string, channels []*Channel, queryErr error) []Ability {
-	if queryErr != nil {
-		if IsSyncImagePath(requestPath) {
-			return nil
-		}
-		return abilities
-	}
-
-	advancedConfigs := make(map[int]*kitdto.AdvancedCustomConfig)
-	channelTypeByID := make(map[int]int, len(channels))
-	channelFound := make(map[int]bool, len(channels))
-	for _, channel := range channels {
-		channelTypeByID[channel.Id] = channel.Type
-		channelFound[channel.Id] = true
-		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			advancedConfigs[channel.Id] = channel.GetOtherSettings().AdvancedCustom
-		}
-	}
-
-	filtered := make([]Ability, 0, len(abilities))
-	for _, ability := range abilities {
-		config, isAdvancedCustom := advancedConfigs[ability.ChannelId]
-		if !isAdvancedCustom {
-			if IsSyncImagePath(requestPath) {
-				if !channelFound[ability.ChannelId] || excludeChannelForSyncImage(requestPath, channelTypeByID[ability.ChannelId]) {
-					continue
-				}
-			}
-			filtered = append(filtered, ability)
-			continue
-		}
-		if config != nil && config.SupportsPathForModel(requestPath, model) {
-			filtered = append(filtered, ability)
-		}
-	}
-	return filtered
-}
-
 // filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
 // predicate used by the memory-cache path. A failed channel lookup fails
 // closed when a task-plugin identity is required and fails open otherwise.
@@ -313,7 +247,7 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		if identityFilterRequiresKey(filters) || syncImageFilterRequiresMetadata(filters) {
+		if identityFilterRequiresKey(filters) {
 			return nil
 		}
 		return abilities
@@ -327,34 +261,11 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 	filtered := make([]Ability, 0, len(abilities))
 	for _, ability := range abilities {
 		channel := channelsByID[ability.ChannelId]
-		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok &&
-			!channelExcludedFromSyncImage(channel, filters) {
+		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
 			filtered = append(filtered, ability)
 		}
 	}
 	return filtered
-}
-
-func syncImageFilterRequiresMetadata(filters []dto.ChannelFilter) bool {
-	for _, filter := range filters {
-		if filter.Kind == dto.FilterRequestPath && IsSyncImagePath(filter.RequestPath) {
-			return true
-		}
-	}
-	return false
-}
-
-func channelExcludedFromSyncImage(channel *Channel, filters []dto.ChannelFilter) bool {
-	if channel == nil {
-		return true
-	}
-	for _, filter := range filters {
-		if filter.Kind == dto.FilterRequestPath && IsSyncImagePath(filter.RequestPath) &&
-			excludeChannelForSyncImage(filter.RequestPath, channel.Type) {
-			return true
-		}
-	}
-	return false
 }
 
 func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {

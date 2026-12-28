@@ -47,16 +47,15 @@ func seedTokenForImage(t *testing.T, id, userId int, key string, remain int) {
 
 // seedImageChannelForCreate persists an OpenAI image-capable channel, its
 // ability, and one immutable revision so the full create path can select it.
-func seedImageChannelForCreate(t *testing.T, id int, group, modelName, cfg string) {
+func seedImageChannelForCreate(t *testing.T, id int, group, modelName string) {
 	t.Helper()
 	require.NoError(t, model.DB.Create(&model.Channel{
-		Id:                   id,
-		Type:                 constant.ChannelTypeOpenAI,
-		Status:               common.ChannelStatusEnabled,
-		Group:                group,
-		Models:               modelName,
-		Key:                  "sk-img",
-		ImageExecutionConfig: &cfg,
+		Id:     id,
+		Type:   constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled,
+		Group:  group,
+		Models: modelName,
+		Key:    "sk-img",
 	}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{
 		Group: group, Model: modelName, ChannelId: id, Enabled: true,
@@ -66,16 +65,15 @@ func seedImageChannelForCreate(t *testing.T, id int, group, modelName, cfg strin
 		RevisionNumber: 1,
 		Endpoint:       "https://api.openai.com",
 		CredentialRef:  fmt.Sprintf("channel:%d", id),
-		AdapterVersion: "openai-image-adapter/v1",
-		Settings:       mustImageRevisionSettings(t, cfg),
+		AdapterVersion: constant.ImageAdapterVersionOpenAI,
+		Settings:       mustImageRevisionSettings(t),
 	}).Error)
 }
 
-func mustImageRevisionSettings(t *testing.T, executionConfig string) []byte {
+func mustImageRevisionSettings(t *testing.T) []byte {
 	t.Helper()
 	payload, err := common.Marshal(map[string]any{
-		"schema_version":   1,
-		"execution_config": executionConfig,
+		"schema_version": 1,
 	})
 	require.NoError(t, err)
 	return payload
@@ -163,10 +161,9 @@ func TestCreateImageTask_MissingRevisionSkipsCandidate(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	// Channel + ability but NO revision: the candidate is skipped (consistency
 	// violation) and, with no other candidate, the create fails closed 503.
-	cfg := `{"defaults":{"generation":"sync"}}`
 	require.NoError(t, model.DB.Create(&model.Channel{
 		Id: 7101, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
-		Group: "default", Models: "dall-e-3", Key: "sk", ImageExecutionConfig: &cfg,
+		Group: "default", Models: "dall-e-3", Key: "sk",
 	}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "dall-e-3", ChannelId: 7101, Enabled: true}).Error)
 
@@ -182,39 +179,16 @@ func TestCreateImageTask_MissingRevisionSkipsCandidate(t *testing.T) {
 func TestCreateImageTask_MismatchedAdapterRevisionSkipsCandidate(t *testing.T) {
 	setupCreateTest(t)
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
-	cfg := `{"defaults":{"generation":"sync"}}`
-	seedImageChannelForCreate(t, 7151, "default", "dall-e-3", cfg)
+	seedImageChannelForCreate(t, 7151, "default", "dall-e-3")
 	require.NoError(t, model.DB.Where("channel_id = ?", 7151).Delete(&model.ChannelRevision{}).Error)
 	require.NoError(t, model.DB.Create(&model.ChannelRevision{
 		ChannelID: 7151, RevisionNumber: 2, Endpoint: "https://api.openai.com",
 		CredentialRef: "channel:7151", AdapterVersion: "legacy-image-adapter/v0",
-		Settings: mustImageRevisionSettings(t, cfg),
+		Settings: mustImageRevisionSettings(t),
 	}).Error)
 	_, _, _, err := CreateImageTask(context.Background(), ImageTaskCreateInput{
 		RawBody: []byte(`{"model":"dall-e-3","prompt":"a cat"}`), Operation: ImageOperationGeneration,
 		OwnerUserID: 1, IdempotencyKey: "adapter-mismatch", UsingGroup: "default", UserBaseGroup: "default",
-	})
-	reqErr := dto.AsImageTaskRequestError(err)
-	require.NotNil(t, reqErr)
-	assert.Equal(t, 503, reqErr.StatusCode)
-}
-
-func TestCreateImageTask_UnsupportedConfigSkipsCandidate(t *testing.T) {
-	setupCreateTest(t)
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
-	// An unparseable execution mode makes ParseImageChannelExecutionConfig fail
-	// inside trySelect; the candidate is skipped → 503.
-	cfg := `{"defaults":{"generation":"weird-mode"}}`
-	require.NoError(t, model.DB.Create(&model.Channel{
-		Id: 7201, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
-		Group: "default", Models: "dall-e-3", Key: "sk", ImageExecutionConfig: &cfg,
-	}).Error)
-	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "dall-e-3", ChannelId: 7201, Enabled: true}).Error)
-	require.NoError(t, model.DB.Create(&model.ChannelRevision{ChannelID: 7201, RevisionNumber: 1, Endpoint: "https://api.openai.com", CredentialRef: "channel:7201", AdapterVersion: "openai-image-adapter/v1", Settings: mustImageRevisionSettings(t, cfg)}).Error)
-
-	_, _, _, err := CreateImageTask(context.Background(), ImageTaskCreateInput{
-		RawBody: []byte(`{"model":"dall-e-3","prompt":"a cat"}`), Operation: ImageOperationGeneration,
-		OwnerUserID: 1, IdempotencyKey: "k", UsingGroup: "default", UserBaseGroup: "default",
 	})
 	reqErr := dto.AsImageTaskRequestError(err)
 	require.NotNil(t, reqErr)
@@ -226,7 +200,7 @@ func TestCreateImageTask_ReservesAndProjectsAccepted(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	seedUser(t, 5001, 1000000)
 	seedTokenForImage(t, 6001, 5001, "sk-tok", 1000000)
-	seedImageChannelForCreate(t, 7001, "default", "dall-e-3", `{"defaults":{"generation":"sync","edit":"sync"}}`)
+	seedImageChannelForCreate(t, 7001, "default", "dall-e-3")
 
 	in := ImageTaskCreateInput{
 		RawBody:         []byte(`{"model":"dall-e-3","prompt":"a cat"}`),
@@ -263,7 +237,7 @@ func TestCreateImageTask_RecordsAttributedReserveUsageOnce(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	seedUser(t, 5201, 1000000)
 	seedTokenForImage(t, 6201, 5201, "sk-log", 1000000)
-	seedImageChannelForCreate(t, 7201, "default", "dall-e-3", `{"defaults":{"generation":"sync"}}`)
+	seedImageChannelForCreate(t, 7201, "default", "dall-e-3")
 	attrJSON, err := common.Marshal(common.WischoicerAttribution{
 		SchemaVersion: 1, SourceService: common.WischoicerSourceContentWorkstation,
 		InternalFunction: true, FeatureCode: "image_creation", FeatureName: "爆款内容工坊 - 图片创作",
@@ -328,7 +302,7 @@ func TestCreateImageTask_ReplaySurvivesChannelAndPriceChanges(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	seedUser(t, 5102, 1000000)
 	seedTokenForImage(t, 6102, 5102, "sk-replay", 1000000)
-	seedImageChannelForCreate(t, 7102, "default", "dall-e-3", `{"defaults":{"generation":"sync"}}`)
+	seedImageChannelForCreate(t, 7102, "default", "dall-e-3")
 	in := ImageTaskCreateInput{
 		RawBody: []byte(`{"model":"dall-e-3","prompt":"a cat"}`), Operation: ImageOperationGeneration,
 		OwnerUserID: 5102, CreationTokenID: 6102, IdempotencyKey: "replay-after-change",
@@ -351,7 +325,7 @@ func TestCreateImageTask_WalletInsufficientIs402(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	seedUser(t, 5002, 0) // no wallet quota
 	seedTokenForImage(t, 6002, 5002, "sk-tok2", 1000000)
-	seedImageChannelForCreate(t, 7002, "default", "dall-e-3", `{"defaults":{"generation":"sync"}}`)
+	seedImageChannelForCreate(t, 7002, "default", "dall-e-3")
 
 	_, _, _, err := CreateImageTask(context.Background(), ImageTaskCreateInput{
 		RawBody: []byte(`{"model":"dall-e-3","prompt":"a cat"}`), Operation: ImageOperationGeneration,
@@ -375,7 +349,7 @@ func TestCreateImageTask_SubscriptionOnlyDoesNotFallBackToWallet(t *testing.T) {
 	user.SetSetting(setting)
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 5003).Update("setting", user.Setting).Error)
 	seedTokenForImage(t, 6003, 5003, "sk-tok3", 1000000)
-	seedImageChannelForCreate(t, 7003, "default", "dall-e-3", `{"defaults":{"generation":"sync"}}`)
+	seedImageChannelForCreate(t, 7003, "default", "dall-e-3")
 
 	_, _, _, err := CreateImageTask(context.Background(), ImageTaskCreateInput{
 		RawBody: []byte(`{"model":"dall-e-3","prompt":"a cat"}`), Operation: ImageOperationGeneration,
@@ -395,7 +369,7 @@ func TestCreateImageTask_TokenInsufficientRollsBackAggregate(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	seedUser(t, 5004, 1000000)
 	seedTokenForImage(t, 6004, 5004, "sk-low", 1)
-	seedImageChannelForCreate(t, 7004, "default", "dall-e-3", `{"defaults":{"generation":"sync"}}`)
+	seedImageChannelForCreate(t, 7004, "default", "dall-e-3")
 	_, _, _, err := CreateImageTask(context.Background(), ImageTaskCreateInput{
 		RawBody: []byte(`{"model":"dall-e-3","prompt":"a cat"}`), Operation: ImageOperationGeneration,
 		OwnerUserID: 5004, CreationTokenID: 6004, IdempotencyKey: "token-low",
@@ -420,7 +394,7 @@ func TestCreateImageTask_InFlightCapRejectsWithoutBilling(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"dall-e-3":0.04}`))
 	seedUser(t, 5005, 1000000)
 	seedTokenForImage(t, 6005, 5005, "sk-cap", 1000000)
-	seedImageChannelForCreate(t, 7005, "default", "dall-e-3", `{"defaults":{"generation":"sync"}}`)
+	seedImageChannelForCreate(t, 7005, "default", "dall-e-3")
 	require.NoError(t, model.DB.Create(&model.ImageTaskExecution{
 		PublicTaskID: "imgtask_existing", TaskDBID: 99999, OwnerUserID: 5005,
 		Operation: model.ImageTaskOperationGeneration, IdempotencyKey: "existing", RequestHash: "h",

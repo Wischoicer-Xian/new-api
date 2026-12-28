@@ -24,22 +24,40 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	ssoRouter.Use(middleware.BodyStorageCleanup())
 	ssoRouter.Use(middleware.AnonymousRequestBodyLimit())
-	fees := ssoRouter.Group("/internal/wischoicer/fees/:id", middleware.WischoicerFeeReadAuth(), controller.ManagedFeeOwner)
+	fees := ssoRouter.Group("/internal/wischoicer/fees/:id", middleware.NoStore(), middleware.WischoicerFeeReadAuth(), controller.ManagedFeeOwner)
 	fees.GET("/balance", controller.ManagedBalance)
 	fees.GET("/summary", controller.GetFeatureUsageSummary)
-	fees.GET("/tasks", controller.GetFeatureUsageTasks)
-	fees.GET("/details", controller.GetFeatureUsageDetails)
+	fees.GET("/tasks", controller.GetManagedFeatureUsageTasks)
+	fees.GET("/details", controller.GetManagedFeatureUsageDetails)
 	fees.GET("/analytics", controller.GetFeatureUsageAnalytics)
-	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
-	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
-	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
-	ssoRouter.POST("/internal/wischoicer/identity", middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
+	if common.WischoicerSubscriptionGrantEnabled {
+		subGrants := ssoRouter.Group("/internal/wischoicer/subscriptions/grants", middleware.NoStore(), middleware.WischoicerSubscriptionGrantAuth())
+		subGrants.POST("", controller.PostWischoicerSubscriptionGrant)
+		subGrants.GET("/:productCode/:grantKey", controller.GetWischoicerSubscriptionGrant)
+		subGrants.POST("/:productCode/:grantKey/void", controller.PostWischoicerSubscriptionGrantVoid)
+	}
+	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
+	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
+	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
+	ssoRouter.POST("/internal/wischoicer/identity", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
+	// #115 存量企业主拆分迁移：停用自建普通 Key 并清理个人认证渠道，仅内部身份令牌可调用。
+	ssoRouter.POST("/internal/wischoicer/identity/enterprise-detach", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.DetachEnterprisePersonalCredentials)
 	// #31 企业专用 Scoped PAT：供 wischoicer-user 为主账号自动签发、轮换、撤销固定属性的
 	// PAT。三元组核验归属；只认独立服务令牌。NoStore 在鉴权中间件之前，401 也带 no-store。
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/rotate", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RotateEnterprisePAT)
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RevokeEnterprisePAT)
-	ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
+	// WIS-1060（RFC v1）: legacy PAT→session 入口的分阶段收口在注册处二选一。消费 boot
+	// 解析好的 common.LegacySsoPatDisabled（InitEnv 一次性读取，此处不重复读 env）：
+	// true（cutover/fallback）只挂 NoStore + 410 终止处理器；false/未设置原样注册旧链。
+	// 拒绝分支不挂 SsoRateLimit——429 不得遮蔽 410，也不消耗与 /sso/wischoicer/start
+	// 共享的 SSO 桶；组级 AnonymousRequestBodyLimit 先行，413（超限）/400（读流失败）
+	// 优先级保持不变。
+	if common.LegacySsoPatDisabled {
+		ssoRouter.POST("/sso/login", middleware.NoStore(), controller.SsoLoginGone)
+	} else {
+		ssoRouter.POST("/sso/login", middleware.SsoRateLimit(), controller.SsoLogin)
+	}
 	// RFC v4 §2 N1: SSO v2 浏览器入口。仅在 WischoicerSsoEnabled=true（boot 已校验 origin/
 	// authorize-url 合法）时挂载；SsoRateLimit 先于 handler（429 不建 flow，不写 auth_flows）。
 	// C2 authorize 走另一条 internal-auth group（N2/N4），不在此。
@@ -121,12 +139,31 @@ func SetApiRouter(router *gin.Engine) {
 			walletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			{
 				walletRoute.GET("/recharges/config", middleware.DisableCache(), controller.GetWischoicerWalletRechargeConfig)
+				// 只读活动配置透出（浏览器会话可用；fail-closed 见 controller）。
+				walletRoute.GET("/recharges/promotion", middleware.DisableCache(), controller.GetWischoicerWalletRechargePromotion)
 				walletRoute.GET("/recharges/solvency", middleware.DisableCache(), controller.GetWischoicerWalletSolvency)
 				walletRoute.POST("/recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletRecharge)
 				walletRoute.GET("/recharges", controller.ListWischoicerWalletRecharges)
 				walletRoute.GET("/recharges/:orderNo", controller.GetWischoicerWalletRecharge)
 				walletRoute.GET("/recharges/:orderNo/credit", middleware.DisableCache(), controller.GetWischoicerWalletRechargeCredit)
 			}
+		}
+
+		// Wischoicer 统一收银台新链路充值入口（#123）：仅在钱包 façade 已挂载
+		// （Token A + 基址齐备）且新链路开关显式开启时挂载（默认关闭时本块整体
+		// 不存在，旧六档链路行为逐字节不变）。金额边界按任意整数元 1..100000 由
+		// 服务端权威校验（见 controller/wischoicer_wallet.go），浏览器 body 无任何
+		// 切换链路或绕过门禁的字段。#125 补齐查单轮询与首取码/换码代理：新链路
+		// 建单响应不含 codeUrl，二维码经 payment-attempts 唯一入口获取，归属由
+		// façade 先校验（billing 内部链只锚 Token product）。
+		if common.WischoicerWalletRechargeEnabled && common.WischoicerUnifiedRechargeEnabled {
+			unifiedWalletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
+			unifiedWalletRoute.POST("/unified-recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletUnifiedRecharge)
+			unifiedWalletRoute.GET("/unified-recharges/:orderNo", controller.GetWischoicerWalletUnifiedRecharge)
+			// #125 R1（m1）：取码是资金敏感动作且一次充值会多次调用（首码 + 显式
+			// 重试），与登录共用的按 IP CriticalRateLimit 桶会被同一出口 IP 的取码
+			// 重试挤占；改为按用户 ID 的独立 scope 桶（UserAuth 之后的按用户限流）。
+			unifiedWalletRoute.POST("/unified-recharges/:orderNo/payment-attempts", middleware.UserCriticalRateLimit("unified-recharge"), controller.CreateWischoicerUnifiedPaymentAttempt)
 		}
 
 		userRoute := apiRouter.Group("/user")
@@ -438,6 +475,14 @@ func SetApiRouter(router *gin.Engine) {
 			systemInfoRoute.GET("/sync", controller.GetNodeSync)
 			systemInfoRoute.DELETE("/stale-instances", controller.DeleteStaleSystemInstances)
 			systemInfoRoute.DELETE("/instances/:node_name", controller.DeleteStaleSystemInstance)
+		}
+
+		// WIS #83 / #88：终态结算转人工的处置入口（root）。只记录人工结论，不自动动钱。
+		taskSettlementReviewRoute := apiRouter.Group("/task-settlement-reviews")
+		taskSettlementReviewRoute.Use(middleware.RootAuth())
+		{
+			taskSettlementReviewRoute.GET("", controller.ListTaskSettlementReviews)
+			taskSettlementReviewRoute.POST("/:id/resolutions", controller.ResolveTaskSettlementReview)
 		}
 
 		dataRoute := apiRouter.Group("/data")

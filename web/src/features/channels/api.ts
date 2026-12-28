@@ -118,6 +118,8 @@ export type TaskPluginOption = {
   optional?: boolean
   /** The request processing stages the plugin runs at. */
   transform_hooks?: string[] | null
+  /** SHA-256 of the loaded source, only for plugins requesting media-read@1. */
+  media_read_hash?: string
   /** The models and channel types the plugin is made for, if it names them. */
   scope?: { models?: string[] | null; channelTypes?: number[] | null } | null
   configSchema?: RequestPluginConfigSchema
@@ -267,41 +269,6 @@ export async function updateChannel(
     { id, ...data },
     channelActionConfig()
   )
-  return res.data
-}
-
-export interface ImageCapabilityPreviewEntry {
-  operation: string
-  model?: string
-  mode?: string
-  source?: string
-  ok: boolean
-}
-
-export interface ImageCapabilityPreviewResponse {
-  image_capable: boolean
-  adapter_version?: string
-  support: { generation?: string[]; edit?: string[] }
-  preview: ImageCapabilityPreviewEntry[]
-}
-
-/**
- * Resolve the image task execution capability for a channel type and an in-edit
- * configuration. Read-only computation used by the channel editor to render the
- * effective execution mode and disable unsupported options.
- */
-export async function previewImageCapability(
-  type: number,
-  imageExecutionConfig: string
-): Promise<{
-  success: boolean
-  message?: string
-  data?: ImageCapabilityPreviewResponse
-}> {
-  const res = await api.post('/api/channel/image-capability/preview', {
-    type,
-    image_execution_config: imageExecutionConfig,
-  })
   return res.data
 }
 

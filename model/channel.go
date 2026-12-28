@@ -63,12 +63,6 @@ type Channel struct {
 	// GORM default tag so migrations remain stable across all supported dialects.
 	ImageRevisionNumber int `json:"-" gorm:"column:image_revision_number"`
 
-	// ImageExecutionConfig holds the per-channel image task execution
-	// configuration JSON (see service.ImageChannelExecutionConfig). A nil or
-	// empty value means the channel is not configured for image tasks and is
-	// excluded from the image task candidate pool. Additive column with no
-	// GORM default tag, so the migration is dialect-neutral.
-	ImageExecutionConfig *string `json:"image_execution_config,omitempty" gorm:"type:text"`
 	// TaskChannelRevisionID references the immutable transport and routing
 	// configuration used by plugin tasks created from this channel version.
 	TaskChannelRevisionID int64 `json:"task_channel_revision_id,omitempty" gorm:"column:task_channel_revision_id"`
@@ -1196,14 +1190,13 @@ func UpdateChannelUsedQuota(id int, quota int) {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return
 	}
-	updateChannelUsedQuota(id, quota)
+	if err := updateChannelUsedQuota(DB, id, quota); err != nil {
+		common.SysLog(common.LogText("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
+	}
 }
 
-func updateChannelUsedQuota(id int, quota int) {
-	err := DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
-	if err != nil {
-		common.SysLog(fmt.Sprintf("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
-	}
+func updateChannelUsedQuota(db *gorm.DB, id, quota int) error {
+	return db.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {

@@ -1,0 +1,116 @@
+name: Build prebuilt image (GHCR)
+
+# Publish prebuilt images for both test (develop) and production (main):
+# each push updates the branch's fixed tag (`develop` or `main`) plus an
+# immutable `sha-<short>` tag so Openship deploys by pulling instead of
+# running BuildKit on target hosts.
+on:
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push prebuilt image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Resolve image name and version
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "PKG=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_ENV"
+          echo "OWNER=${GITHUB_REPOSITORY%%/*}" >> "$GITHUB_ENV"
+          SHA="$(git rev-parse --short HEAD)"
+          echo "SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "${SHA}" > VERSION
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+            echo "BRANCH_TAG=main" >> "$GITHUB_ENV"
+          else
+            echo "BRANCH_TAG=develop" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve reachable base image registry
+        id: base_registry
+        run: |
+          # 优先级：docker.io → docker.m.daocloud.io → ghcr.io；按 Dockerfile 固定的
+          # debian:bookworm-slim digest 探测 registry API 可达性，避免构建到中途才超时。
+          digest="sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a"
+          for reg in docker.io docker.m.daocloud.io ghcr.io; do
+            case "$reg" in
+              docker.io) api="https://registry-1.docker.io/v2/library/debian/manifests/$digest"; auth="https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/debian:pull" ;;
+              docker.m.daocloud.io) api="https://docker.m.daocloud.io/v2/library/debian/manifests/$digest"; auth="https://docker.m.daocloud.io/token?scope=repository:library/debian:pull" ;;
+              ghcr.io) api="https://ghcr.io/v2/library/debian/manifests/$digest"; auth="https://ghcr.io/token?scope=repository:library/debian:pull" ;;
+            esac
+            token="$(curl -fsS --max-time 8 "$auth" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)"
+            if curl -fsSI --max-time 10 -H "Authorization: Bearer $token" \
+                -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+                "$api" >/dev/null 2>&1; then
+              echo "selected=$reg" >> "$GITHUB_OUTPUT"
+              echo "Reachable base image registry: $reg"
+              exit 0
+            fi
+            echo "Base image registry unreachable: $reg"
+          done
+          echo "::error::No reachable base image registry (docker.io, docker.m.daocloud.io, ghcr.io)"
+          exit 1
+
+      - name: Build and push
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.BRANCH_TAG }}
+            ${{ env.IMAGE }}:sha-${{ env.SHA }}
+          build-args: |
+            BASE_REGISTRY=${{ steps.base_registry.outputs.selected }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Org-scoped GHCR packages default to private; the target servers pull
+      # anonymously, so make it public with the job's own token.
+      - name: Make package public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Org packages are made public once via package settings; the
+          # workflow token cannot manage org package visibility.
+          gh api --method PATCH \
+            "/orgs/${OWNER}/packages/container/${PKG}" -f visibility=public || true
+
+      # Every push adds a tag and leaves the previous branch manifest untagged;
+      # both count against the shared 500 MB Actions/Packages allowance. Always
+      # protect active `develop` and `main` tags, and keep the two newest
+      # non-active versions for rollback headroom.
+      - name: Prune old versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=100" \
+            --jq '[.[] | select(((.metadata.container.tags // []) | any(. == "develop" or . == "main")) | not)] | sort_by(.created_at) | reverse | .[2:] | .[].id' |
+          while read -r id; do
+            gh api --method DELETE \
+              "/orgs/${OWNER}/packages/container/${PKG}/versions/${id}" > /dev/null || true
+          done

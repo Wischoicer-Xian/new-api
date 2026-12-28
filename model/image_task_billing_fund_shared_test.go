@@ -169,3 +169,49 @@ func reserveCriticalFundCase(owner, tokenID int, key string, price *ImageTaskPri
 		Price: price, RequestData: []byte(`{"model":"img-v1","prompt":"fund matrix"}`), Now: 1_700_000_000,
 	})
 }
+
+// 管线 I 的任务投影带上回执要读的提交请求 ID 与归因（应修 10）：真实 ReserveImageTask
+// 写下的 PrivateData 与回执读取的字段一致。
+func TestImageTaskPrivateDataProjection_CarriesReceiptIdentifiers(t *testing.T) {
+	previousCap := constant.MaxImageTasksPerUser
+	constant.MaxImageTasksPerUser = 10
+	t.Cleanup(func() { constant.MaxImageTasksPerUser = previousCap })
+	const owner, tokenID, channelID = 9861, 19861, 29861
+	seedCriticalFundOwner(t, owner, tokenID, common.TokenStatusEnabled, -1, 100, false)
+	var revision ChannelRevision
+	require.NoError(t, DB.Where("channel_id = ?", channelID).First(&revision).Error)
+	t.Cleanup(func() {
+		var taskIDs []int64
+		require.NoError(t, DB.Model(&Task{}).Where("user_id = ?", owner).Pluck("id", &taskIDs).Error)
+		if len(taskIDs) > 0 {
+			require.NoError(t, DB.Where("task_db_id IN ?", taskIDs).Delete(&TaskBillingLedger{}).Error)
+			require.NoError(t, DB.Where("task_db_id IN ?", taskIDs).Delete(&ImageTaskExecution{}).Error)
+		}
+		require.NoError(t, DB.Where("user_id = ?", owner).Delete(&Task{}).Error)
+		require.NoError(t, DB.Where("channel_id = ?", channelID).Delete(&ChannelRevision{}).Error)
+		require.NoError(t, DB.Where("id = ?", channelID).Delete(&Channel{}).Error)
+		require.NoError(t, DB.Unscoped().Where("id = ?", tokenID).Delete(&Token{}).Error)
+		require.NoError(t, DB.Unscoped().Where("id = ?", owner).Delete(&User{}).Error)
+	})
+
+	attribution := json.RawMessage(`{"source_service":"content-workstation","internal_function":true,"feature_code":"image_creation","operation_code":"image_creation.generate","biz_task_id":"biz-img-1","sub_task_id":"step-2","account_id":"acct-img-1"}`)
+	out, err := ReserveImageTask(context.Background(), ImageTaskReserveCommand{
+		OwnerUserID: owner, CreationTokenID: tokenID,
+		Operation: ImageTaskOperationGeneration, IdempotencyKey: "projection", RequestHash: "hash-projection",
+		ChannelRevisionID: revision.ID, ExecutionMode: "sync", AdapterVersion: revision.AdapterVersion,
+		Price: criticalFundPrice(t, true), RequestData: []byte(`{"model":"img-v1","prompt":"projection"}`),
+		RequestID: "req-img-projection", Attribution: attribution, Now: 1_700_000_000,
+	})
+	require.NoError(t, err)
+
+	var stored Task
+	require.NoError(t, DB.First(&stored, out.Task.ID).Error)
+	assert.Equal(t, "req-img-projection", stored.PrivateData.SubmitRequestId)
+	assert.Equal(t, FundingSourceWallet, stored.PrivateData.BillingSource)
+	assert.Equal(t, tokenID, stored.PrivateData.TokenId)
+	require.NotNil(t, stored.PrivateData.Wischoicer)
+	assert.Equal(t, "acct-img-1", stored.PrivateData.Wischoicer.AccountID)
+	assert.Equal(t, "biz-img-1", stored.PrivateData.Wischoicer.BizTaskID)
+	assert.Equal(t, "step-2", stored.PrivateData.Wischoicer.SubTaskID)
+	assert.Zero(t, stored.PrivateData.SettlementVersion, "image tasks are settled by their own ledger, not the sweep")
+}

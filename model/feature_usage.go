@@ -2,6 +2,7 @@ package model
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,12 +34,16 @@ type featureUsageRow struct {
 	BizTaskTitle  string
 	SubTaskID     string
 	AccountID     string
+	AppUserID     string
 	BillingStage  string
 	// ProviderTaskID 取 other.provider_task_id（上游真实任务 ID，仅异步任务日志有；request 阶段为空）。
 	ProviderTaskID string
 	// SnapRequestID / SnapUpstreamID 为 settle/refund 日志从 submit 快照复用的链路 ID。
 	SnapRequestID  string
 	SnapUpstreamID string
+	// TaskID is other.task_id, the new-api public task id every async submit /
+	// settle / refund log carries. Empty for request-stage logs.
+	TaskID string
 }
 
 // featureUsageCostRMB 按 RFC 口径 quota / 500000（= common.QuotaPerUnit）换算 RMB。
@@ -61,12 +66,20 @@ func featureUsageCountsAsRequest(billingStage string) bool {
 
 // loadSelfAttributedLogs 拉取某用户时间窗口内全部带 wischoicer 归因的消费/退款日志，
 // 并在 Go 层精解析为 featureUsageRow。LIKE 粗筛 + IsValid 双重保证普通 API Key 消耗不混入。
-func loadSelfAttributedLogs(userId int, startTimestamp, endTimestamp int64) ([]featureUsageRow, error) {
+// includeUnattributed 为 true 时（仅限 fee-read 内部只读入口）额外收纳同一用户下
+// 无 wischoicer 归因的消费/退款日志，按裸 token 计费口径兜底展示，避免「额度已扣、明细缺失」。
+func loadSelfAttributedLogs(userId int, startTimestamp, endTimestamp int64, includeUnattributed bool, tokenID int) ([]featureUsageRow, error) {
 	var logs []*Log
-	err := LOG_DB.
-		Where("user_id = ? AND created_at >= ? AND created_at <= ? AND type IN ? AND other LIKE ?",
-			userId, startTimestamp, endTimestamp, []int{LogTypeConsume, LogTypeRefund}, wischoicerOtherLikePattern).
-		Find(&logs).Error
+	query := LOG_DB.
+		Where("user_id = ? AND created_at >= ? AND created_at <= ? AND type IN ?",
+			userId, startTimestamp, endTimestamp, []int{LogTypeConsume, LogTypeRefund})
+	if tokenID > 0 {
+		query = query.Where("token_id = ?", tokenID)
+	}
+	if !includeUnattributed {
+		query = query.Where("other LIKE ?", wischoicerOtherLikePattern)
+	}
+	err := query.Find(&logs).Error
 	if err != nil {
 		common.SysError("failed to load attributed logs: " + err.Error())
 		return nil, err
@@ -74,16 +87,19 @@ func loadSelfAttributedLogs(userId int, startTimestamp, endTimestamp int64) ([]f
 	rows := make([]featureUsageRow, 0, len(logs))
 	for _, lg := range logs {
 		otherMap, _ := common.StrToMap(lg.Other)
-		if otherMap == nil {
-			continue
-		}
-		w, ok := otherMap["wischoicer"].(map[string]interface{})
-		if !ok {
-			continue
-		}
+		w, _ := otherMap["wischoicer"].(map[string]interface{})
 		attr := common.WischoicerAttributionFromMap(w)
 		if attr == nil {
-			// LIKE 粗筛后的防御性二次校验：source/internal 不符不算归因。
+			// 无归因或 LIKE 粗筛后的防御性二次校验：source/internal 不符不算归因。
+			// 仅当显式要求兜底未归因日志时才保留原行，且保持归因字段全空。
+			if !includeUnattributed {
+				continue
+			}
+			rows = append(rows, featureUsageRow{
+				Log:            lg,
+				ProviderTaskID: common.WischoicerMapString(otherMap, "provider_task_id"),
+				TaskID:         common.WischoicerMapString(otherMap, "task_id"),
+			})
 			continue
 		}
 		rows = append(rows, featureUsageRow{
@@ -96,10 +112,12 @@ func loadSelfAttributedLogs(userId int, startTimestamp, endTimestamp int64) ([]f
 			BizTaskTitle:   attr.BizTaskTitle,
 			SubTaskID:      attr.SubTaskID,
 			AccountID:      attr.AccountID,
+			AppUserID:      attr.AppUserID,
 			BillingStage:   common.WischoicerMapString(w, "billing_stage"),
 			ProviderTaskID: common.WischoicerMapString(otherMap, "provider_task_id"),
 			SnapRequestID:  common.WischoicerMapString(w, "request_id"),
 			SnapUpstreamID: common.WischoicerMapString(w, "upstream_request_id"),
+			TaskID:         common.WischoicerMapString(otherMap, "task_id"),
 		})
 	}
 	return rows, nil
@@ -153,7 +171,7 @@ type FeatureUsageSummaryFilter struct {
 // filter.FeatureCode 非空时仅返回该功能（且 uncategorized 不适用）；为空时返回全部已知功能 + uncategorized。
 func GetFeatureUsageSummary(userId int, startTimestamp, endTimestamp int64, filter FeatureUsageSummaryFilter) (FeatureUsageSummaryResult, error) {
 	result := FeatureUsageSummaryResult{Features: []FeatureUsageFeatureAgg{}}
-	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp)
+	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp, false, 0)
 	if err != nil {
 		return result, err
 	}
@@ -215,7 +233,7 @@ func GetFeatureUsageSummary(userId int, startTimestamp, endTimestamp int64, filt
 			acc.tasks[r.BizTaskID] = struct{}{}
 		}
 		acc.quota += signed
-		if featureUsageCountsAsRequest(r.BillingStage) {
+		if featureUsageCountsAsRequest(r.BillingStage) || (r.BillingStage == "" && r.Log.Type == LogTypeConsume) {
 			acc.requestCount++
 		}
 		if acc.first == 0 || seen < acc.first {
@@ -255,6 +273,9 @@ type FeatureUsageTaskAgg struct {
 	BizTaskTitle string  `json:"biz_task_title"`
 	FeatureCode  string  `json:"feature_code"`
 	FeatureName  string  `json:"feature_name"`
+	TokenID      int     `json:"token_id"`
+	AppUserID    string  `json:"app_user_id"`
+	LogID        int64   `json:"log_id"`
 	RequestCount int     `json:"request_count"`
 	Quota        int     `json:"quota"`
 	CostRMB      float64 `json:"cost_rmb"`
@@ -271,17 +292,21 @@ type FeatureUsageTasksResult struct {
 }
 
 // FeatureUsageTasksFilter tasks 接口过滤参数。
+// TokenID > 0 时按子 Key 精确过滤；IncludeUnattributed 时保留无 wischoicer 归因的裸扣费日志。
 type FeatureUsageTasksFilter struct {
-	FeatureCode   string
-	BizTaskID     string
-	TaskKeyword   string // 匹配 biz_task_title（大小写不敏感包含）
-	OperationCode string
+	FeatureCode         string
+	BizTaskID           string
+	TaskKeyword         string // 匹配 biz_task_title（大小写不敏感包含）
+	OperationCode       string
+	TokenID             int
+	IncludeUnattributed bool
+	SplitByToken        bool
 }
 
 // GetFeatureUsageTasks 按业务任务聚合（RFC §4.2）。聚合键 feature_code + biz_task_id，不支持 uncategorized。
 func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter FeatureUsageTasksFilter, page, pageSize int) (FeatureUsageTasksResult, error) {
 	result := FeatureUsageTasksResult{Page: page, PageSize: pageSize, Items: []FeatureUsageTaskAgg{}}
-	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp)
+	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp, filter.IncludeUnattributed, filter.TokenID)
 	if err != nil {
 		return result, err
 	}
@@ -290,15 +315,21 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 		bizTaskID    string
 		featureCode  string
 		featureName  string
+		tokenID      int
+		appUserID    string
 		title        string
 		requestCount int
 		quota        int
 		first        int64
 		last         int64
+		logID        int64
 	}
 	tasks := make(map[string]*taskAcc)
 	for _, r := range rows {
-		if !common.WischoicerIsKnownFeatureCode(r.FeatureCode) {
+		if filter.TokenID > 0 && r.Log.TokenId != filter.TokenID {
+			continue
+		}
+		if !filter.IncludeUnattributed && !common.WischoicerIsKnownFeatureCode(r.FeatureCode) {
 			continue // tasks 不支持 uncategorized
 		}
 		if filter.FeatureCode != "" && r.FeatureCode != filter.FeatureCode {
@@ -314,23 +345,35 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 			continue
 		}
 		key := r.FeatureCode + "\x00" + r.BizTaskID
+		if filter.SplitByToken {
+			key += "\x00" + strconv.Itoa(r.Log.TokenId)
+		}
+		if r.FeatureCode == "" && r.BizTaskID == "" {
+			key = "unattributed\x00" + strconv.Itoa(r.Log.TokenId) + "\x00" + strconv.Itoa(r.Log.Id)
+		}
 		acc, ok := tasks[key]
 		if !ok {
 			acc = &taskAcc{
 				bizTaskID:   r.BizTaskID,
 				featureCode: r.FeatureCode,
 				featureName: common.WischoicerFeatureDisplayName(r.FeatureCode),
+				tokenID:     r.Log.TokenId,
+				appUserID:   r.AppUserID,
+				logID:       int64(r.Log.Id),
 			}
 			tasks[key] = acc
 		}
 		if acc.featureName == "" {
 			acc.featureName = r.FeatureName
 		}
+		if acc.appUserID == "" {
+			acc.appUserID = r.AppUserID
+		}
 		if acc.title == "" {
 			acc.title = r.BizTaskTitle
 		}
 		acc.quota += featureUsageSignedQuota(r.Log)
-		if featureUsageCountsAsRequest(r.BillingStage) {
+		if featureUsageCountsAsRequest(r.BillingStage) || (r.BillingStage == "" && r.Log.Type == LogTypeConsume) {
 			acc.requestCount++
 		}
 		if acc.first == 0 || r.Log.CreatedAt < acc.first {
@@ -348,6 +391,9 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 			BizTaskTitle: acc.title,
 			FeatureCode:  acc.featureCode,
 			FeatureName:  acc.featureName,
+			TokenID:      acc.tokenID,
+			AppUserID:    acc.appUserID,
+			LogID:        acc.logID,
 			RequestCount: acc.requestCount,
 			Quota:        acc.quota,
 			CostRMB:      featureUsageCostRMB(acc.quota),
@@ -393,6 +439,7 @@ type FeatureUsageDetailItem struct {
 	ModelName         string  `json:"-"`
 	TokenName         string  `json:"token_name"`
 	TokenID           int     `json:"token_id"`
+	AppUserID         string  `json:"app_user_id"`
 	Quota             int     `json:"quota"`
 	CostRMB           float64 `json:"cost_rmb"`
 	PromptTokens      int     `json:"prompt_tokens"`
@@ -400,6 +447,11 @@ type FeatureUsageDetailItem struct {
 	RequestID         *string `json:"-"`
 	UpstreamRequestID *string `json:"-"`
 	ProviderTaskID    *string `json:"provider_task_id"`
+	// LogID and TaskID let the reader deduplicate by provider receipt id
+	// (WIS #83 / #88). LogID is the usage log row id; TaskID is the new-api
+	// public task id (other.task_id), null for request-stage logs.
+	LogID  int64   `json:"log_id"`
+	TaskID *string `json:"task_id"`
 }
 
 // FeatureUsageDetailsResult details 接口响应 data。
@@ -414,17 +466,20 @@ type FeatureUsageDetailsResult struct {
 // FeatureCode 允许传 "uncategorized"（只看未归类）或具体 feature code。
 // WIS-514 方案 A：新增 TaskKeyword，与 tasks 同口径，使调用明细受任务标题关键字筛选。
 type FeatureUsageDetailsFilter struct {
-	FeatureCode   string
-	BizTaskID     string
-	TaskKeyword   string // 匹配 biz_task_title（大小写不敏感包含）
-	OperationCode string
+	FeatureCode         string
+	BizTaskID           string
+	TaskKeyword         string // 匹配 biz_task_title（大小写不敏感包含）
+	OperationCode       string
+	TokenID             int
+	IncludeUnattributed bool
+	LogID               int64
 }
 
 // GetFeatureUsageDetails 返回明细列表（RFC §4.3）。
 // request_id/upstream_request_id：request/submit 取日志顶层列；settle/refund 复用 submit 快照，无则 null。
 func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filter FeatureUsageDetailsFilter, page, pageSize int) (FeatureUsageDetailsResult, error) {
 	result := FeatureUsageDetailsResult{Page: page, PageSize: pageSize, Items: []FeatureUsageDetailItem{}}
-	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp)
+	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp, filter.IncludeUnattributed, filter.TokenID)
 	if err != nil {
 		return result, err
 	}
@@ -438,6 +493,12 @@ func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filt
 
 	items := make([]FeatureUsageDetailItem, 0, len(rows))
 	for _, r := range rows {
+		if filter.TokenID > 0 && r.Log.TokenId != filter.TokenID {
+			continue
+		}
+		if filter.LogID > 0 && int64(r.Log.Id) != filter.LogID {
+			continue
+		}
 		if filter.FeatureCode == "uncategorized" {
 			if common.WischoicerIsKnownFeatureCode(r.FeatureCode) {
 				continue
@@ -467,7 +528,7 @@ func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filt
 
 		// request_id / upstream_request_id 来源：request/submit 取顶层列；settle/refund 复用快照。
 		var requestID, upstreamID *string
-		if r.BillingStage == common.WischoicerStageRequest || r.BillingStage == common.WischoicerStageSubmit {
+		if r.BillingStage == common.WischoicerStageRequest || r.BillingStage == common.WischoicerStageSubmit || r.BillingStage == "" {
 			requestID = strPtrOrNil(r.Log.RequestId)
 			upstreamID = strPtrOrNil(r.Log.UpstreamRequestId)
 		} else {
@@ -489,6 +550,7 @@ func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filt
 			ModelName:         r.Log.ModelName,
 			TokenName:         r.Log.TokenName,
 			TokenID:           r.Log.TokenId,
+			AppUserID:         r.AppUserID,
 			Quota:             signed,
 			CostRMB:           featureUsageCostRMB(signed),
 			PromptTokens:      r.Log.PromptTokens,
@@ -496,6 +558,8 @@ func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filt
 			RequestID:         requestID,
 			UpstreamRequestID: upstreamID,
 			ProviderTaskID:    strPtrOrNil(r.ProviderTaskID),
+			LogID:             int64(r.Log.Id),
+			TaskID:            strPtrOrNil(r.TaskID),
 		})
 	}
 	// WIS-515: rewrite real model_name → system alias for hidden system token rows
@@ -687,7 +751,7 @@ func GetFeatureUsageAnalytics(userId int, startTimestamp, endTimestamp int64, gr
 		Features: []FeatureUsageAnalyticsFeature{},
 		Points:   []FeatureUsageAnalyticsPoint{},
 	}
-	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp)
+	rows, err := loadSelfAttributedLogs(userId, startTimestamp, endTimestamp, false, 0)
 	if err != nil {
 		return result, err
 	}

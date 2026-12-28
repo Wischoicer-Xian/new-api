@@ -21,9 +21,9 @@ const imageRevisionSnapshotSchemaVersion = 1
 // configuration an image task freezes against at revision creation time, so a
 // later channel edit/disable/delete cannot change how an in-flight task shapes
 // its provider call. It captures every field the runtime request path consumes
-// (middleware/distributor.go + relay/image_handler.go): the image execution
-// config, the structured provider settings, the type-specific other settings,
-// param/header overrides, the OpenAI organization, and the model mapping.
+// (middleware/distributor.go + relay/image_handler.go): the structured
+// provider settings, the type-specific other settings, param/header overrides,
+// the OpenAI organization, and the model mapping.
 //
 // The channel's secret Key is NEVER stored here. Per §7.2 the credential is a
 // reference (ChannelRevision.CredentialRef = "channel:<id>") resolved to the
@@ -36,7 +36,6 @@ const imageRevisionSnapshotSchemaVersion = 1
 // endpoints, and never enters logs or SSE.
 type imageChannelRevisionSnapshot struct {
 	SchemaVersion      int    `json:"schema_version"`
-	ExecutionConfig    string `json:"execution_config,omitempty"`
 	ProviderSettings   string `json:"provider_settings,omitempty"`   // Channel.Setting (proxy/extras)
 	OtherSettings      string `json:"other_settings,omitempty"`      // Channel.OtherSettings (type-specific)
 	ParamOverride      string `json:"param_override,omitempty"`      // request param overrides
@@ -44,27 +43,6 @@ type imageChannelRevisionSnapshot struct {
 	OpenAIOrganization string `json:"openai_organization,omitempty"` // OpenAI org
 	ModelMapping       string `json:"model_mapping,omitempty"`       // model redirect mapping
 	StatusCodeMapping  string `json:"status_code_mapping,omitempty"` // error-class / retry mapping
-}
-
-// ImageExecutionConfigFromRevision returns the execution configuration frozen
-// in a revision. New task selection must use this value, never the mutable
-// channel cache, so mode and provider settings share one immutable version.
-func ImageExecutionConfigFromRevision(revision *ChannelRevision) ([]byte, error) {
-	if revision == nil || len(revision.Settings) == 0 {
-		return nil, fmt.Errorf("image channel revision settings are required")
-	}
-	var snapshot imageChannelRevisionSnapshot
-	if err := common.Unmarshal(revision.Settings, &snapshot); err != nil {
-		return nil, fmt.Errorf("decode image channel revision settings: %w", err)
-	}
-	if snapshot.SchemaVersion != imageRevisionSnapshotSchemaVersion {
-		return nil, fmt.Errorf("unsupported image channel revision schema version %d", snapshot.SchemaVersion)
-	}
-	config := strings.TrimSpace(snapshot.ExecutionConfig)
-	if config == "" {
-		return nil, fmt.Errorf("image channel revision execution config is required")
-	}
-	return []byte(config), nil
 }
 
 // recalcMultiKeySize recomputes MultiKeySize (and trims stale per-key status)
@@ -123,22 +101,6 @@ func (channel *Channel) resolvedImageEndpoint() string {
 	return constant.ChannelBaseURLs[channel.Type]
 }
 
-// ImageExecutionConfigBytes returns the raw JSON bytes of the channel's image
-// task execution configuration, or nil when the channel is not configured for
-// image tasks. Whitespace-only values are treated as unset so an admin saving
-// an empty field never produces a phantom image-capable channel that would
-// enter the candidate pool with nothing to execute.
-func (channel *Channel) ImageExecutionConfigBytes() []byte {
-	if channel == nil || channel.ImageExecutionConfig == nil {
-		return nil
-	}
-	trimmed := strings.TrimSpace(*channel.ImageExecutionConfig)
-	if trimmed == "" {
-		return nil
-	}
-	return []byte(trimmed)
-}
-
 // trimmedStringPtr returns the trimmed value of a *string field, or "".
 func trimmedStringPtr(p *string) string {
 	if p == nil {
@@ -171,13 +133,13 @@ func nonEmptyJSONString(p *string) string {
 func (channel *Channel) BuildImageChannelRevision(adapterVersion string) (ChannelRevisionCreate, error) {
 	schemaVersion := imageRevisionSnapshotSchemaVersion
 	if channel.Type == constant.ChannelTypeTaskPlugin {
-		// Task plugins are outside the image adapter registry. Schema 2 keeps
-		// routing overrides and the plugin binding without image execution config.
+		// Task plugins are outside the image adapter registry. Schema 2 marks a
+		// plugin-binding revision: routing overrides and the plugin binding, no
+		// adapter execution semantics.
 		schemaVersion = 2
 	}
 	snapshot := imageChannelRevisionSnapshot{
 		SchemaVersion:      schemaVersion,
-		ExecutionConfig:    string(channel.ImageExecutionConfigBytes()),
 		ProviderSettings:   nonEmptyJSONString(channel.Setting),
 		OtherSettings:      strings.TrimSpace(channel.OtherSettings),
 		ParamOverride:      nonEmptyJSONString(channel.ParamOverride),
@@ -249,7 +211,7 @@ func InsertChannelWithImageRevision(channel *Channel, buildRevision ChannelRevis
 // persisted config has no matching revision (§7.2 atomicity).
 //
 // nullColumns lists column names the request explicitly set to nil (e.g.
-// image_execution_config on a clear). GORM's struct Updates skips nil pointer
+// base_url on a clear). GORM's struct Updates skips nil pointer
 // fields, so without this the old value would silently persist; each listed
 // column is written to SQL NULL in the SAME transaction, keeping the
 // channel + ability + revision write atomic across SQLite/MySQL/PostgreSQL.

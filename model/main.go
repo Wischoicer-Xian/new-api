@@ -349,6 +349,11 @@ func migrateDB() error {
 	if err := migrateEnterprisePATPurpose(DB); err != nil {
 		return err
 	}
+	// wischoicer_identities 的 cloud_id 扩长与 user_group 列同理走显式幂等迁移，
+	// 避免让 AutoMigrate 处理主键列的类型变更（#106）。
+	if err := migrateWischoicerIdentityCompat(DB); err != nil {
+		return err
+	}
 
 	err := DB.AutoMigrate(
 		&Channel{},
@@ -387,6 +392,8 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&WischoicerRechargeCredit{},
+		&WischoicerGrantPlanAnchor{},
+		&WischoicerSubscriptionGrant{},
 		&TokenQuotaAdjustment{},
 		&TokenQuotaHold{},
 		&WischoicerIdentity{},
@@ -399,6 +406,10 @@ func migrateDB() error {
 		&TaskSubmitIntent{},
 	)
 	if err != nil {
+		return err
+	}
+	// ApiNebula 下线后渠道编号回到上游，存量 channels.type 行必须随常量一起重排。
+	if err := migrateChannelTypeRenumberPostApiNebula(DB); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {

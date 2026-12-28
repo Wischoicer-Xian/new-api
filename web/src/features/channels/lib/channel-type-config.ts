@@ -17,11 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
-  CHANNEL_TYPE_API_NEBULA,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPES,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
+  CHANNEL_TYPE_OPENCODE,
 } from '../constants'
 
 // ============================================================================
@@ -52,6 +52,14 @@ export interface ChannelTypeConfig {
  * Configuration for each channel type
  */
 export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
+  [CHANNEL_TYPE_OPENCODE]: {
+    id: CHANNEL_TYPE_OPENCODE,
+    name: CHANNEL_TYPES[CHANNEL_TYPE_OPENCODE],
+    icon: 'OpenCode',
+    hints: {
+      key: 'OpenCode API Key',
+    },
+  },
   [CHANNEL_TYPE_SGLANG]: {
     id: CHANNEL_TYPE_SGLANG,
     name: CHANNEL_TYPES[CHANNEL_TYPE_SGLANG],
@@ -181,17 +189,6 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
       baseUrl: 'Base URL is required for this channel type',
       key: 'Enter API key for this channel',
       models: 'Models',
-    },
-  },
-  [CHANNEL_TYPE_API_NEBULA]: {
-    id: CHANNEL_TYPE_API_NEBULA,
-    name: CHANNEL_TYPES[CHANNEL_TYPE_API_NEBULA],
-    icon: 'NewAPI',
-    defaultBaseUrl: 'https://apinebula.com',
-    hints: {
-      baseUrl: 'Default: https://apinebula.com',
-      key: 'ApiNebula API Key',
-      models: 'Async image task models',
     },
   },
   [CHANNEL_TYPE_TASK_PLUGIN]: {

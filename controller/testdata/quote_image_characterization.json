@@ -1,0 +1,74 @@
+[
+  {
+    "name": "legacy_fields",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\"}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "legacy_fields_with_prompt_tokens_and_max_tokens",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"promptTokens\":640,\"maxTokens\":512}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "body_and_headers",
+    "request": "{\"user_id\":1001,\"body\":{\"model\":\"quote-golden-price\",\"prompt\":\"a red scarf\",\"size\":\"1024x1536\",\"quality\":\"hd\"},\"headers\":{\"X-Request-Id\":\"preflight-golden\"}}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "text_null",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"text\":null,\"promptTokens\":640,\"maxTokens\":512}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "switch_fields_wrong_type_ignored",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"token_strict_quota_cap\":\"yes\",\"sub_key_token_id\":\"oops\"}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "switch_fields_typed_ignored",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"token_strict_quota_cap\":true,\"sub_key_token_id\":2001}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "switch_fields_wrong_type_ignored_2",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\",\"quality\":\"standard\",\"token_strict_quota_cap\":1,\"sub_key_token_id\":1.5}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":25000,\"current_quota\":80000,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.160000\",\"message\":\"额度充足，可以生成\",\"funding_source\":\"subscription\"}}"
+  },
+  {
+    "name": "ratio_priced",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-ratio\",\"prompt\":\"a summer dress\",\"size\":\"1024x1024\"}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":true,\"reason\":\"ok\",\"required_quota\":0,\"current_quota\":0,\"required_display\":\"＄0.000000\",\"current_display\":\"—\",\"message\":\"免费模型，可直接生成\",\"funding_source\":\"\"}}"
+  },
+  {
+    "name": "insufficient_user_quota",
+    "request": "{\"user_id\":1002,\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\"}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":false,\"reason\":\"insufficient_user_quota\",\"required_quota\":25000,\"current_quota\":100,\"required_display\":\"＄0.050000\",\"current_display\":\"＄0.000200\",\"message\":\"账户额度不足，需 ＄0.050000，当前 ＄0.000200，请充值或联系管理员后再试\",\"funding_source\":\"wallet\"}}"
+  },
+  {
+    "name": "model_price_not_configured",
+    "request": "{\"user_id\":1001,\"model\":\"quote-golden-unpriced\",\"prompt\":\"a summer dress\"}",
+    "status": 200,
+    "body": "{\"data\":{\"can_start\":false,\"reason\":\"model_price_not_configured\",\"required_quota\":0,\"current_quota\":0,\"required_display\":\"\",\"current_display\":\"\",\"message\":\"模型 quote-golden-unpriced 未配置计费规则，请联系管理员\",\"funding_source\":\"\"}}"
+  },
+  {
+    "name": "missing_user_id",
+    "request": "{\"model\":\"quote-golden-price\",\"prompt\":\"a summer dress\"}",
+    "status": 200,
+    "body": "{\"message\":\"invalid request: Key: 'preflightQuoteRequest.UserId' Error:Field validation for 'UserId' failed on the 'required' tag\",\"success\":false}"
+  },
+  {
+    "name": "malformed_json",
+    "request": "{\"user_id\":1001,\"model\":",
+    "status": 200,
+    "body": "{\"message\":\"invalid request: unexpected EOF\",\"success\":false}"
+  }
+]

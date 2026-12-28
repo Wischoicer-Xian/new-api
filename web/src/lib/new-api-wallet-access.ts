@@ -17,13 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-/** Wischoicer 自动注册到 new-api 时使用的托管用户属组。 */
-export const WISCHOICER_MANAGED_USER_GROUP = '知言云策'
-
 /**
- * 托管用户统一从 Wischoicer“积分与成本”充值，new-api 不再提供第二入口。
- * 属组由 new-api 登录态的 user.group 提供；未知或其他属组保持原有钱包能力。
+ * 知言云策工作台与 API 平台是并列产品，客户在 API 平台内直接充值，
+ * 因此钱包入口不按登录态的 user.group 区分。微信充值 façade 仍只在
+ * Token A 与 billing 基址齐备时挂载，与本入口门禁相互独立。
  */
-export function canAccessNewApiWallet(group: unknown): boolean {
-  return group !== WISCHOICER_MANAGED_USER_GROUP
+export function canAccessNewApiWallet(_group: unknown): boolean {
+  return true
 }

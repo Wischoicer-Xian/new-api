@@ -18,24 +18,21 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { describe, expect, it } from 'vitest'
 
-import {
-  canAccessNewApiWallet,
-  WISCHOICER_MANAGED_USER_GROUP,
-} from '../new-api-wallet-access'
+import { canAccessNewApiWallet } from '../new-api-wallet-access'
 
 describe('new-api wallet access by user group', () => {
-  it('denies the wallet to Wischoicer-managed users', () => {
-    expect(canAccessNewApiWallet(WISCHOICER_MANAGED_USER_GROUP)).toBe(false)
+  it('keeps the wallet available to Wischoicer-managed users', () => {
+    expect(canAccessNewApiWallet('知言云策')).toBe(true)
   })
 
   it.each([undefined, null, '', 'default', 'wis285-test-group'])(
-    'keeps the wallet available for non-managed group %s',
+    'keeps the wallet available for any other group %s',
     (group) => {
       expect(canAccessNewApiWallet(group)).toBe(true)
     }
   )
 
-  it('uses an exact group match so unrelated names are not hidden', () => {
+  it('does not hide unrelated group names', () => {
     expect(canAccessNewApiWallet('知言云策测试组')).toBe(true)
   })
 })

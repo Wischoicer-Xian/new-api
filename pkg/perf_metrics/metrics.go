@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/go-redis/redis/v8"
 )
 
 var hotBuckets sync.Map
@@ -175,8 +176,18 @@ func Record(sample Sample) {
 	}
 	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
 	actual.(*atomicBucket).add(sample)
+	// Snapshot the Redis handle on the caller's goroutine: the gopool worker
+	// outlives the caller (a test's t.Cleanup may already be restoring these
+	// globals), so the async flush must not read common.RedisEnabled / common.RDB
+	// itself — that was a DATA RACE under -race. In production both are written
+	// once in common.InitRedisClient and never again, so this is observably
+	// identical; it also skips one goroutine per sample on non-Redis deployments.
+	rdb := common.RDB
+	if !common.RedisEnabled || rdb == nil {
+		return
+	}
 	gopool.Go(func() {
-		recordRedis(key, sample)
+		recordRedis(rdb, key, sample)
 	})
 }
 
@@ -601,15 +612,12 @@ func avgTps(value counters) float64 {
 	return float64(value.outputTokens) / (float64(value.generationMs) / 1000)
 }
 
-func recordRedis(key bucketKey, sample Sample) {
-	if !common.RedisEnabled || common.RDB == nil {
-		return
-	}
+func recordRedis(rdb *redis.Client, key bucketKey, sample Sample) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
 	redisKey := redisBucketKey(key)
-	pipe := common.RDB.TxPipeline()
+	pipe := rdb.TxPipeline()
 	pipe.HIncrBy(ctx, redisKey, "req", 1)
 	if sample.Success {
 		pipe.HIncrBy(ctx, redisKey, "ok", 1)

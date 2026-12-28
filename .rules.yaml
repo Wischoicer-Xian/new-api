@@ -1,0 +1,101 @@
+repo: new-api
+owner_team: infrastructure
+contracts:
+  - id: C-003-ai-attribution-headers
+    version: "1.0.0"
+    peers: [wischoicer-ai-gateway, wischoicer-content-workstation]
+  - id: C-004-newapi-billing-internal-orders
+    version: "1.0.0"
+    peers: [wischoicer-billing]
+  - id: C-009-enterprise-scoped-pat
+    version: "1.0.0"
+    peers: [wischoicer-user]
+  - id: C-010-migration-expand-contract
+    version: "1.0.0"
+    peers: [wischoicer-agent-runtime, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-user, wischoicer-workflow-mgmt]
+  - id: C-012-release-order
+    version: "1.0.0"
+    peers: [wischoicer-administrator-web, wischoicer-agent-runtime, wischoicer-ai-gateway, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-execute, wischoicer-official-web, wischoicer-redis-cache-updater, wischoicer-token-platform, wischoicer-user, wischoicer-workflow, wischoicer-workflow-mgmt, wischoicer-workstation-web, workflow-skill-preset]
+  - id: C-013-branch-and-merge
+    version: "1.0.0"
+    peers: [third-part, wischoicer-administrator-web, wischoicer-agent-runtime, wischoicer-ai-gateway, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-execute, wischoicer-living-copilot, wischoicer-official-web, wischoicer-redis-cache-updater, wischoicer-token-platform, wischoicer-user, wischoicer-workflow, wischoicer-workflow-mgmt, wischoicer-workstation-web, workflow-skill-preset]
+  - id: C-014-migration-release-gates
+    version: "1.0.0"
+    peers: [wischoicer-agent-runtime, wischoicer-billing, wischoicer-content-workstation, wischoicer-user, wischoicer-workflow-mgmt, workflow-skill-preset]
+  - id: C-015-serialized-deploy
+    version: "1.0.0"
+    peers: [third-part, wischoicer-administrator-web, wischoicer-agent-runtime, wischoicer-ai-gateway, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-execute, wischoicer-living-copilot, wischoicer-official-web, wischoicer-redis-cache-updater, wischoicer-token-platform, wischoicer-user, wischoicer-workflow, wischoicer-workflow-mgmt, wischoicer-workstation-web, workflow-skill-preset]
+  - id: R-AUTH-005
+    version: "1.0.0"
+    peers: [wischoicer-user]
+  - id: R-BOUNDARY-003
+    version: "1.0.0"
+    peers: [wischoicer-ai-gateway, wischoicer-content-workstation]
+  - id: R-BOUNDARY-004
+    version: "1.0.0"
+    peers: [wischoicer-billing]
+  - id: R-DATA-001
+    version: "1.0.0"
+    peers: [wischoicer-agent-runtime, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-user, wischoicer-workflow-mgmt]
+  - id: R-DEPLOY-001
+    version: "1.0.0"
+    peers: [wischoicer-administrator-web, wischoicer-agent-runtime, wischoicer-ai-gateway, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-execute, wischoicer-official-web, wischoicer-redis-cache-updater, wischoicer-token-platform, wischoicer-user, wischoicer-workflow, wischoicer-workflow-mgmt, wischoicer-workstation-web, workflow-skill-preset]
+  - id: R-DEPLOY-002
+    version: "1.0.0"
+    peers: [third-part, wischoicer-administrator-web, wischoicer-agent-runtime, wischoicer-ai-gateway, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-execute, wischoicer-living-copilot, wischoicer-official-web, wischoicer-redis-cache-updater, wischoicer-token-platform, wischoicer-user, wischoicer-workflow, wischoicer-workflow-mgmt, wischoicer-workstation-web, workflow-skill-preset]
+  - id: R-DEPLOY-003
+    version: "1.0.0"
+    peers: [wischoicer-agent-runtime, wischoicer-billing, wischoicer-content-workstation, wischoicer-user, wischoicer-workflow-mgmt, workflow-skill-preset]
+  - id: R-DEPLOY-004
+    version: "1.0.0"
+    peers: [third-part, wischoicer-administrator-web, wischoicer-agent-runtime, wischoicer-ai-gateway, wischoicer-apigateway, wischoicer-billing, wischoicer-content-workstation, wischoicer-execute, wischoicer-living-copilot, wischoicer-official-web, wischoicer-redis-cache-updater, wischoicer-token-platform, wischoicer-user, wischoicer-workflow, wischoicer-workflow-mgmt, wischoicer-workstation-web, workflow-skill-preset]
+  - id: R-ERROR-002
+    version: "1.0.0"
+    peers: [wischoicer-billing]
+checks:
+  - check_id: CHK-NEWAPI-001
+    required: true
+    driver: lint
+    cwd: .
+    command: python3 rules/sg/lint.py
+    timeout_sec: 60
+    on_skip: fail
+    rule_ids: []
+    description: No hardcoded cross-repo service token literals (sgconfig.yml + negative fixture).
+  - check_id: CHK-R-BOUNDARY-004
+    required: true
+    driver: contract-test
+    cwd: .
+    command: go test ./middleware -run "^TestWischoicerBillingInternalAuth" -count=1
+    timeout_sec: 120
+    on_skip: fail
+    rule_ids: [R-BOUNDARY-004]
+    description: Token B internal auth on recharge routes.
+  - check_id: CHK-R-ERROR-002
+    required: true
+    driver: contract-test
+    cwd: .
+    command: go test ./middleware -run "^TestWischoicerBillingInternalAuth" -count=1
+    timeout_sec: 120
+    on_skip: fail
+    rule_ids: [R-ERROR-002]
+    description: Unified {success,code,message} failure envelope.
+  - check_id: CHK-NEWAPI-002
+    required: true
+    driver: test
+    cwd: .
+    command: go vet ./... && go build ./...
+    timeout_sec: 180
+    on_skip: fail
+    rule_ids: [R-DATA-001]
+    description: Build and vet all Go packages.
+  - check_id: CHK-NEWAPI-003
+    required: false
+    driver: test
+    cwd: .
+    command: cd pluginkit && go test ./... -count=1
+    timeout_sec: 120
+    on_skip: warn
+    rule_ids: []
+    description: Pluginkit routing/protocol contract regression.
+entry: bash scripts/rules-check.sh --repo new-api

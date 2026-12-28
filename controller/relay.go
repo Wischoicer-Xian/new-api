@@ -62,13 +62,10 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
-		err = relay.GeminiEmbeddingHandler(c, info)
-	} else {
-		err = relay.GeminiHelper(c, info)
+	if info.IsNativeGeminiEmbedding() {
+		return relay.GeminiEmbeddingHandler(c, info)
 	}
-	return err
+	return relay.GeminiHelper(c, info)
 }
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
@@ -105,11 +102,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			clientErr := newAPIError.ForClient()
+			clientErr.SetMessage(common.MessageWithRequestId(clientErr.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				helper.StreamErrorData(c, relayFormat, newAPIError)
+				helper.StreamErrorData(c, relayFormat, clientErr)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -117,15 +115,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, clientErr.ToOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
+				c.JSON(clientErr.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
+					"error": clientErr.ToClaudeError(upstreamURLs...),
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
+				c.JSON(clientErr.StatusCode, gin.H{
+					"error": clientErr.ToOpenAIError(upstreamURLs...),
 				})
 			}
 		}
@@ -289,10 +287,16 @@ func CountClaudeTokens(c *gin.Context) {
 	info := relaycommon.GenRelayInfoClaude(c, request)
 	inputTokens, err := service.CountRequestToken(c, request.GetTokenCountMeta(), info)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		statusCode := http.StatusInternalServerError
+		errType := "api_error"
+		if service.IsMediaInputError(err) {
+			statusCode = http.StatusBadRequest
+			errType = "invalid_request_error"
+		}
+		c.JSON(statusCode, gin.H{
 			"type": "error",
 			"error": gin.H{
-				"type":    "api_error",
+				"type":    errType,
 				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
 			},
 		})
@@ -621,6 +625,8 @@ func reserveTaskSubmitIntent(c *gin.Context, relayInfo *relaycommon.RelayInfo) (
 	intent := &model.TaskSubmitIntent{
 		OwnerUserID: relayInfo.UserId, Operation: namespace,
 		IdempotencyKey: key, RequestHash: hex.EncodeToString(digest.Sum(nil)),
+		// 提交回执按令牌校验归属：记下提交它的令牌。
+		TokenId: relayInfo.TokenId,
 	}
 	created, stored, err := model.CreateOrGetTaskSubmitIntent(intent)
 	if errors.Is(err, model.ErrTaskSubmitIntentPending) {
@@ -702,6 +708,10 @@ func executeTaskSubmissionWith(
 			markTaskSubmitIntentOutcome(submitIntent, unknown, stage)
 			if unknown {
 				// 资金侧保留预扣等人工核对，受限子 Key 的在途预占按同一笔预扣结算，两侧口径一致。
+				// 提交回执凭预生成的公开任务 ID（即 hold ID）读到这笔在途预占的状态与金额。
+				if err := model.AttachTaskSubmitIntentHoldRef(submitIntent.ID, relayInfo.StrictQuotaHoldID); err != nil {
+					common.SysError(common.LogText("task submit intent %d hold reference failed: %s", submitIntent.ID, err.Error()))
+				}
 				service.SettleStrictQuotaHoldForUnknownSubmit(relayInfo)
 				return
 			}
@@ -893,6 +903,12 @@ func executeTaskSubmissionWith(
 			diagnostics.reserve("reserve_complete", result.Quota)
 		}
 	}
+	// 提交即终态的任务没有终态 CAS，它的结算在这一次请求里完成。回执的预扣额取补扣之后、
+	// 结算之前的预占额：成功时等于任务行记的额度，失败时是这一次结算要退回的额度。
+	submitPreQuota := 0
+	if relayInfo.Billing != nil {
+		submitPreQuota = relayInfo.Billing.GetPreConsumedQuota()
+	}
 	if requestErr := c.Request.Context().Err(); requestErr != nil {
 		diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -910,6 +926,8 @@ func executeTaskSubmissionWith(
 	task.PrivateData.TokenId = relayInfo.TokenId
 	// 受限子 Key 的策略位在提交时快照进任务：终态结算不再回读令牌行。
 	task.PrivateData.StrictQuotaCap = relayInfo.TokenStrictQuotaCap
+	// 终态结算跟踪标记：带标记的任务经结算台账收尾，回执由台账给出权威结论（WIS #83 / #88 N2）。
+	task.PrivateData.SettlementVersion = model.TaskSettlementVersion
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
 		ModelPrice:      relayInfo.PriceData.ModelPrice,
@@ -922,7 +940,7 @@ func executeTaskSubmissionWith(
 	}
 	// 受限子 Key 的提交额按预扣封顶，任务行记的才是实际留下的预扣额，终态差额以它为基准。
 	task.Quota = service.StrictSettleQuota(relayInfo, result.Quota)
-	task.Data = result.TaskData
+	task.Data = service.ProjectTaskPluginImageData(c.Request.Context(), task, relayInfo.Action, result.TaskData)
 	if len(result.PluginState) > 0 {
 		task.PrivateData.PluginState = result.PluginState
 	}
@@ -958,7 +976,10 @@ func executeTaskSubmissionWith(
 		}
 	}
 	var inlineBlob *model.TaskArtifactBlob
-	if task.Platform == "apinebula-connect" && result.Immediate != nil && task.Status == model.TaskStatusSuccess {
+	if result.Immediate != nil && task.Status == model.TaskStatusSuccess && service.IsInlineImageURL(task.PrivateData.ResultURL) && !task.PrivateData.ResultDiscarded {
+		// Any task plugin may finish synchronously with a large inline image.
+		// Persist it in the same transaction as the task row so the artifact
+		// endpoints can serve it before anything polls the task afterwards.
 		blob, err := service.PrepareInlineImage(task.TaskID, task.PrivateData.ResultURL)
 		if err != nil {
 			return nil, service.TaskErrorWrapperLocal(err, "invalid_inline_image", http.StatusBadGateway)
@@ -1004,7 +1025,12 @@ func executeTaskSubmissionWith(
 	// 收敛到提交额，不释放 hold。已经把厂商的事件流转发给客户端的提交也一样——任务行还要靠轮询
 	// 走到终态，hold 提前释放会让终态的差额退不回子 Key。只有立即终态的提交在这一次结算里走完。
 	relayInfo.RetainStrictQuotaHold = !immediateTerminal
-	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+	settleErr := service.SettleBilling(c, relayInfo, result.Quota)
+	if immediateTerminal {
+		// 提交即终态：结算已经由上面的 BillingSession 完成，台账行只记下它的结果。
+		service.CompleteSubmitStageSettlement(task, submitPreQuota, settleErr)
+	}
+	if settleErr != nil {
 		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)
@@ -1107,12 +1133,30 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	c.JSON(public.StatusCode, &public)
 }
 
-// taskSubmissionAPIError adapts a task error for the shared relay error paths.
-// TaskError.Error is nil for many local rejections, so fall back to the message.
+// taskSubmissionAPIError 将任务提交错误适配为共享 Relay 错误类型。
+// 若底层已携带 NewAPIError，直接保留其错误码、来源与重试/日志标记；
+// 其余本机拒绝保留为 ErrorTypeNewAPIError，避免被误归因为上游响应；
+// 传输层失败保留 ErrorCodeDoRequestFailed，其余上游失败走 ErrorCodeBadResponseStatusCode。
 func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
+	if taskErr == nil {
+		return nil
+	}
+	if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && apiErr != nil {
+		return apiErr
+	}
 	err := taskErr.Error
 	if err == nil {
 		err = errors.New(taskErr.Message)
+	}
+	if taskErr.LocalError {
+		code := types.ErrorCode(taskErr.Code)
+		if code == "" {
+			code = types.ErrorCodeInvalidRequest
+		}
+		return types.NewErrorWithStatusCode(err, code, taskErr.StatusCode)
+	}
+	if taskErr.Code == string(types.ErrorCodeDoRequestFailed) {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, taskErr.StatusCode)
 	}
 	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
 }
@@ -1122,11 +1166,19 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int) service.PolicyDecision {
 	stop := service.PolicyDecision{Action: "stop", Source: "system"}
 	retry := service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
+	skipRetry := false
+	if taskErr != nil {
+		if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && !types.IsChannelError(apiErr) && types.IsSkipRetryError(apiErr) {
+			skipRetry = true
+		}
+	}
 	switch {
 	case taskErr == nil:
 		stop.Reason = "request_completed"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
+	case taskErr.ProviderRejected:
+		stop.Reason = "provider_rejected"
 	case c.GetBool(pluginruntime.ContextKeySubmitAttempted):
 		// The submit request already reached the transport. The provider may
 		// have accepted billable work whose reply never arrived, so this
@@ -1134,6 +1186,12 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "task_accepted"
 	case requestplugin.Stopped(taskErr):
 		stop.Reason, stop.Source = "local_rejection", "plugin"
+	case skipRetry:
+		if taskErr.LocalError {
+			stop.Reason = "local_rejection"
+		} else {
+			stop.Reason = "non_retryable_error"
+		}
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
 		stop.Reason, stop.Source = "strict_session", "session_rule"
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {
