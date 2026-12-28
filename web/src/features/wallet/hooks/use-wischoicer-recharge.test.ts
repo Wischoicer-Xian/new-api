@@ -96,6 +96,11 @@ interface Harness<T> {
   unmount: () => void
 }
 
+// Hooks a test mounted but did not unmount (it failed half-way). Their poll
+// timers would keep firing into the next test's mocks, so afterEach unmounts
+// whatever is left.
+const mountedHooks: Array<() => void> = []
+
 function renderHook<T>(fn: () => T): Harness<T> {
   const container = document.createElement('div')
   document.body.appendChild(container)
@@ -108,13 +113,18 @@ function renderHook<T>(fn: () => T): Harness<T> {
   act(() => {
     root.render(createElement(Comp))
   })
-  return {
-    result,
-    unmount: () =>
-      act(() => {
-        root.unmount()
-      }),
+  let unmounted = false
+  const unmount = () => {
+    if (unmounted) return
+    unmounted = true
+    const at = mountedHooks.indexOf(unmount)
+    if (at >= 0) mountedHooks.splice(at, 1)
+    act(() => {
+      root.unmount()
+    })
   }
+  mountedHooks.push(unmount)
+  return { result, unmount }
 }
 
 function parseStored(raw: string | null): Record<string, unknown> | null {
@@ -212,13 +222,9 @@ beforeEach(() => {
   globalThis.localStorage.clear()
   logout()
   loginAs(USER_A)
-  api.create.mockClear()
-  api.capabilities.mockClear()
-  api.historyDetail.mockClear()
-  api.promotion.mockClear()
-  api.unifiedCreate.mockClear()
-  api.unifiedGet.mockClear()
-  api.unifiedAttempt.mockClear()
+  // Reset, not just clear: a test that failed half-way may leave queued
+  // one-shot answers behind, which must not answer the next test's requests.
+  for (const endpoint of Object.values(api)) endpoint.mockReset()
   // 默认无活动；测试用 mockResolvedValueOnce 覆盖。
   api.promotion.mockResolvedValue({
     success: true,
@@ -238,6 +244,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  for (const unmount of mountedHooks.splice(0)) unmount()
   globalThis.localStorage.clear()
   logout()
 })
