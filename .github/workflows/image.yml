@@ -1,11 +1,12 @@
 name: Build prebuilt image (GHCR)
 
-# develop is the test environment: every merge publishes (and overwrites) the
-# fixed `develop` tag. Openship deploys that image instead of running BuildKit
-# on the 2-core target.
+# Publish prebuilt images for both test (develop) and production (main):
+# each push updates the branch's fixed tag (`develop` or `main`) plus an
+# immutable `sha-<short>` tag so Openship deploys by pulling instead of
+# running BuildKit on target hosts.
 on:
   push:
-    branches: [develop]
+    branches: [develop, main]
   workflow_dispatch:
 
 permissions:
@@ -33,6 +34,11 @@ jobs:
           SHA="$(git rev-parse --short HEAD)"
           echo "SHA=${SHA}" >> "$GITHUB_ENV"
           echo "${SHA}" > VERSION
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
+            echo "BRANCH_TAG=main" >> "$GITHUB_ENV"
+          else
+            echo "BRANCH_TAG=develop" >> "$GITHUB_ENV"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
@@ -76,7 +82,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE }}:develop
+            ${{ env.IMAGE }}:${{ env.BRANCH_TAG }}
             ${{ env.IMAGE }}:sha-${{ env.SHA }}
           build-args: |
             BASE_REGISTRY=${{ steps.base_registry.outputs.selected }}
@@ -94,15 +100,16 @@ jobs:
           gh api --method PATCH \
             "/orgs/${OWNER}/packages/container/${PKG}" -f visibility=public || true
 
-      # Every push adds a tag and leaves the old develop manifest untagged;
-      # both count against the shared 500 MB Actions/Packages allowance. Keep
-      # the three newest versions so the image stays promotable and rollbackable.
+      # Every push adds a tag and leaves the previous branch manifest untagged;
+      # both count against the shared 500 MB Actions/Packages allowance. Always
+      # protect active `develop` and `main` tags, and keep the two newest
+      # non-active versions for rollback headroom.
       - name: Prune old versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh api "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=100" \
-            --jq 'sort_by(.created_at) | reverse | .[3:] | .[].id' |
+            --jq '[.[] | select(((.metadata.container.tags // []) | any(. == "develop" or . == "main")) | not)] | sort_by(.created_at) | reverse | .[2:] | .[].id' |
           while read -r id; do
             gh api --method DELETE \
               "/orgs/${OWNER}/packages/container/${PKG}/versions/${id}" > /dev/null || true
