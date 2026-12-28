@@ -428,6 +428,7 @@ it('legacy codeless in-flight order shows no get-code entry and fires no unified
     calls.push({ url, body })
     if (url === '/api/wallet/recharges') {
       return {
+        status: 200,
         data: {
           success: true,
           data: {
@@ -564,6 +565,7 @@ it('renders the legacy posture in explicit compat mode: six direct-order tiers, 
     calls.push({ url, body })
     if (url === '/api/wallet/recharges') {
       return {
+        status: 200,
         data: {
           success: true,
           data: {
@@ -616,20 +618,276 @@ it('never falls back to legacy when the unified façade answers 404', async () =
   expect(screen.getByLabelText('自定义金额（¥1 - ¥100000）')).toBeVisible()
 })
 
-it('shows a safe notice and no ordering UI when both chains are off', async () => {
+it('shows a safe notice and no ordering UI when both chains are off, but keeps history reachable', async () => {
+  const post = vi.spyOn(api, 'post')
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: false },
+  }
+  // The read-only history chain stays mounted in the stop-order.
+  vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+    if (url === '/api/wallet/recharge-capabilities') {
+      return { status: 200, data: capabilitiesResponse } as never
+    }
+    if (url === '/api/wallet/recharges/promotion') {
+      return {
+        data: {
+          success: true,
+          data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
+        },
+      } as never
+    }
+    if (url.startsWith('/api/wallet/recharge-history?')) {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            items: [
+              {
+                orderNo: 'LEG-HIST-1',
+                amountCents: 5000,
+                currency: 'CNY',
+                status: 'SUCCESS',
+                createTime: 1798000000,
+                paidTime: 1798000060,
+              },
+            ],
+            nextCursor: '',
+          },
+        },
+      } as never
+    }
+    throw new Error(`unexpected GET ${url}`)
+  })
+
+  await renderCard()
+  // Read-only stop-order: the section renders as a card with the safe notice
+  // instead of ordering UI — and does NOT disappear.
+  await screen.findByText('充值暂不可用，请稍后再试')
+  expect(screen.queryByRole('button', { name: '¥50' })).toBeNull()
+  expect(screen.queryByLabelText('自定义金额（¥1 - ¥100000）')).toBeNull()
+  expect(screen.queryByRole('button', { name: '充值' })).toBeNull()
+
+  // History is still reachable and readable.
+  fireEvent.click(screen.getByRole('button', { name: '充值记录' }))
+  expect(await screen.findByText('LEG-HIST-1')).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+})
+
+it('read-only stop-order keeps a stock in-flight order visible with its code, and forbids ordering or switching codes', async () => {
+  const expire = expireSoon()
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: false },
+  }
+  localStorage.setItem(
+    PENDING_KEY,
+    JSON.stringify({
+      clientRequestId: 'rc-ro',
+      amountCents: 10000,
+      uid: 'U1',
+      orderNo: 'LEG-RO',
+    })
+  )
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+    if (url === '/api/wallet/recharge-capabilities') {
+      return { status: 200, data: capabilitiesResponse } as never
+    }
+    if (url === '/api/wallet/recharge-history/LEG-RO') {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            orderNo: 'LEG-RO',
+            amountCents: 10000,
+            currency: 'CNY',
+            status: 'PENDING_PAYMENT',
+            createTime: expire - 60,
+            expireTime: expire,
+            codeUrl: 'weixin://wxpay/bizpayurl?pr=ro',
+          },
+        },
+      } as never
+    }
+    if (url === '/api/wallet/recharges/promotion') {
+      return {
+        data: {
+          success: true,
+          data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
+        },
+      } as never
+    }
+    throw new Error(`unexpected GET ${url}`)
+  })
+  const post = vi.spyOn(api, 'post')
+
+  await renderCard()
+  // Stop-order notice, history entry, and the stock order — all visible.
+  await screen.findByText('充值暂不可用，请稍后再试')
+  expect(screen.getByRole('button', { name: '充值记录' })).toBeVisible()
+  expect(await screen.findByText('待支付')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '¥50' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '充值' })).toBeNull()
+
+  // Viewing the stock order shows the code billing already issued: no write,
+  // and no get-code (switch) entry.
+  fireEvent.click(screen.getByRole('button', { name: '继续' }))
+  const dialog = await screen.findByRole('dialog')
+  await within(dialog).findByText('二维码将在倒计时结束后失效')
+  expect(
+    within(dialog).queryByRole('button', { name: '获取二维码' })
+  ).toBeNull()
+  expect(post).not.toHaveBeenCalled()
+  // The unified façade (detail or switch entry) is never touched while off.
+  expect(
+    get.mock.calls.some((c) => String(c[0]).includes('/unified-recharges/'))
+  ).toBe(false)
+})
+
+it('read-only stop-order shows a key-only legacy intent as pending verification with its request key', async () => {
   mockReads()
   const post = vi.spyOn(api, 'post')
   capabilitiesResponse = {
     success: true,
     data: { unifiedAvailable: false, legacyAvailable: false },
   }
+  localStorage.setItem(
+    PENDING_KEY,
+    JSON.stringify({
+      clientRequestId: 'rc-verify-me',
+      amountCents: 5000,
+      uid: 'U1',
+    })
+  )
 
   await renderCard()
-  // The section renders as a card with the safe notice instead of ordering UI.
-  await screen.findByText('充值暂不可用，请稍后再试')
+  await screen.findByText('您有一笔充值正在核实中，请查看充值记录或联系客服。')
+  // The original request key stays visible for authorized verification.
+  expect(screen.getByText('rc-verify-me')).toBeVisible()
+  expect(screen.getByText('¥50.00')).toBeVisible()
+  expect(screen.getByRole('button', { name: '充值记录' })).toBeVisible()
   expect(screen.queryByRole('button', { name: '¥50' })).toBeNull()
-  expect(screen.queryByLabelText('自定义金额（¥1 - ¥100000）')).toBeNull()
   expect(post).not.toHaveBeenCalled()
+  expect(JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null')).toEqual({
+    clientRequestId: 'rc-verify-me',
+    amountCents: 5000,
+    uid: 'U1',
+  })
+})
+
+it('a lost LEGACY response locks ordering: no retry POST, the request key is shown for verification (#244)', async () => {
+  mockReads()
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: true },
+  }
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
+      calls.push({ url, body })
+      // The request may well have been persisted — no response came back.
+      throw new AxiosError('Network Error', 'ERR_NETWORK')
+    }
+  )
+
+  await renderCard()
+  fireEvent.click(screen.getByRole('button', { name: '¥50' }))
+  expect(
+    (
+      await screen.findAllByText(
+        '您有一笔充值正在核实中，请查看充值记录或联系客服。'
+      )
+    ).length
+  ).toBeGreaterThan(0)
+  expect(calls.length).toBe(1)
+  const key = (calls[0].body as { clientRequestId: string }).clientRequestId
+  expect(screen.getByText(key)).toBeVisible()
+
+  // Every tier is disabled: an ordinary retry must not place a second order,
+  // and the original key + channel stay persisted verbatim.
+  for (const name of ['¥10', '¥20', '¥50', '¥100', '¥200', '¥500']) {
+    expect(screen.getByRole('button', { name })).toBeDisabled()
+  }
+  fireEvent.click(screen.getByRole('button', { name: '¥50' }))
+  expect(calls.length).toBe(1)
+  expect(calls[0].url).toBe('/api/wallet/recharges')
+  expect(JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null')).toEqual({
+    clientRequestId: key,
+    amountCents: 5000,
+    uid: 'U1',
+  })
+})
+
+it('a lost UNIFIED response only allows the identical retry: the amount is pre-filled and other amounts cannot be submitted (#244)', async () => {
+  mockReads()
+  const expire = expireSoon()
+  let creates = 0
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
+      calls.push({ url, body })
+      if (url === '/api/wallet/unified-recharges') {
+        creates += 1
+        if (creates === 1) {
+          throw new AxiosError('timeout of 30000ms exceeded', 'ECONNABORTED')
+        }
+        return {
+          status: 201,
+          data: {
+            orderNo: 'U-RETRY',
+            amountCents: 5000,
+            currency: 'CNY',
+            status: 'PENDING_PAY',
+            expireTime: expire,
+          },
+        } as never
+      }
+      if (url === '/api/wallet/unified-recharges/U-RETRY/payment-attempts') {
+        return {
+          status: 201,
+          data: {
+            orderNo: 'U-RETRY',
+            attemptSeq: 1,
+            codeUrl: 'weixin://wxpay/bizpayurl?pr=identical',
+            expireTime: expire,
+          },
+        } as never
+      }
+      throw new Error(`unexpected POST ${url}`)
+    }
+  )
+
+  await renderCard()
+  await submitYuan('50')
+  await waitFor(() =>
+    expect(screen.getAllByText('充值失败，请稍后重试').length).toBeGreaterThan(
+      0
+    )
+  )
+  const key = (calls[0].body as { clientRequestId: string }).clientRequestId
+
+  // The kept amount is pre-filled back; another amount cannot be submitted
+  // (it would need another key — refused, the intent is never overwritten).
+  const input = screen.getByLabelText(
+    '自定义金额（¥1 - ¥100000）'
+  ) as HTMLInputElement
+  await waitFor(() => expect(input.value).toBe('50'))
+  fireEvent.change(input, { target: { value: '100' } })
+  expect(screen.getByRole('button', { name: '充值' })).toBeDisabled()
+  expect(creates).toBe(1)
+
+  fireEvent.change(input, { target: { value: '50' } })
+  await submitYuan('50')
+  await screen.findByRole('dialog')
+  const unifiedCreates = calls.filter(
+    (c) => c.url === '/api/wallet/unified-recharges'
+  )
+  expect(unifiedCreates).toHaveLength(2)
+  expect(
+    (unifiedCreates[1].body as { clientRequestId: string }).clientRequestId
+  ).toBe(key)
+  // Never a legacy order for a unified intent.
+  expect(calls.some((c) => c.url === '/api/wallet/recharges')).toBe(false)
 })
 
 it('renders nothing while the capabilities endpoint is unreachable (fail-closed hide)', async () => {

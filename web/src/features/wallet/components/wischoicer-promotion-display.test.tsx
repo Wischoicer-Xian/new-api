@@ -83,6 +83,9 @@ const hookState = {
   creating: false,
   isUnified: false,
   pendingVerification: false,
+  // #244: no persisted intent is held and mount recovery is idle.
+  heldIntent: null,
+  recovering: false,
   error: null as string | null,
   promotion: null as Record<string, unknown> | null,
   promotionLoading: false,

@@ -158,15 +158,43 @@ beforeEach(() => {
   api.unifiedCreate.mockResolvedValue({ status: 404, body: undefined })
   api.unifiedGet.mockResolvedValue({ status: 404, body: undefined })
   api.unifiedAttempt.mockResolvedValue({ status: 404, body: undefined })
+  // Mirrors the real handler body: the browser envelope, no machine code.
   api.historyDetail.mockResolvedValue({
     status: 404,
-    body: { success: false, code: 'ORDER_NOT_FOUND' },
+    body: { success: false, message: '订单不存在' },
   })
 })
 
 afterEach(() => {
   globalThis.localStorage.clear()
 })
+
+const settle = async (ms = 20) => {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, ms))
+  })
+}
+
+const PENDING_VERIFICATION_ZH =
+  zh.translation[
+    'Your previous recharge is pending verification. Please check your recharge history or contact support.'
+  ]
+
+/** What the server really answers for an unmounted `/api/…` route: its
+ * not-found fallback (SetWebRouter → controller.RelayNotFound) writes the
+ * OpenAI-style `{error:{…}}` envelope — neither the legacy `{success:false}`
+ * nor the unified flat top-level `{code}` one. The browser must read it as
+ * "service unavailable", never as an authoritative "order gone". */
+function routeMissBody(method: string, path: string) {
+  return {
+    error: {
+      message: `Invalid URL (${method} ${path})`,
+      type: 'invalid_request_error',
+      param: '',
+      code: '',
+    },
+  }
+}
 
 describe('useWischoicerRecharge — idempotency wiring', () => {
   it('persists the intent before the POST and reuses the id on a lost unified-response retry', async () => {
@@ -227,52 +255,183 @@ describe('useWischoicerRecharge — idempotency wiring', () => {
     unmount()
   })
 
-  it('never replays a lost LEGACY response: a same-amount compat retry mints a fresh key (#244)', async () => {
-    // Explicit legacy compat mode. The first legacy POST's response was lost,
-    // so the intent is key-only; #244 forbids replaying it — a retry starts a
-    // NEW intent with a fresh key (the kept order stays verifiable in history).
+  it('a lost LEGACY response keeps the original key + channel and blocks every retry (#244)', async () => {
+    // 反例「首笔已落库但响应丢失」：the first legacy POST was persisted on the
+    // server, only its response was lost. The browser cannot know that, so the
+    // result is UNKNOWN: the original key and channel stay persisted and no
+    // ordinary retry, amount change, reset, refresh or channel switch may
+    // overwrite the intent or place a second order.
     api.capabilities.mockResolvedValue(CAPS_COMPAT)
-    const expire = Math.floor(Date.now() / 1000) + 600
-    api.create
-      .mockRejectedValueOnce(new Error('network down'))
-      .mockResolvedValue({
-        success: true,
-        data: {
-          orderNo: 'LEG-RETRY',
-          amountCents: 5000,
-          currency: 'CNY',
-          status: 'PENDING_PAYMENT',
-          codeUrl: 'weixin://wxpay/bizpayurl?pr=retry',
-          expireTime: expire,
-        },
-      })
+    api.create.mockRejectedValueOnce(new Error('network down'))
 
     const { result, unmount } = renderHook(() => useWischoicerRecharge())
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20))
-    })
+    await settle()
 
     let ok = true
     await act(async () => {
       ok = await result.current.createOrder(5000)
     })
     expect(ok).toBe(false)
-    const firstId = readPending()?.clientRequestId
-
-    await act(async () => {
-      ok = await result.current.createOrder(5000)
+    const kept = readPending()
+    const firstId = kept?.clientRequestId
+    // Key-only, on the legacy channel (no unified flag), owned by this user.
+    expect(kept).toEqual({
+      clientRequestId: firstId,
+      amountCents: 5000,
+      uid: 'U1',
     })
-    expect(ok).toBe(true)
-    expect(api.create.mock.calls.length).toBe(2)
-    const secondReq = api.create.mock.calls[1][0] as { clientRequestId: string }
-    expect(secondReq.clientRequestId).not.toBe(firstId)
-    // The active order is the fresh legacy one; its intent carries no unified
-    // flag, and the legacy chain never saw a unified attempt.
-    expect(result.current.isUnified).toBe(false)
-    expect(api.unifiedCreate.mock.calls.length).toBe(0)
+    expect(result.current.pendingVerification).toBe(true)
+    expect(result.current.heldIntent).toEqual({
+      clientRequestId: firstId,
+      amountCents: 5000,
+      channel: 'legacy',
+      reason: 'unknown-result',
+    })
+    // The copy says "pending verification" — never an invitation to retry.
+    expect(result.current.error).toBe(PENDING_VERIFICATION_ZH)
 
+    // Same amount and another amount alike: no second POST, the record is
+    // left exactly as it is, and the UI's reset does not discard it either.
+    for (const amount of [5000, 10000]) {
+      await act(async () => {
+        ok = await result.current.createOrder(amount)
+      })
+      expect(ok).toBe(false)
+    }
+    await act(async () => {
+      result.current.reset()
+    })
+    expect(api.create.mock.calls.length).toBe(1)
+    expect(api.unifiedCreate.mock.calls.length).toBe(0)
+    expect(readPending()).toEqual(kept)
     unmount()
+
+    // Refresh after the server switched the ordering channel to unified: the
+    // legacy intent is still held — never replayed, never re-routed.
+    api.capabilities.mockResolvedValue(CAPS_UNIFIED)
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'U-SHOULD-NOT-EXIST',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+      },
+    })
+    const refreshed = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    expect(refreshed.result.current.pendingVerification).toBe(true)
+    expect(refreshed.result.current.heldIntent?.clientRequestId).toBe(firstId)
+    ok = true
+    await act(async () => {
+      ok = await refreshed.result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.create.mock.calls.length).toBe(1)
+    expect(api.unifiedCreate.mock.calls.length).toBe(0)
+    expect(readPending()).toEqual(kept)
+    refreshed.unmount()
   })
+
+  it.each([400, 401, 403, 404, 409, 429])(
+    'an authoritative legacy refusal (%i) leaves no unknown intent — a retry starts a fresh key',
+    async (status) => {
+      // Every gate behind these statuses runs BEFORE the order is persisted
+      // (or closes it for release), so the server states "no order under this
+      // key": nothing is pending verification and the user may simply retry.
+      api.capabilities.mockResolvedValue(CAPS_COMPAT)
+      api.create
+        .mockResolvedValueOnce({
+          status,
+          body:
+            status === 404
+              ? routeMissBody('POST', '/api/wallet/recharges')
+              : { success: false, message: 'refused' },
+        })
+        .mockResolvedValue({
+          status: 200,
+          body: {
+            success: true,
+            data: {
+              orderNo: 'LEG-RETRY',
+              amountCents: 5000,
+              currency: 'CNY',
+              status: 'PENDING_PAYMENT',
+              codeUrl: 'weixin://wxpay/bizpayurl?pr=retry',
+              expireTime: Math.floor(Date.now() / 1000) + 600,
+            },
+          },
+        })
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await settle()
+
+      let ok = true
+      await act(async () => {
+        ok = await result.current.createOrder(5000)
+      })
+      expect(ok).toBe(false)
+      const firstReq = api.create.mock.calls[0][0] as {
+        clientRequestId: string
+      }
+      expect(result.current.pendingVerification).toBe(false)
+      expect(result.current.heldIntent).toBeNull()
+      expect(readPending()).toBeNull()
+
+      await act(async () => {
+        ok = await result.current.createOrder(5000)
+      })
+      expect(ok).toBe(true)
+      expect(api.create.mock.calls.length).toBe(2)
+      const secondReq = api.create.mock.calls[1][0] as {
+        clientRequestId: string
+      }
+      expect(secondReq.clientRequestId).not.toBe(firstReq.clientRequestId)
+      expect(result.current.isUnified).toBe(false)
+      expect(api.unifiedCreate.mock.calls.length).toBe(0)
+      unmount()
+    }
+  )
+
+  it.each([0, 408, 500, 502, 503, 504])(
+    'an unknown legacy result (%i) holds the original key — never a second POST',
+    async (status) => {
+      api.capabilities.mockResolvedValue(CAPS_COMPAT)
+      api.create.mockResolvedValue({
+        status,
+        body:
+          status === 0
+            ? undefined
+            : { success: false, message: '充值服务暂不可用，请稍后再试' },
+      })
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await settle()
+
+      let ok = true
+      await act(async () => {
+        ok = await result.current.createOrder(5000)
+      })
+      expect(ok).toBe(false)
+      const kept = readPending()
+      expect(result.current.heldIntent).toMatchObject({
+        clientRequestId: kept?.clientRequestId,
+        channel: 'legacy',
+        reason: 'unknown-result',
+      })
+      // Even with the server's own "try again later" copy available, the UI
+      // says the result is pending verification instead.
+      expect(result.current.error).toBe(PENDING_VERIFICATION_ZH)
+
+      await act(async () => {
+        ok = await result.current.createOrder(5000)
+      })
+      expect(ok).toBe(false)
+      expect(api.create.mock.calls.length).toBe(1)
+      expect(readPending()).toEqual(kept)
+      unmount()
+    }
+  )
 
   it('fires onRechargeSuccess exactly once when a create/retry returns an immediate SUCCESS', async () => {
     const now = Math.floor(Date.now() / 1000)
@@ -429,14 +588,17 @@ describe('useWischoicerRecharge — promotion config fail-closed (#98)', () => {
   it('keeps ordering enabled when the config says full price', async () => {
     api.capabilities.mockResolvedValue(CAPS_COMPAT)
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'ORD-FULL',
-        amountCents: 5000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        payAmountCents: 5000,
-        discountBasisPoints: 10000,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'ORD-FULL',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          payAmountCents: 5000,
+          discountBasisPoints: 10000,
+        },
       },
     })
 
@@ -494,14 +656,17 @@ describe('useWischoicerRecharge — promotion config in flight (#98 O1)', () => 
 
     // 无活动配置正常返回（active=false）时必须恢复可下单。
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'ORD-LOAD',
-        amountCents: 5000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        payAmountCents: 5000,
-        discountBasisPoints: 10000,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'ORD-LOAD',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          payAmountCents: 5000,
+          discountBasisPoints: 10000,
+        },
       },
     })
     await act(async () => {
@@ -615,14 +780,17 @@ describe('useWischoicerRecharge — unified checkout (#125)', () => {
     // fired for it.
     api.capabilities.mockResolvedValue(CAPS_COMPAT)
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'LEG1',
-        amountCents: 5000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        codeUrl: 'weixin://wxpay/bizpayurl?pr=legacy',
-        expireTime: Math.floor(Date.now() / 1000) + 600,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG1',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=legacy',
+          expireTime: Math.floor(Date.now() / 1000) + 600,
+        },
       },
     })
 
@@ -879,8 +1047,8 @@ describe('useWischoicerRecharge — unified QR survives the poll (#125 R1 B-1)',
 })
 
 describe('useWischoicerRecharge — unified failure boundaries (#125 R1 I-3, #244)', () => {
-  it.each([400, 404, 409, 500, 503])(
-    'does NOT fall back to legacy when the unified façade answers %i',
+  it.each([400, 404, 409])(
+    'does NOT fall back to legacy on an authoritative unified refusal (%i): the server states no order exists',
     async (status) => {
       api.unifiedCreate.mockResolvedValue({
         status,
@@ -888,9 +1056,7 @@ describe('useWischoicerRecharge — unified failure boundaries (#125 R1 I-3, #24
       })
 
       const { result, unmount } = renderHook(() => useWischoicerRecharge())
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 20))
-      })
+      await settle()
 
       let ok = true
       await act(async () => {
@@ -900,11 +1066,51 @@ describe('useWischoicerRecharge — unified failure boundaries (#125 R1 I-3, #24
       // #244: ANY unified failure (incl. 404) is final — the legacy POST is
       // never attempted as a fallback.
       expect(api.create.mock.calls.length).toBe(0)
-      expect(result.current.error).not.toBeNull()
-      // The intent stays persisted for a unified-channel retry.
-      expect(readPending()?.unified).toBe(true)
+      expect(result.current.error).toBe('账户尚未关联统一账号，请联系客服')
       expect(api.unifiedCreate.mock.calls.length).toBe(1)
+      // Every gate behind a unified 4xx runs before the order is persisted:
+      // nothing is unknown, so nothing is held and the user is free to retry
+      // with any amount (no lock-in on the refused one).
+      expect(readPending()).toBeNull()
+      expect(result.current.heldIntent).toBeNull()
+      expect(result.current.pendingVerification).toBe(false)
+      unmount()
+    }
+  )
 
+  it.each([500, 503])(
+    'does NOT fall back to legacy on an UNKNOWN unified result (%i): the original key is held',
+    async (status) => {
+      api.unifiedCreate.mockResolvedValue({
+        status,
+        body: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: '充值服务暂不可用，请稍后再试',
+        },
+      })
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await settle()
+
+      let ok = true
+      await act(async () => {
+        ok = await result.current.createOrder(23000)
+      })
+      expect(ok).toBe(false)
+      expect(api.create.mock.calls.length).toBe(0)
+      expect(result.current.error).toBe('充值服务暂不可用，请稍后再试')
+      expect(api.unifiedCreate.mock.calls.length).toBe(1)
+      // The intent stays persisted on the unified channel — held on its
+      // original key, only the identical request may be repeated.
+      const kept = readPending()
+      expect(kept?.unified).toBe(true)
+      expect(kept?.orderNo).toBeUndefined()
+      expect(result.current.heldIntent).toMatchObject({
+        clientRequestId: kept?.clientRequestId,
+        amountCents: 23000,
+        channel: 'unified',
+        reason: 'unknown-result',
+      })
       unmount()
     }
   )
@@ -1060,14 +1266,17 @@ describe('useWischoicerRecharge — capability probe (#244)', () => {
   it('fails closed when the capabilities endpoint answers 404: no ordering, no legacy attempt', async () => {
     api.capabilities.mockResolvedValue(CAPS_404)
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'LEG-C',
-        amountCents: 5000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        codeUrl: 'weixin://wxpay/bizpayurl?pr=legc',
-        expireTime: Math.floor(Date.now() / 1000) + 600,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-C',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=legc',
+          expireTime: Math.floor(Date.now() / 1000) + 600,
+        },
       },
     })
 
@@ -1096,13 +1305,16 @@ describe('useWischoicerRecharge — capability probe (#244)', () => {
   it('fails closed when the capabilities endpoint reports both chains off', async () => {
     api.capabilities.mockResolvedValue(CAPS_BOTH_OFF)
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'LEG-D',
-        amountCents: 5000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        expireTime: Math.floor(Date.now() / 1000) + 600,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-D',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          expireTime: Math.floor(Date.now() / 1000) + 600,
+        },
       },
     })
 
@@ -1209,23 +1421,25 @@ describe('useWischoicerRecharge — R2 additions', () => {
     unmount()
   }, 20000)
 
-  it('keeps the unified intent (never rewritten to legacy) when the unified create fails (#244)', async () => {
-    api.unifiedCreate.mockResolvedValue({ status: 404, body: undefined })
+  it('keeps the unified intent (never rewritten to legacy) when the unified create result is unknown (#244)', async () => {
+    // No HTTP answer at all: the order may already exist under this key.
+    api.unifiedCreate.mockRejectedValueOnce(new Error('timeout'))
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'LEG-SHOULD-NOT-HAPPEN',
-        amountCents: 23000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        expireTime: Math.floor(Date.now() / 1000) + 600,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-SHOULD-NOT-HAPPEN',
+          amountCents: 23000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          expireTime: Math.floor(Date.now() / 1000) + 600,
+        },
       },
     })
 
     const { result, unmount } = renderHook(() => useWischoicerRecharge())
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20))
-    })
+    await settle()
 
     let ok = true
     await act(async () => {
@@ -1239,6 +1453,52 @@ describe('useWischoicerRecharge — R2 additions', () => {
     expect(pending?.clientRequestId).toBeTruthy()
     expect(pending?.unified).toBe(true)
     expect(api.create.mock.calls.length).toBe(0)
+    expect(result.current.heldIntent).toMatchObject({
+      channel: 'unified',
+      reason: 'unknown-result',
+    })
+
+    // Another amount would need another key: refused, the record is untouched.
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.unifiedCreate.mock.calls.length).toBe(1)
+    expect(api.create.mock.calls.length).toBe(0)
+    expect(readPending()).toEqual(pending)
+
+    // The identical request (same key / channel / amount) is idempotent and
+    // is the one permitted retry.
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'U-RETRY',
+        amountCents: 23000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+      },
+    })
+    api.unifiedAttempt.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'U-RETRY',
+        attemptSeq: 1,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=retry',
+        expireTime: expire,
+      },
+    })
+    await act(async () => {
+      ok = await result.current.createOrder(23000)
+    })
+    expect(ok).toBe(true)
+    const retryReq = api.unifiedCreate.mock.calls[1][0] as {
+      clientRequestId: string
+    }
+    expect(retryReq.clientRequestId).toBe(pending?.clientRequestId)
+    expect(result.current.heldIntent).toBeNull()
+    expect(result.current.order?.orderNo).toBe('U-RETRY')
 
     unmount()
   })
@@ -1522,14 +1782,92 @@ describe('useWischoicerRecharge — mount recovery channel rules (#244)', () => 
     })
 
     // Transient failure: no order applied, no pending-verification notice, and
-    // the intent stays persisted for the next mount.
+    // the intent stays persisted for the next mount — held as unresolved, so
+    // no new order can replace the one that exists.
     expect(result.current.order).toBeNull()
     expect(result.current.pendingVerification).toBe(false)
+    expect(result.current.heldIntent).toEqual({
+      clientRequestId: 'rc-hist-503',
+      amountCents: 10000,
+      channel: 'legacy',
+      reason: 'unresolved-order',
+      orderNo: 'LEG-503',
+    })
     expect(readPending()?.orderNo).toBe('LEG-503')
+    // Ordering is refused while the known order cannot be read.
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.create.mock.calls.length).toBe(0)
+    expect(api.unifiedCreate.mock.calls.length).toBe(0)
     unmount()
   })
 
-  it('drops a stale legacy intent when the history detail answers 404', async () => {
+  it.each([
+    [
+      'route 404 (endpoint not mounted)',
+      404,
+      routeMissBody('GET', '/api/wallet/recharge-history/L1'),
+    ],
+    ['route 404 (plain text)', 404, '404 page not found\n'],
+    ['empty 404', 404, undefined],
+    ['gateway 502', 502, undefined],
+  ] as const)(
+    'keeps a legacy intent when the history detail answers a non-answer: %s (#244)',
+    async (_name, status, body) => {
+      globalThis.localStorage.setItem(
+        PENDING_KEY,
+        JSON.stringify({
+          clientRequestId: 'rc-hist-noanswer',
+          amountCents: 10000,
+          uid: 'U1',
+          orderNo: 'LEG-NOANSWER',
+        })
+      )
+      api.historyDetail.mockResolvedValue({ status, body })
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await settle(50)
+
+      // Not the handler's envelope: the service did not answer — the order is
+      // NOT gone, so the intent is kept (held) rather than dropped.
+      expect(result.current.heldIntent).toMatchObject({
+        orderNo: 'LEG-NOANSWER',
+        reason: 'unresolved-order',
+      })
+      expect(readPending()?.orderNo).toBe('LEG-NOANSWER')
+      unmount()
+    }
+  )
+
+  it('keeps a legacy intent when the history detail times out (#244)', async () => {
+    globalThis.localStorage.setItem(
+      PENDING_KEY,
+      JSON.stringify({
+        clientRequestId: 'rc-hist-timeout',
+        amountCents: 10000,
+        uid: 'U1',
+        orderNo: 'LEG-TIMEOUT',
+      })
+    )
+    api.historyDetail.mockRejectedValueOnce(new Error('timeout'))
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+
+    expect(result.current.order).toBeNull()
+    expect(result.current.heldIntent).toMatchObject({
+      orderNo: 'LEG-TIMEOUT',
+      reason: 'unresolved-order',
+    })
+    expect(result.current.recovering).toBe(false)
+    expect(readPending()?.orderNo).toBe('LEG-TIMEOUT')
+    unmount()
+  })
+
+  it("drops a stale legacy intent only on the handler's authoritative 404 envelope", async () => {
     const expire = expireIn()
     globalThis.localStorage.setItem(
       PENDING_KEY,
@@ -1557,14 +1895,17 @@ describe('useWischoicerRecharge — mount recovery channel rules (#244)', () => 
     api.capabilities.mockResolvedValue(CAPS_COMPAT)
     const expire = expireIn()
     api.create.mockResolvedValue({
-      success: true,
-      data: {
-        orderNo: 'LEG-POLL',
-        amountCents: 20000,
-        currency: 'CNY',
-        status: 'PENDING_PAYMENT',
-        codeUrl: 'weixin://wxpay/bizpayurl?pr=poll',
-        expireTime: expire,
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-POLL',
+          amountCents: 20000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=poll',
+          expireTime: expire,
+        },
       },
     })
     api.historyDetail.mockResolvedValue({
@@ -1602,4 +1943,603 @@ describe('useWischoicerRecharge — mount recovery channel rules (#244)', () => 
 
     unmount()
   }, 20000)
+})
+
+// ---------------------------------------------------------------------------
+// #244 (review R2): an unknown create result keeps its original key and
+// channel; a stop-order keeps its recovery entry — no blind read of a route
+// that is not mounted, no dropped intent on a non-answer, no code switch or
+// new order while read-only.
+// ---------------------------------------------------------------------------
+
+describe('useWischoicerRecharge — stop-order & unknown-result recovery (#244)', () => {
+  const expireIn = () => Math.floor(Date.now() / 1000) + 600
+  const seed = (intent: Record<string, unknown>) =>
+    globalThis.localStorage.setItem(PENDING_KEY, JSON.stringify(intent))
+
+  it('read-only stop-order (W/U/K = 1/0/0) keeps a stock legacy order readable and orders nothing', async () => {
+    // The read-only history chain stays mounted in the stop-order: the stock
+    // legacy order (with its still-valid code) is viewable, while both
+    // ordering chains are gone.
+    api.capabilities.mockResolvedValue(CAPS_BOTH_OFF)
+    const expire = expireIn()
+    seed({
+      clientRequestId: 'rc-ro',
+      amountCents: 10000,
+      uid: 'U1',
+      orderNo: 'LEG-RO',
+      expireTime: expire,
+    })
+    api.historyDetail.mockResolvedValue({
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-RO',
+          amountCents: 10000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          createTime: expire - 60,
+          expireTime: expire,
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=ro',
+        },
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+
+    expect(result.current.available).toBe(false)
+    expect(api.historyDetail.mock.calls.length).toBe(1)
+    expect(result.current.order?.orderNo).toBe('LEG-RO')
+    expect(result.current.order?.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=ro')
+    expect(result.current.heldIntent).toBeNull()
+
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.create.mock.calls.length).toBe(0)
+    expect(api.unifiedCreate.mock.calls.length).toBe(0)
+    expect(api.unifiedAttempt.mock.calls.length).toBe(0)
+    unmount()
+  })
+
+  it('read-only stop-order keeps a key-only legacy intent for verification, with its request key', async () => {
+    api.capabilities.mockResolvedValue(CAPS_BOTH_OFF)
+    seed({ clientRequestId: 'rc-ro-key', amountCents: 5000, uid: 'U1' })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+
+    expect(result.current.pendingVerification).toBe(true)
+    expect(result.current.heldIntent).toEqual({
+      clientRequestId: 'rc-ro-key',
+      amountCents: 5000,
+      channel: 'legacy',
+      reason: 'unknown-result',
+    })
+    expect(readPending()).toEqual({
+      clientRequestId: 'rc-ro-key',
+      amountCents: 5000,
+      uid: 'U1',
+    })
+    expect(api.create.mock.calls.length).toBe(0)
+    expect(api.unifiedCreate.mock.calls.length).toBe(0)
+    expect(api.historyDetail.mock.calls.length).toBe(0)
+    unmount()
+  })
+
+  it('U off: a known unified order is held (no blind GET, no code switch); U back: it recovers', async () => {
+    api.capabilities.mockResolvedValue(CAPS_BOTH_OFF)
+    const expire = expireIn()
+    seed({
+      clientRequestId: 'rc-uoff',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+      orderNo: 'U-OFF',
+      expireTime: expire,
+    })
+
+    // The unified route is not mounted while U is off: reading it would answer
+    // a route 404 that says nothing about the order. So nothing is read.
+    const off = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    expect(api.unifiedGet.mock.calls.length).toBe(0)
+    expect(api.unifiedAttempt.mock.calls.length).toBe(0)
+    expect(off.result.current.order).toBeNull()
+    expect(off.result.current.heldIntent).toEqual({
+      clientRequestId: 'rc-uoff',
+      amountCents: 10000,
+      channel: 'unified',
+      reason: 'unresolved-order',
+      orderNo: 'U-OFF',
+    })
+    expect(off.result.current.pendingVerification).toBe(false)
+    expect(readPending()).toMatchObject({
+      clientRequestId: 'rc-uoff',
+      orderNo: 'U-OFF',
+      unified: true,
+    })
+    off.unmount()
+
+    // The switch is restored (a later page load probes it again).
+    api.capabilities.mockResolvedValue(CAPS_UNIFIED)
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        orderNo: 'U-OFF',
+        amountCents: 10000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+      },
+    })
+    api.unifiedAttempt.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'U-OFF',
+        attemptSeq: 1,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=uoff',
+        expireTime: expire,
+      },
+    })
+    const back = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    expect(api.unifiedGet.mock.calls.length).toBe(1)
+    expect(back.result.current.order?.orderNo).toBe('U-OFF')
+    expect(back.result.current.heldIntent).toBeNull()
+    expect(back.result.current.isUnified).toBe(true)
+    back.unmount()
+  })
+
+  it('read-only stop-order forbids switching codes: the payment-attempts entry is never called while unified is off', async () => {
+    // U off with legacy compat on: ordering exists on the legacy chain, but a
+    // unified order's code is neither fetched nor switched.
+    api.capabilities.mockResolvedValue(CAPS_COMPAT)
+    seed({
+      clientRequestId: 'rc-uro',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+      orderNo: 'U-RO',
+      codeUrl: 'weixin://wxpay/bizpayurl?pr=kept',
+      attemptSeq: 1,
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    expect(api.unifiedGet.mock.calls.length).toBe(0)
+
+    let fetched: unknown = null
+    await act(async () => {
+      fetched = await result.current.fetchQrCode('U-RO')
+    })
+    expect(api.unifiedAttempt.mock.calls.length).toBe(0)
+    expect(fetched).toEqual({ kind: 'error' })
+    unmount()
+  })
+
+  it.each([
+    ['timeout', null],
+    ['no response', { status: 0, body: undefined }],
+    [
+      '503',
+      {
+        status: 503,
+        body: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: '充值服务暂不可用，请稍后再试',
+        },
+      },
+    ],
+    [
+      'route 404 (façade switched off after the probe)',
+      {
+        status: 404,
+        body: routeMissBody('GET', '/api/wallet/unified-recharges/U-HELD'),
+      },
+    ],
+  ] as const)(
+    'a known unified order that cannot be read (%s) is held, never dropped',
+    async (_name, answer) => {
+      seed({
+        clientRequestId: 'rc-unread',
+        amountCents: 10000,
+        uid: 'U1',
+        unified: true,
+        orderNo: 'U-UNREAD',
+      })
+      if (answer) {
+        api.unifiedGet.mockResolvedValue(answer)
+      } else {
+        api.unifiedGet.mockRejectedValue(new Error('timeout'))
+      }
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await settle(50)
+
+      expect(result.current.order).toBeNull()
+      expect(result.current.heldIntent).toMatchObject({
+        clientRequestId: 'rc-unread',
+        channel: 'unified',
+        reason: 'unresolved-order',
+        orderNo: 'U-UNREAD',
+      })
+      expect(result.current.recovering).toBe(false)
+      expect(readPending()?.orderNo).toBe('U-UNREAD')
+
+      // Another order must not replace one that exists but cannot be read.
+      let ok = true
+      await act(async () => {
+        ok = await result.current.createOrder(5000)
+      })
+      expect(ok).toBe(false)
+      expect(api.unifiedCreate.mock.calls.length).toBe(0)
+      expect(api.create.mock.calls.length).toBe(0)
+      expect(readPending()?.orderNo).toBe('U-UNREAD')
+      unmount()
+    }
+  )
+
+  it('drops a unified intent only on the authoritative flat NOT_FOUND envelope', async () => {
+    seed({
+      clientRequestId: 'rc-gone',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+      orderNo: 'U-GONE',
+    })
+    api.unifiedGet.mockResolvedValue({
+      status: 404,
+      body: { code: 'NOT_FOUND', message: '订单不存在' },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+
+    expect(api.unifiedGet.mock.calls.length).toBe(1)
+    expect(result.current.heldIntent).toBeNull()
+    expect(readPending()).toBeNull()
+    unmount()
+  })
+
+  // #244 (review R2): a refusal of the REPEATED attempt speaks only for that
+  // attempt. Auth (401), a withdrawn route (404), the rate limiter (429) and
+  // the read-phase refusals (400 / 409) all sit around the server's idempotent
+  // lookup, so none of them proves the lost attempt left no order. Only an
+  // order answers a repeated request; the intent keeps its original key.
+  it.each([
+    [
+      '400 INVALID_ARGUMENT',
+      400,
+      { code: 'INVALID_ARGUMENT', message: '订单参数有误' },
+    ],
+    [
+      '401 UNAUTHORIZED (session expired overnight)',
+      401,
+      { code: 'UNAUTHORIZED', message: '未登录且未提供访问令牌' },
+    ],
+    [
+      '404 route withdrawn (server not-found envelope)',
+      404,
+      routeMissBody('POST', '/api/wallet/unified-recharges'),
+    ],
+    ['404 route withdrawn (plain text)', 404, '404 page not found\n'],
+    [
+      '409 PRICE_VERSION_CHANGED',
+      409,
+      { code: 'PRICE_VERSION_CHANGED', message: '价格已变更，请刷新后重试' },
+    ],
+    [
+      '429 rate limited',
+      429,
+      { code: 'RATE_LIMITED', message: '请求过于频繁，请稍后重试' },
+    ],
+    [
+      '503 SERVICE_UNAVAILABLE',
+      503,
+      { code: 'SERVICE_UNAVAILABLE', message: '充值服务暂不可用，请稍后再试' },
+    ],
+  ])(
+    'a mount-time identical unified re-POST answered with %s keeps the intent on its original key',
+    async (_label, status, body) => {
+      seed({
+        clientRequestId: 'rc-refused-again',
+        amountCents: 10000,
+        uid: 'U1',
+        unified: true,
+      })
+      api.unifiedCreate.mockResolvedValue({ status, body })
+
+      const { result, unmount } = renderHook(() => useWischoicerRecharge())
+      await settle(50)
+
+      expect(api.unifiedCreate.mock.calls).toEqual([
+        [{ clientRequestId: 'rc-refused-again', amountCents: 10000 }],
+      ])
+      expect(result.current.heldIntent).toEqual({
+        clientRequestId: 'rc-refused-again',
+        amountCents: 10000,
+        channel: 'unified',
+        reason: 'unknown-result',
+      })
+      expect(result.current.pendingVerification).toBe(true)
+      expect(readPending()).toEqual({
+        clientRequestId: 'rc-refused-again',
+        amountCents: 10000,
+        uid: 'U1',
+        unified: true,
+      })
+      unmount()
+    }
+  )
+
+  it('after a refused identical re-POST only the same amount is re-POSTed, with the ORIGINAL key — and it adopts exactly the order that answers', async () => {
+    seed({
+      clientRequestId: 'rc-refused-again',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+    api.unifiedCreate.mockResolvedValue({
+      status: 429,
+      body: { code: 'RATE_LIMITED', message: '请求过于频繁，请稍后重试' },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    expect(api.unifiedCreate.mock.calls.length).toBe(1)
+
+    // Another amount: refused before any request — a new key would be a new
+    // order next to the one the lost attempt may have left.
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.unifiedCreate.mock.calls.length).toBe(1)
+    expect(readPending()).toEqual({
+      clientRequestId: 'rc-refused-again',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+
+    // The same amount: the identical request under the original key. A
+    // refusal of THIS attempt (still rate limited) keeps the intent exactly
+    // as it was — it still says nothing about the lost attempt.
+    await act(async () => {
+      ok = await result.current.createOrder(10000)
+    })
+    expect(ok).toBe(false)
+    expect(api.unifiedCreate.mock.calls).toEqual([
+      [{ clientRequestId: 'rc-refused-again', amountCents: 10000 }],
+      [{ clientRequestId: 'rc-refused-again', amountCents: 10000 }],
+    ])
+    expect(result.current.heldIntent).toEqual({
+      clientRequestId: 'rc-refused-again',
+      amountCents: 10000,
+      channel: 'unified',
+      reason: 'unknown-result',
+    })
+    expect(readPending()).toEqual({
+      clientRequestId: 'rc-refused-again',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+
+    // Same amount again, and this time the server's answer is the order of
+    // the FIRST (lost) attempt — adopted as is, under the very same key.
+    api.unifiedCreate.mockResolvedValue({
+      status: 201,
+      body: {
+        orderNo: 'U-FROM-LOST-ATTEMPT',
+        amountCents: 10000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        expireTime: expireIn(),
+      },
+    })
+    await act(async () => {
+      ok = await result.current.createOrder(10000)
+    })
+    expect(ok).toBe(true)
+    expect(api.unifiedCreate.mock.calls).toEqual([
+      [{ clientRequestId: 'rc-refused-again', amountCents: 10000 }],
+      [{ clientRequestId: 'rc-refused-again', amountCents: 10000 }],
+      [{ clientRequestId: 'rc-refused-again', amountCents: 10000 }],
+    ])
+    expect(result.current.heldIntent).toBeNull()
+    expect(result.current.order?.orderNo).toBe('U-FROM-LOST-ATTEMPT')
+    expect(readPending()).toMatchObject({
+      clientRequestId: 'rc-refused-again',
+      orderNo: 'U-FROM-LOST-ATTEMPT',
+    })
+    unmount()
+  })
+
+  it('a mount-time identical unified re-POST whose result is unknown holds the intent on the same key', async () => {
+    seed({
+      clientRequestId: 'rc-stale-unknown',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+    api.unifiedCreate.mockRejectedValue(new Error('timeout'))
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+
+    expect(api.unifiedCreate.mock.calls.length).toBe(1)
+    expect(result.current.heldIntent).toEqual({
+      clientRequestId: 'rc-stale-unknown',
+      amountCents: 10000,
+      channel: 'unified',
+      reason: 'unknown-result',
+    })
+    expect(result.current.pendingVerification).toBe(true)
+    expect(readPending()).toEqual({
+      clientRequestId: 'rc-stale-unknown',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+
+    // Only the identical request may follow; another amount is refused.
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    expect(api.unifiedCreate.mock.calls.length).toBe(1)
+    unmount()
+  })
+
+  it('a key-only unified intent never migrates to the legacy chain when the ordering channel switches (#244)', async () => {
+    seed({
+      clientRequestId: 'rc-uni-key',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+    api.capabilities.mockResolvedValue(CAPS_COMPAT)
+    api.create.mockResolvedValue({
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-SHOULD-NOT-EXIST',
+          amountCents: 10000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          expireTime: expireIn(),
+        },
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+
+    expect(api.create.mock.calls.length).toBe(0)
+    expect(result.current.heldIntent).toEqual({
+      clientRequestId: 'rc-uni-key',
+      amountCents: 10000,
+      channel: 'unified',
+      reason: 'unknown-result',
+    })
+
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(10000)
+    })
+    expect(ok).toBe(false)
+    expect(api.create.mock.calls.length).toBe(0)
+    expect(readPending()).toEqual({
+      clientRequestId: 'rc-uni-key',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+    unmount()
+  })
+
+  it('refuses createOrder while mount recovery of a persisted intent is in flight', async () => {
+    seed({
+      clientRequestId: 'rc-inflight',
+      amountCents: 10000,
+      uid: 'U1',
+      unified: true,
+    })
+    let resolveRepost!: (value: unknown) => void
+    api.unifiedCreate.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRepost = resolve
+        })
+    )
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(20)
+    expect(result.current.recovering).toBe(true)
+
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(10000)
+    })
+    expect(ok).toBe(false)
+    // Only the recovery's own identical POST exists — never a racing second.
+    expect(api.unifiedCreate.mock.calls.length).toBe(1)
+
+    await act(async () => {
+      resolveRepost({
+        status: 503,
+        body: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: '充值服务暂不可用，请稍后再试',
+        },
+      })
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(result.current.recovering).toBe(false)
+    expect(result.current.heldIntent?.reason).toBe('unknown-result')
+    unmount()
+  })
+
+  it('a failed re-fetch of a KNOWN order keeps it: not held, the intent keeps its orderNo', async () => {
+    // The order is known (its orderNo is persisted and it is on screen), so
+    // the same tier re-fetches it with the SAME key. A lost re-fetch answer
+    // says nothing new about that order: it is not an unknown result.
+    api.capabilities.mockResolvedValue(CAPS_COMPAT)
+    const expire = expireIn()
+    seed({
+      clientRequestId: 'rc-known',
+      amountCents: 5000,
+      uid: 'U1',
+      orderNo: 'LEG-KNOWN',
+      expireTime: expire,
+    })
+    api.historyDetail.mockResolvedValue({
+      status: 200,
+      body: {
+        success: true,
+        data: {
+          orderNo: 'LEG-KNOWN',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          createTime: expire - 60,
+          expireTime: expire,
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=known',
+        },
+      },
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    expect(result.current.order?.orderNo).toBe('LEG-KNOWN')
+
+    api.create.mockRejectedValueOnce(new Error('network down'))
+    let ok = true
+    await act(async () => {
+      ok = await result.current.createOrder(5000)
+    })
+    expect(ok).toBe(false)
+    const req = api.create.mock.calls[0][0] as { clientRequestId: string }
+    expect(req.clientRequestId).toBe('rc-known')
+    expect(api.create.mock.calls.length).toBe(1)
+
+    expect(result.current.heldIntent).toBeNull()
+    expect(result.current.pendingVerification).toBe(false)
+    expect(result.current.order?.orderNo).toBe('LEG-KNOWN')
+    expect(result.current.error).not.toBe(PENDING_VERIFICATION_ZH)
+    expect(readPending()).toMatchObject({
+      clientRequestId: 'rc-known',
+      orderNo: 'LEG-KNOWN',
+    })
+    unmount()
+  })
 })

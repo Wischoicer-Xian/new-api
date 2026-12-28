@@ -187,10 +187,12 @@ export interface PersistedPendingRecharge {
    * turned into user B's order under B's session. */
   uid?: string
   /** Filled once the create-order response arrives. Absent while the response
-   * is in flight — in that case mount recovery re-POSTs by clientRequestId
-   * (idempotent re-fetch) ONLY for a unified intent while unified is
-   * available; a legacy intent without an orderNo is kept for verification
-   * and never re-POSTed (#244). */
+   * is in flight AND after a response was lost — in both cases the create
+   * result is unknown, so the key and its channel are kept and nothing may
+   * overwrite the intent (#244). The only permitted request for a key-only
+   * intent is the identical unified re-POST (idempotent, same key / channel /
+   * amount) while the server reports unified available; a key-only LEGACY
+   * intent is never re-POSTed and never re-routed. */
   orderNo?: string
   /** Unix seconds — filled from the create-order response's expireTime. */
   expireTime?: number
@@ -392,12 +394,13 @@ export function resolveWischoicerOrderChannel(
   return null
 }
 
-/** Whether a persisted intent's idempotency key may be reused for a create
- * attempt on the given channel (#244). A key-only LEGACY intent is never
- * re-POSTed — no legacy replay, and never re-routed onto the unified chain;
- * a UNIFIED intent may re-post with the same key only on the unified chain.
- * On the legacy compat chain an intent whose orderNo is already known may be
- * idempotently re-fetched (the server returns the original order). */
+/** Whether a RESOLVED intent's idempotency key (its orderNo is already known)
+ * may be reused for a create attempt on the given channel: same amount, on the
+ * intent's own channel only, so the server idempotently returns the original
+ * order. #244: a legacy intent is never re-routed onto the unified chain and a
+ * unified one never downgraded to legacy. A key-only intent (create result
+ * unknown) is NOT governed by this predicate — see `resolveCreateIntent`,
+ * which never lets an unknown result be replayed, overwritten or rebuilt. */
 export function canReuseIntentKey(
   intent: PersistedPendingRecharge,
   amountCents: number,
@@ -440,61 +443,133 @@ export function isIntentForUser(
   return intent.uid === uid
 }
 
-export interface CreateIntentDecision {
-  clientRequestId: string
-  /** true when an in-flight intent for the SAME amount is being reused, so the
-   * server returns the original order instead of creating a duplicate (the
-   * invariant that survives a dropped create response). */
-  reused: boolean
-}
+/** Why a create attempt is refused while an intent is unresolved:
+ * `unknown-result` — the intent has a request key but no orderNo, so the
+ * create outcome is unknown; `unresolved-order` — the orderNo is known but the
+ * order could not be read on its own channel. */
+export type HeldIntentReason = 'unknown-result' | 'unresolved-order'
+
+export type CreateIntentDecision =
+  | {
+      kind: 'create'
+      clientRequestId: string
+      /** true when the persisted idempotency key is reused: the identical
+       * re-POST of a key-only unified intent, or the same-amount re-fetch of a
+       * resolved intent — the server answers with the original order, never a
+       * duplicate. */
+      reused: boolean
+    }
+  | { kind: 'blocked'; reason: HeldIntentReason }
 
 /** Decide which clientRequestId to use for a create attempt on the given
- * channel. The same intent (same amount, result unknown) MUST reuse the
- * persisted idempotency key — that is what stops a retry / page refresh from
- * creating a duplicate order when the first response was lost. #244: what
- * counts as reusable depends on the channel (see `canReuseIntentKey`) — a
- * key-only LEGACY intent is never replayed or re-routed, so it always starts
- * a fresh key. Pure on purpose: this decision is the thing the tests lock
- * down. */
+ * channel (#244). Pure on purpose: this decision is the thing the tests lock
+ * down.
+ *
+ * Invariants:
+ *   - No intent → a fresh key.
+ *   - Key-only intent (create result unknown) → the original key and channel
+ *     are kept. The ONLY permitted request is the identical unified re-POST
+ *     (same key, same channel, same amount — idempotent on the server). A
+ *     legacy key-only intent is never replayed, and nothing may overwrite the
+ *     intent or build a new one on any channel or amount.
+ *   - OrderNo known but unresolved (`intentResolved === false`: the order
+ *     could not be read on its channel) → blocked, the intent is not replaced.
+ *   - Resolved intent → same amount on its own channel reuses the key
+ *     (`canReuseIntentKey`); anything else is a genuinely new intent with a
+ *     fresh key. */
 export function resolveCreateIntent(
   persisted: PersistedPendingRecharge | null,
   amountCents: number,
-  channel: WischoicerOrderChannel
+  channel: WischoicerOrderChannel,
+  intentResolved = false
 ): CreateIntentDecision {
-  if (persisted && canReuseIntentKey(persisted, amountCents, channel)) {
-    return { clientRequestId: persisted.clientRequestId, reused: true }
+  if (!persisted) {
+    return {
+      kind: 'create',
+      clientRequestId: newClientRequestId(),
+      reused: false,
+    }
   }
-  return { clientRequestId: newClientRequestId(), reused: false }
+  if (!persisted.orderNo) {
+    if (
+      persisted.unified === true &&
+      channel === 'unified' &&
+      persisted.amountCents === amountCents
+    ) {
+      return {
+        kind: 'create',
+        clientRequestId: persisted.clientRequestId,
+        reused: true,
+      }
+    }
+    return { kind: 'blocked', reason: 'unknown-result' }
+  }
+  if (!intentResolved) {
+    return { kind: 'blocked', reason: 'unresolved-order' }
+  }
+  if (canReuseIntentKey(persisted, amountCents, channel)) {
+    return {
+      kind: 'create',
+      clientRequestId: persisted.clientRequestId,
+      reused: true,
+    }
+  }
+  return {
+    kind: 'create',
+    clientRequestId: newClientRequestId(),
+    reused: false,
+  }
 }
 
-/** How to recover an in-flight intent on mount (#244). With the orderNo known
- * the order is GETted on its own channel: a unified order through the unified
- * façade, a legacy-origin order through the NEW history detail endpoint (the
- * legacy GET no longer exists). A key-only intent (create response lost) is
- * re-POSTed ONLY on the unified chain while the server reports unified
- * available; a key-only LEGACY intent is never re-POSTed on any chain — it
- * stays persisted for authorized verification and the UI shows a safe
- * "pending verification" notice. Pure on purpose: this decision is what the
- * tests lock down. */
+/** How to recover an in-flight intent on mount (#244). The intent always
+ * recovers on its OWN channel, and only while the server reports that channel
+ * available — a known orderNo is never read through a route that is not
+ * mounted (`hold` keeps the intent instead of a blind GET whose 404 would be
+ * indistinguishable from "order gone"). With the orderNo known the order is
+ * GETted: a unified order through the unified façade, a legacy-origin order
+ * through the NEW history detail endpoint (the legacy GET no longer exists).
+ * A key-only intent (create response lost) is re-POSTed ONLY on the unified
+ * chain while the server reports unified available, with the same key; a
+ * key-only LEGACY intent is never re-POSTed on any chain — it stays persisted
+ * for authorized verification (`pending-verification`). Pure on purpose: this
+ * decision is what the tests lock down. */
 export type RecoveryAction =
   | 'none'
   | 'get-history'
   | 'get-unified'
   | 'repost-unified'
   | 'pending-verification'
+  | 'hold'
 
 export function resolveRecoveryAction(
   persisted: PersistedPendingRecharge | null,
   capabilities: WischoicerRechargeCapabilities | null
 ): RecoveryAction {
   if (!persisted) return 'none'
+  if (persisted.unified === true && !capabilities?.unifiedAvailable) {
+    return 'hold'
+  }
   if (persisted.orderNo) {
     return persisted.unified === true ? 'get-unified' : 'get-history'
   }
-  if (persisted.unified === true && capabilities?.unifiedAvailable) {
+  if (persisted.unified === true) {
     return 'repost-unified'
   }
   return 'pending-verification'
+}
+
+/** A persisted intent this mount could not resolve (#244). While it is held
+ * no new order may be created and the intent is never overwritten or cleared:
+ * `unknown-result` — the create response was lost, so an order may already
+ * exist under the original key (kept verbatim for authorized verification);
+ * `unresolved-order` — the orderNo is known but the order could not be read
+ * (its channel is switched off, or the read failed transiently). */
+export interface HeldRechargeIntent {
+  clientRequestId: string
+  amountCents: number
+  channel: WischoicerOrderChannel
+  reason: HeldIntentReason
+  orderNo?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -655,32 +730,179 @@ export function parseWischoicerHistoryPage(
   return { kind: 'error' }
 }
 
-/** Discriminated outcome of a history DETAIL call. */
+/** Discriminated outcome of a history DETAIL call. `notFound` is the one
+ * AUTHORITATIVE "this order does not exist for you" answer (the machine
+ * envelope `ORDER_NOT_FOUND`); `unavailable` / `error` are not answers at all. */
 export type WischoicerHistoryDetailResult =
   | { kind: 'order'; order: WischoicerWalletRechargeView }
   | { kind: 'notFound' }
   | { kind: 'unavailable' }
   | { kind: 'error' }
 
-/** Project a history-detail HTTP response (#244). 404 ORDER_NOT_FOUND is
- * definitive (absent or not yours); 503 and everything else are transient —
- * callers must keep a recovery intent persisted instead of dropping it. */
+/** An object JSON body. A proxy error page, an empty body or a network
+ * failure (status 0) never produce one. A route miss under `/api` does — the
+ * generic `{error:{message,type,param,code}}` not-found envelope — which is
+ * why the readers below key on the handlers' own envelope shapes. */
+function asRecord(payload: unknown): Record<string, unknown> | null {
+  return typeof payload === 'object' &&
+    payload !== null &&
+    !Array.isArray(payload)
+    ? (payload as Record<string, unknown>)
+    : null
+}
+
+/** The request never reached a usable service: no response (network /
+ * timeout → 0), a proxy/gateway 5xx, or an explicit "try later" status. */
+function isServiceUnavailableStatus(status: number): boolean {
+  return (
+    status === 0 ||
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    status >= 500
+  )
+}
+
+/** Project a history-detail HTTP response (#244). The only definitive answer
+ * "absent or not yours" is a 404 written by the handler itself — the browser
+ * envelope `{success:false,message}` (billing said ORDER_NOT_FOUND; the code
+ * itself stays server-side). A route miss never has that shape: under `/api`
+ * the server's not-found fallback answers the generic `{error:{…}}` envelope,
+ * which carries no `success` key. Any other non-200 — a route 404 (the
+ * endpoint is not mounted), 503, a timeout, a malformed body — is NOT an
+ * answer: callers must keep the recovery intent persisted instead of dropping
+ * it. */
 export function parseWischoicerHistoryDetail(
   status: number,
   payload: unknown
 ): WischoicerHistoryDetailResult {
   if (status === 200) {
-    const o = (payload ?? {}) as Record<string, unknown>
-    const data = o.data ?? null
-    if (o.success === true && data) {
+    const o = asRecord(payload)
+    const data = o ? asRecord(o.data) : null
+    if (o?.success === true && data) {
       const order = toSafeRechargeView(data)
       if (order.orderNo) return { kind: 'order', order }
     }
     return { kind: 'error' }
   }
-  if (status === 404) return { kind: 'notFound' }
-  if (status === 503) return { kind: 'unavailable' }
+  const body = asRecord(payload)
+  if (status === 404 && body?.success === false) {
+    return { kind: 'notFound' }
+  }
+  if (status === 404 || isServiceUnavailableStatus(status)) {
+    return { kind: 'unavailable' }
+  }
   return { kind: 'error' }
+}
+
+/** Discriminated outcome of the unified order GET
+ * (`/api/wallet/unified-recharges/:orderNo`, flat WAC protocol). `notFound` is
+ * authoritative only when the flat body says so. */
+export type WischoicerUnifiedOrderResult =
+  | { kind: 'order'; order: WischoicerWalletRechargeView }
+  | { kind: 'notFound' }
+  | { kind: 'unavailable' }
+  | { kind: 'error' }
+
+/** Project the unified order GET (#244). The façade is mounted only while the
+ * unified switch is on: when it is off the route itself is gone and the answer
+ * is a route miss — the server's generic `{error:{…}}` not-found envelope,
+ * with no top-level `code`: a service that is not available, NOT "order
+ * gone". Only the flat `{code:"NOT_FOUND"}` envelope is the authoritative
+ * not-found; 503 / timeout / anything else is not an answer. */
+export function parseWischoicerUnifiedOrder(
+  status: number,
+  payload: unknown
+): WischoicerUnifiedOrderResult {
+  if (status === 200) {
+    const body = asRecord(payload)
+    if (body && typeof body.orderNo === 'string' && body.orderNo) {
+      return { kind: 'order', order: toSafeRechargeView(body) }
+    }
+    return { kind: 'error' }
+  }
+  const body = asRecord(payload)
+  if (status === 404 && body?.code === 'NOT_FOUND') {
+    return { kind: 'notFound' }
+  }
+  if (status === 404 || isServiceUnavailableStatus(status)) {
+    return { kind: 'unavailable' }
+  }
+  return { kind: 'error' }
+}
+
+/** Discriminated outcome of a create-order call on either chain.
+ *
+ *   - `order`    — the server answered with the order (created, or the
+ *                  original one returned for a repeated key).
+ *   - `rejected` — AUTHORITATIVE refusal: the server states no order exists
+ *                  under this request key, so the intent may be dropped.
+ *   - `unknown`  — the request may have been persisted (timeout / network /
+ *                  5xx / unreadable answer): the intent MUST be kept.
+ */
+export type WischoicerCreateOutcome =
+  | { kind: 'order'; order: WischoicerWalletRechargeView }
+  | { kind: 'rejected'; message: string | null }
+  | { kind: 'unknown'; message: string | null }
+
+/** The only statuses an authoritative refusal of a FIRST request can carry.
+ * Both façades run every gate BEFORE the order is persisted: parameter /
+ * amount / session checks (400 / 401), the route being withdrawn (404 — compat
+ * switch off, no handler ran), the rate limiter (429), and the server-mapped
+ * business refusals 403 / 409 (`CREDIT_USER_UNAVAILABLE`, `ORDER_CONFLICT`,
+ * `QUOTA_CAPACITY_EXCEEDED`, `PRICE_VERSION_CHANGED`,
+ * `WALLET_MAPPING_NOT_FOUND`, `BUSINESS_ORDER_CONFLICT`) — each of which
+ * leaves no live order under the key. Everything else (5xx, 408, no response,
+ * a 2xx without an order) may follow a persisted order and is `unknown`. */
+const CREATE_REFUSED_STATUSES: ReadonlySet<number> = new Set([
+  400, 401, 403, 404, 409, 429,
+])
+
+/** Project a create-order HTTP response (#244). The legacy façade answers
+ * `200 {success:true,data}` and refuses with `{success:false,message}`; the
+ * unified façade answers `201` with the flat order resource and refuses with
+ * the flat `{code,message}`. Only browser-safe fields survive.
+ *
+ * `repeated` marks a request whose key an earlier attempt already used (its
+ * answer was lost). Such an attempt is NEVER `rejected`: every refusal speaks
+ * only for the request that just ran. Auth (401), routing (404) and the rate
+ * limiter (429) answer before the create logic is reached, and the read-phase
+ * refusals (400 / 409) sit on both sides of the server's idempotent lookup
+ * (the façade's own parameter and identity checks run before it), so none of
+ * them proves the lost attempt left no order. Only an order answers a
+ * repeated request; anything else keeps the intent on its original key. */
+export function classifyWischoicerCreateOutcome(
+  channel: WischoicerOrderChannel,
+  status: number,
+  payload: unknown,
+  repeated = false
+): WischoicerCreateOutcome {
+  const body = asRecord(payload)
+  let order: WischoicerWalletRechargeView | null = null
+  if (status >= 200 && status < 300 && body) {
+    if (channel === 'unified') {
+      if (typeof body.orderNo === 'string' && body.orderNo) {
+        order = toSafeRechargeView(body)
+      }
+    } else {
+      const data = asRecord(body.data)
+      if (
+        body.success === true &&
+        data &&
+        typeof data.orderNo === 'string' &&
+        data.orderNo
+      ) {
+        order = toSafeRechargeView(data)
+      }
+    }
+  }
+  if (order) return { kind: 'order', order }
+  const message =
+    body && typeof body.message === 'string' && body.message
+      ? body.message
+      : null
+  const refused = !repeated && CREATE_REFUSED_STATUSES.has(status)
+  return refused ? { kind: 'rejected', message } : { kind: 'unknown', message }
 }
 
 // ---------------------------------------------------------------------------

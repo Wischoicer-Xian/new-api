@@ -31,6 +31,7 @@ import {
   WISCHOICER_UNIFIED_MAX_CENTS,
   WISCHOICER_UNIFIED_MIN_CENTS,
   canReuseIntentKey,
+  classifyWischoicerCreateOutcome,
   clearPendingRecharge,
   formatCentsAsYuan,
   formatCountdown,
@@ -43,6 +44,7 @@ import {
   parseWischoicerHistoryDetail,
   parseWischoicerHistoryPage,
   parseWischoicerPaymentAttempt,
+  parseWischoicerUnifiedOrder,
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
@@ -283,7 +285,11 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     //    key (idempotent re-fetch), never mint a new one that would create a
     //    second pending order.
     const retry = resolveCreateIntent(readPendingRecharge(), 5000, 'unified')
-    expect(retry).toEqual({ clientRequestId: 'rc-lost', reused: true })
+    expect(retry).toEqual({
+      kind: 'create',
+      clientRequestId: 'rc-lost',
+      reused: true,
+    })
     // 3) On refresh the orderNo is still unknown, so recovery re-POSTs on the
     //    unified channel with the same key instead of abandoning the order the
     //    server already created.
@@ -292,22 +298,88 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     )
   })
 
-  it('never replays a key-only LEGACY intent on any channel (#244)', () => {
-    // A legacy intent whose create response dropped (no orderNo): mount
-    // recovery must NOT re-POST it on the legacy chain nor re-route it onto
-    // the unified chain, and a same-amount create on the compat chain must
-    // mint a fresh key instead of replaying it.
+  it('never replays or overwrites a key-only LEGACY intent (#244)', () => {
+    // A legacy intent whose create response dropped (no orderNo): the server
+    // may already hold an order under this key. Mount recovery must NOT
+    // re-POST it, and NO create attempt — same amount, other amount, other
+    // channel — may replay the key or mint a new one over the intent.
     writePendingRecharge({ clientRequestId: 'rc-legacy', amountCents: 5000 })
     const capsCompat = { unifiedAvailable: false, legacyAvailable: true }
-    expect(resolveRecoveryAction(readPendingRecharge(), capsCompat)).toBe(
+    const capsUnified = { unifiedAvailable: true, legacyAvailable: false }
+    const intent = readPendingRecharge()
+    expect(resolveRecoveryAction(intent, capsCompat)).toBe(
       'pending-verification'
     )
-    expect(resolveRecoveryAction(readPendingRecharge(), capsCompat)).not.toBe(
-      'repost-unified'
+    expect(resolveRecoveryAction(intent, capsUnified)).toBe(
+      'pending-verification'
     )
-    const fresh = resolveCreateIntent(readPendingRecharge(), 5000, 'legacy')
-    expect(fresh.reused).toBe(false)
-    expect(fresh.clientRequestId).not.toBe('rc-legacy')
+    for (const [amount, channel] of [
+      [5000, 'legacy'],
+      [10000, 'legacy'],
+      [5000, 'unified'],
+    ] as const) {
+      const decision = resolveCreateIntent(intent, amount, channel, true)
+      expect(decision).toEqual({ kind: 'blocked', reason: 'unknown-result' })
+    }
+    // The persisted record is untouched: same key, same amount, no channel
+    // flag rewritten onto the unified chain.
+    expect(readPendingRecharge()).toEqual({
+      clientRequestId: 'rc-legacy',
+      amountCents: 5000,
+    })
+  })
+
+  it('re-POSTs a key-only UNIFIED intent only as the identical request (#244)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-uni',
+      amountCents: 5000,
+      unified: true,
+    })
+    const intent = readPendingRecharge()
+    // Identical request: same key (idempotent on the server).
+    expect(resolveCreateIntent(intent, 5000, 'unified', true)).toEqual({
+      kind: 'create',
+      clientRequestId: 'rc-uni',
+      reused: true,
+    })
+    // Any other amount, or the legacy channel: refused — never a new key.
+    expect(resolveCreateIntent(intent, 10000, 'unified', true)).toEqual({
+      kind: 'blocked',
+      reason: 'unknown-result',
+    })
+    expect(resolveCreateIntent(intent, 5000, 'legacy', true)).toEqual({
+      kind: 'blocked',
+      reason: 'unknown-result',
+    })
+  })
+
+  it('never replaces an orderNo intent whose order could not be read (#244)', () => {
+    // The order exists (orderNo known) but its channel is off / unreadable:
+    // the intent is kept, not overwritten by a new order.
+    const held = {
+      clientRequestId: 'rc-held',
+      amountCents: 5000,
+      unified: true,
+      orderNo: 'U-HELD',
+    }
+    expect(resolveCreateIntent(held, 5000, 'unified', false)).toEqual({
+      kind: 'blocked',
+      reason: 'unresolved-order',
+    })
+    expect(resolveCreateIntent(held, 10000, 'unified', false)).toEqual({
+      kind: 'blocked',
+      reason: 'unresolved-order',
+    })
+    // Once the order is resolved the ordinary rules apply: same amount on its
+    // own channel reuses the key, a different amount starts a new intent.
+    expect(resolveCreateIntent(held, 5000, 'unified', true)).toEqual({
+      kind: 'create',
+      clientRequestId: 'rc-held',
+      reused: true,
+    })
+    const other = resolveCreateIntent(held, 10000, 'unified', true)
+    expect(other.kind).toBe('create')
+    expect(other).not.toMatchObject({ clientRequestId: 'rc-held' })
   })
 })
 
@@ -347,22 +419,45 @@ describe('wischoicer recharge — countdown / expiry', () => {
 describe('wischoicer recharge — intent decisions (pure)', () => {
   const capsUnified = { unifiedAvailable: true, legacyAvailable: false }
   const capsCompat = { unifiedAvailable: false, legacyAvailable: true }
+  // W/U/K = 1/0/0: read-only stop-order — history readable, nothing orderable.
+  const capsBothOff = { unifiedAvailable: false, legacyAvailable: false }
 
-  it('resolveCreateIntent reuses the same key for an in-flight same-amount intent on its own channel', () => {
-    const decision = resolveCreateIntent(
-      { clientRequestId: 'rc-same', amountCents: 5000, unified: true },
-      5000,
-      'unified'
-    )
-    expect(decision.reused).toBe(true)
-    expect(decision.clientRequestId).toBe('rc-same')
+  const asCreate = (decision: ReturnType<typeof resolveCreateIntent>) => {
+    if (decision.kind !== 'create') {
+      throw new Error(`expected a create decision, got ${decision.kind}`)
+    }
+    return decision
+  }
+
+  it('resolveCreateIntent reuses the same key for a resolved same-amount intent on its own channel', () => {
+    expect(
+      resolveCreateIntent(
+        {
+          clientRequestId: 'rc-same',
+          amountCents: 5000,
+          orderNo: 'U1',
+          unified: true,
+        },
+        5000,
+        'unified',
+        true
+      )
+    ).toEqual({ kind: 'create', clientRequestId: 'rc-same', reused: true })
   })
 
-  it('resolveCreateIntent mints a fresh key for a different amount (new intent)', () => {
-    const decision = resolveCreateIntent(
-      { clientRequestId: 'rc-same', amountCents: 5000, unified: true },
-      10000,
-      'unified'
+  it('resolveCreateIntent mints a fresh key for a different amount on a resolved intent', () => {
+    const decision = asCreate(
+      resolveCreateIntent(
+        {
+          clientRequestId: 'rc-same',
+          amountCents: 5000,
+          orderNo: 'U1',
+          unified: true,
+        },
+        10000,
+        'unified',
+        true
+      )
     )
     expect(decision.reused).toBe(false)
     expect(decision.clientRequestId).not.toBe('rc-same')
@@ -370,28 +465,33 @@ describe('wischoicer recharge — intent decisions (pure)', () => {
   })
 
   it('resolveCreateIntent mints a fresh key when there is no prior intent', () => {
-    const decision = resolveCreateIntent(null, 20000, 'unified')
+    const decision = asCreate(resolveCreateIntent(null, 20000, 'unified'))
     expect(decision.reused).toBe(false)
     expect(decision.clientRequestId.length).toBeGreaterThan(0)
   })
 
   it('resolveCreateIntent never re-routes a legacy intent onto the unified chain (#244)', () => {
-    // A legacy-origin intent (key-only or with orderNo) must never hand its
-    // idempotency key to a unified create attempt.
+    // A key-only legacy intent is refused outright (unknown result — see the
+    // idempotency suite); a resolved legacy intent never hands its idempotency
+    // key to a unified create attempt: that is a new intent with a fresh key.
     expect(
       resolveCreateIntent(
         { clientRequestId: 'rc-legacy', amountCents: 5000 },
         5000,
-        'unified'
-      ).reused
-    ).toBe(false)
-    expect(
+        'unified',
+        true
+      )
+    ).toEqual({ kind: 'blocked', reason: 'unknown-result' })
+    const rerouted = asCreate(
       resolveCreateIntent(
         { clientRequestId: 'rc-legacy', amountCents: 5000, orderNo: 'L1' },
         5000,
-        'unified'
-      ).reused
-    ).toBe(false)
+        'unified',
+        true
+      )
+    )
+    expect(rerouted.reused).toBe(false)
+    expect(rerouted.clientRequestId).not.toBe('rc-legacy')
   })
 
   it('canReuseIntentKey allows the compat chain to re-fetch only a known legacy order (#244)', () => {
@@ -430,22 +530,20 @@ describe('wischoicer recharge — intent decisions (pure)', () => {
     expect(resolveRecoveryAction(null, capsUnified)).toBe('none')
   })
 
-  it('resolveRecoveryAction reads a legacy orderNo through the NEW history detail (#244)', () => {
-    expect(
-      resolveRecoveryAction(
-        { clientRequestId: 'rc', amountCents: 5000, orderNo: 'L1' },
-        capsCompat
-      )
-    ).toBe('get-history')
-    expect(
-      resolveRecoveryAction(
-        { clientRequestId: 'rc', amountCents: 5000, orderNo: 'L1' },
-        capsUnified
-      )
-    ).toBe('get-history')
+  it('resolveRecoveryAction reads a legacy orderNo through the NEW history detail on every readable posture (#244)', () => {
+    const legacyIntent = {
+      clientRequestId: 'rc',
+      amountCents: 5000,
+      orderNo: 'L1',
+    }
+    expect(resolveRecoveryAction(legacyIntent, capsCompat)).toBe('get-history')
+    expect(resolveRecoveryAction(legacyIntent, capsUnified)).toBe('get-history')
+    // Read-only stop-order: the history chain stays mounted, so the stock
+    // legacy order is still readable (viewing it is not ordering).
+    expect(resolveRecoveryAction(legacyIntent, capsBothOff)).toBe('get-history')
   })
 
-  it('resolveRecoveryAction reads a unified orderNo through the unified façade', () => {
+  it('resolveRecoveryAction reads a unified orderNo only while unified is available', () => {
     const unifiedIntent = {
       clientRequestId: 'rc',
       amountCents: 5000,
@@ -455,33 +553,29 @@ describe('wischoicer recharge — intent decisions (pure)', () => {
     expect(resolveRecoveryAction(unifiedIntent, capsUnified)).toBe(
       'get-unified'
     )
-    // Even when unified is no longer reported available, the existing unified
-    // order keeps its own channel — never downgraded to the history/legacy view.
-    expect(resolveRecoveryAction(unifiedIntent, capsCompat)).toBe('get-unified')
+    // A unified order keeps its own channel — never downgraded to the
+    // history/legacy view. And when the unified route is not mounted (U off:
+    // compat mode, read-only stop-order, unknown probe) there is no blind GET
+    // whose route 404 would read as "order gone": the intent is held instead.
+    expect(resolveRecoveryAction(unifiedIntent, capsCompat)).toBe('hold')
+    expect(resolveRecoveryAction(unifiedIntent, capsBothOff)).toBe('hold')
+    expect(resolveRecoveryAction(unifiedIntent, null)).toBe('hold')
   })
 
   it('resolveRecoveryAction re-POSTs a key-only unified intent only while unified is available', () => {
-    expect(
-      resolveRecoveryAction(
-        { clientRequestId: 'rc', amountCents: 5000, unified: true },
-        capsUnified
-      )
-    ).toBe('repost-unified')
-    // Unified unavailable (compat mode) → keep for verification, never
-    // downgrade to the legacy chain.
-    expect(
-      resolveRecoveryAction(
-        { clientRequestId: 'rc', amountCents: 5000, unified: true },
-        capsCompat
-      )
-    ).toBe('pending-verification')
-    // Unknown capabilities → fail closed.
-    expect(
-      resolveRecoveryAction(
-        { clientRequestId: 'rc', amountCents: 5000, unified: true },
-        null
-      )
-    ).toBe('pending-verification')
+    const keyOnlyUnified = {
+      clientRequestId: 'rc',
+      amountCents: 5000,
+      unified: true,
+    }
+    expect(resolveRecoveryAction(keyOnlyUnified, capsUnified)).toBe(
+      'repost-unified'
+    )
+    // Unified unavailable (compat mode / stop-order) → keep for verification,
+    // never downgrade to the legacy chain. Unknown capabilities → fail closed.
+    expect(resolveRecoveryAction(keyOnlyUnified, capsCompat)).toBe('hold')
+    expect(resolveRecoveryAction(keyOnlyUnified, capsBothOff)).toBe('hold')
+    expect(resolveRecoveryAction(keyOnlyUnified, null)).toBe('hold')
   })
 
   it('resolveRecoveryAction keeps a key-only legacy intent for verification on any posture (#244)', () => {
@@ -997,6 +1091,22 @@ describe('wischoicer recharge — history list endpoint (#244)', () => {
   })
 })
 
+/** What the server really answers for an unmounted `/api/…` route: its
+ * not-found fallback (SetWebRouter → controller.RelayNotFound) writes the
+ * OpenAI-style `{error:{…}}` envelope — neither the legacy `{success:false}`
+ * nor the unified flat top-level `{code}` one. The browser must read it as
+ * "service unavailable", never as an authoritative "order gone". */
+function routeMissBody(method: string, path: string) {
+  return {
+    error: {
+      message: `Invalid URL (${method} ${path})`,
+      type: 'invalid_request_error',
+      param: '',
+      code: '',
+    },
+  }
+}
+
 describe('wischoicer recharge — history detail endpoint (#244)', () => {
   it('projects a detail through the safe view including a live legacy codeUrl', () => {
     const result = parseWischoicerHistoryDetail(200, {
@@ -1026,25 +1136,342 @@ describe('wischoicer recharge — history detail endpoint (#244)', () => {
     })
   })
 
-  it('discriminates 404 (definitive) from 503 (transient)', () => {
+  it('discriminates the authoritative 404 from 503 and other non-answers', () => {
+    // The handler's own not-found: the browser envelope on 404.
     expect(
       parseWischoicerHistoryDetail(404, {
         success: false,
-        code: 'ORDER_NOT_FOUND',
+        message: '订单不存在',
       })
     ).toEqual({ kind: 'notFound' })
     expect(
       parseWischoicerHistoryDetail(503, {
         success: false,
-        code: 'UPSTREAM_UNAVAILABLE',
+        message: '充值服务暂不可用，请稍后再试',
       })
     ).toEqual({ kind: 'unavailable' })
-    expect(parseWischoicerHistoryDetail(500, {})).toEqual({ kind: 'error' })
+    expect(parseWischoicerHistoryDetail(500, {})).toEqual({
+      kind: 'unavailable',
+    })
+    expect(parseWischoicerHistoryDetail(401, { success: false })).toEqual({
+      kind: 'error',
+    })
+  })
+
+  it('never reads a route-level 404 (endpoint not mounted) as "order gone" (#244)', () => {
+    // The route itself is missing (wallet façade switched off after the
+    // capability probe). Production answers the server's generic not-found
+    // envelope (OpenAI-style `{error:{…}}`, no `success` key) — pinned on the
+    // Go side by TestWalletRouteMiss_AnswersGenericNotFoundEnvelope.
+    for (const body of [
+      routeMissBody('GET', '/api/wallet/recharge-history/L1'),
+      { error: { code: 'NOT_FOUND', message: '订单不存在' } },
+      '404 page not found\n',
+      undefined,
+      null,
+      '<html>404</html>',
+      { error: 'not found' },
+    ]) {
+      expect(parseWischoicerHistoryDetail(404, body)).toEqual({
+        kind: 'unavailable',
+      })
+    }
+    // No response at all (network / timeout) and gateway failures are not
+    // answers either.
+    expect(parseWischoicerHistoryDetail(0, undefined)).toEqual({
+      kind: 'unavailable',
+    })
+    expect(parseWischoicerHistoryDetail(504, { success: false })).toEqual({
+      kind: 'unavailable',
+    })
   })
 
   it('treats a broken 200 envelope as an error', () => {
     expect(
       parseWischoicerHistoryDetail(200, { success: true, data: {} })
     ).toEqual({ kind: 'error' })
+  })
+})
+
+describe('wischoicer recharge — unified order GET (#244)', () => {
+  const order = { orderNo: 'U1', amountCents: 5000, status: 'PENDING_PAY' }
+
+  it('projects a 200 order resource through the safe view', () => {
+    expect(
+      parseWischoicerUnifiedOrder(200, {
+        ...order,
+        quota: 500000,
+        owner: 'USER/x',
+      })
+    ).toEqual({
+      kind: 'order',
+      order: {
+        orderNo: 'U1',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+      },
+    })
+  })
+
+  it('takes only the flat NOT_FOUND envelope as the authoritative not-found', () => {
+    expect(
+      parseWischoicerUnifiedOrder(404, {
+        code: 'NOT_FOUND',
+        message: '订单不存在',
+      })
+    ).toEqual({ kind: 'notFound' })
+  })
+
+  it('holds the intent on a route-level 404, 5xx, timeout or malformed 200 (#244)', () => {
+    // U switched off after the capability probe: the unified route is not
+    // mounted and the server answers its generic not-found envelope — the
+    // service is unavailable, the order is NOT gone. (The nested `code` of
+    // that envelope must not be mistaken for the flat NOT_FOUND one.)
+    for (const body of [
+      routeMissBody('GET', '/api/wallet/unified-recharges/U1'),
+      '404 page not found\n',
+      undefined,
+      { message: 'x' },
+    ]) {
+      expect(parseWischoicerUnifiedOrder(404, body)).toEqual({
+        kind: 'unavailable',
+      })
+    }
+    expect(parseWischoicerUnifiedOrder(0, undefined)).toEqual({
+      kind: 'unavailable',
+    })
+    expect(
+      parseWischoicerUnifiedOrder(503, { code: 'SERVICE_UNAVAILABLE' })
+    ).toEqual({ kind: 'unavailable' })
+    expect(parseWischoicerUnifiedOrder(200, {})).toEqual({ kind: 'error' })
+    expect(parseWischoicerUnifiedOrder(401, { code: 'UNAUTHORIZED' })).toEqual({
+      kind: 'error',
+    })
+  })
+})
+
+describe('wischoicer recharge — create-order outcome (#244)', () => {
+  /** The top-level string `message` of a refusal body, as the classifier
+   * projects it (anything else — plain text, nested messages — is null). */
+  const serverMessage = (body: unknown): string | null =>
+    typeof body === 'object' &&
+    body !== null &&
+    'message' in body &&
+    typeof body.message === 'string'
+      ? body.message
+      : null
+
+  const legacyOrder = {
+    success: true,
+    data: {
+      orderNo: 'L1',
+      amountCents: 5000,
+      currency: 'CNY',
+      status: 'PENDING_PAYMENT',
+      codeUrl: 'weixin://wxpay/bizpayurl?pr=l1',
+    },
+  }
+  const unifiedOrder = {
+    orderNo: 'U1',
+    amountCents: 5000,
+    currency: 'CNY',
+    status: 'PENDING_PAY',
+    clientRequestId: 'rc-1',
+  }
+
+  it('projects the order off a successful legacy / unified create', () => {
+    expect(classifyWischoicerCreateOutcome('legacy', 200, legacyOrder)).toEqual(
+      {
+        kind: 'order',
+        order: {
+          orderNo: 'L1',
+          amountCents: 5000,
+          currency: 'CNY',
+          status: 'PENDING_PAYMENT',
+          codeUrl: 'weixin://wxpay/bizpayurl?pr=l1',
+        },
+      }
+    )
+    expect(
+      classifyWischoicerCreateOutcome('unified', 201, unifiedOrder)
+    ).toEqual({
+      kind: 'order',
+      order: {
+        orderNo: 'U1',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+      },
+    })
+  })
+
+  // Legacy browser envelope {success:false,message}; unified flat {code,message}.
+  const refusals = [
+    ['legacy', 400, { success: false, message: '充值金额不在可选档位内' }],
+    ['legacy', 401, { success: false, message: '请先登录' }],
+    ['legacy', 404, { success: false, message: '充值入口暂不可用' }],
+    ['legacy', 404, routeMissBody('POST', '/api/wallet/recharges')],
+    ['legacy', 404, '404 page not found\n'],
+    // Post-insert business refusals where billing closed the order for
+    // release: no live order remains under the key.
+    [
+      'legacy',
+      409,
+      {
+        success: false,
+        message: '已达账户额度上限，请消耗后再充值或联系客服',
+      },
+    ],
+    ['legacy', 403, { success: false, message: '账户当前不可用，请联系客服' }],
+    [
+      'unified',
+      400,
+      { code: 'INVALID_ARGUMENT', message: '充值金额或参数有误，请刷新重试' },
+    ],
+    ['unified', 401, { code: 'UNAUTHORIZED', message: '请先登录' }],
+    ['unified', 404, { code: 'NOT_FOUND', message: '充值入口暂不可用' }],
+    ['unified', 404, routeMissBody('POST', '/api/wallet/unified-recharges')],
+    ['unified', 404, '404 page not found\n'],
+    [
+      'unified',
+      409,
+      { code: 'PRICE_VERSION_CHANGED', message: '价格已变更，请刷新后重试' },
+    ],
+    [
+      'unified',
+      409,
+      {
+        code: 'WALLET_MAPPING_NOT_FOUND',
+        message: '账户尚未关联统一账号，请联系客服',
+      },
+    ],
+    ['unified', 429, { success: false, message: 'too many requests' }],
+  ] as const
+
+  it('treats every gate that runs BEFORE persistence as an authoritative refusal of a FIRST request', () => {
+    for (const [channel, status, body] of refusals) {
+      const outcome = classifyWischoicerCreateOutcome(channel, status, body)
+      expect(outcome.kind).toBe('rejected')
+      // Only the server's safe user message survives (plain text never does;
+      // the route-miss envelope nests its message under `error`).
+      expect(outcome).toEqual({
+        kind: 'rejected',
+        message: serverMessage(body),
+      })
+    }
+  })
+
+  it('never treats a REPEATED request as refused — only an order answers it', () => {
+    // A refusal speaks for the request that just ran, never for the earlier
+    // attempt whose answer was lost: auth (401), a withdrawn route (404) and
+    // the rate limiter (429) answer before the create logic is reached, and
+    // the read-phase refusals (400 / 409) sit on both sides of the server's
+    // idempotent lookup. Every one of them MUST keep the intent on its
+    // original key — an authoritative "no order" would free the browser to
+    // place a second order next to the one the lost attempt may have left.
+    for (const [channel, status, body] of refusals) {
+      expect(
+        classifyWischoicerCreateOutcome(channel, status, body, true),
+        `${channel} ${status}`
+      ).toEqual({
+        kind: 'unknown',
+        message: serverMessage(body),
+      })
+    }
+  })
+
+  it('projects the order off a repeated request — the original one returned for its key', () => {
+    expect(
+      classifyWischoicerCreateOutcome('unified', 201, unifiedOrder, true)
+    ).toEqual({
+      kind: 'order',
+      order: {
+        orderNo: 'U1',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+      },
+    })
+    expect(
+      classifyWischoicerCreateOutcome('legacy', 200, legacyOrder, true)
+    ).toEqual({
+      kind: 'order',
+      order: {
+        orderNo: 'L1',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=l1',
+      },
+    })
+  })
+
+  it('treats a possibly-persisted request as UNKNOWN: the intent must be kept', () => {
+    // The first order may already be in the database: timeout, no response,
+    // 5xx (also covers a reserve/prepay failure after the insert — the order
+    // stays CREATING and the worker resumes it), or a 2xx without an order.
+    const unknowns = [
+      ['legacy', 0, undefined],
+      ['legacy', 0, { success: false, message: 'never written' }],
+      ['legacy', 408, undefined],
+      ['legacy', 500, { success: false, message: '充值失败，请稍后再试' }],
+      ['legacy', 502, undefined],
+      [
+        'legacy',
+        503,
+        { success: false, message: '充值服务暂不可用，请稍后再试' },
+      ],
+      ['legacy', 504, undefined],
+      ['legacy', 200, { success: false, message: 'unexpected' }],
+      ['legacy', 200, { success: true, data: {} }],
+      ['legacy', 200, undefined],
+      ['unified', 0, undefined],
+      ['unified', 408, undefined],
+      [
+        'unified',
+        500,
+        { code: 'INTERNAL_ERROR', message: '充值失败，请稍后再试' },
+      ],
+      ['unified', 502, undefined],
+      [
+        'unified',
+        503,
+        {
+          code: 'SERVICE_UNAVAILABLE',
+          message: '充值服务暂不可用，请稍后再试',
+        },
+      ],
+      ['unified', 504, undefined],
+      ['unified', 201, { orderNo: '' }],
+      ['unified', 201, undefined],
+      ['unified', 200, { code: 'NOT_FOUND' }],
+    ] as const
+    for (const [channel, status, body] of unknowns) {
+      expect(classifyWischoicerCreateOutcome(channel, status, body)).toEqual({
+        kind: 'unknown',
+        message:
+          body && typeof body === 'object' && 'message' in body
+            ? body.message
+            : null,
+      })
+    }
+  })
+
+  it('never leaks internal fields off a create response', () => {
+    const outcome = classifyWischoicerCreateOutcome('legacy', 200, {
+      success: true,
+      data: { ...legacyOrder.data, quota: 500000, token: 'secret' },
+    })
+    expect(outcome).toEqual({
+      kind: 'order',
+      order: {
+        orderNo: 'L1',
+        amountCents: 5000,
+        currency: 'CNY',
+        status: 'PENDING_PAYMENT',
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=l1',
+      },
+    })
   })
 })

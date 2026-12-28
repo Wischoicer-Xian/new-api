@@ -42,7 +42,6 @@ import type {
   WaffoPancakePaymentRequest,
   WaffoPancakePaymentResponse,
   WischoicerCreateRechargeRequest,
-  WischoicerRechargeResponse,
   WischoicerRechargePromotionResponse,
 } from './types'
 
@@ -266,20 +265,35 @@ export async function completeOrder(
 // here ONLY for the explicit compat mode the capabilities endpoint reports
 // (unifiedAvailable:false + legacyAvailable:true); listing and detail reads
 // go through the new read-only recharge-history routes below.
+//
+// Every call in this section resolves {status, body} (`callWischoicerWallet`,
+// status 0 when no response arrived) and never rejects on an HTTP error: the
+// hook must read the HTTP status to tell an authoritative answer (a business
+// refusal, a not-found envelope) from "the service did not answer" (route
+// 404, 503, timeout) — a lost answer must never be mistaken for "no order".
 // ============================================================================
 
 /**
  * Create (or idempotently re-fetch) a legacy WeChat Native recharge order.
  * #244: ONLY called in explicit legacy compat mode (capabilities report
  * unifiedAvailable:false AND legacyAvailable:true). Never a fallback.
+ *
+ * Resolves `{status, body}` on every HTTP outcome like the other wallet
+ * calls: the caller must tell an authoritative refusal (4xx — the server
+ * states no order exists under the request key) from an unknown result
+ * (timeout / network / 5xx — the order may already be persisted), and the
+ * HTTP status is the only carrier of that distinction on this envelope.
+ * Only a non-HTTP failure rejects.
  */
 export async function createWischoicerRecharge(
   request: WischoicerCreateRechargeRequest
-): Promise<WischoicerRechargeResponse> {
-  const res = await api.post('/api/wallet/recharges', request, {
-    skipBusinessError: true,
-  } as Record<string, unknown>)
-  return res.data
+): Promise<WischoicerWalletCall> {
+  return callWischoicerWallet(() =>
+    api.post('/api/wallet/recharges', request, {
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    } as Record<string, unknown>)
+  )
 }
 
 /**
