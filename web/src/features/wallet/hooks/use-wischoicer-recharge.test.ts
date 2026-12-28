@@ -1129,6 +1129,57 @@ describe('useWischoicerRecharge — unified QR survives the poll (#125 R1 B-1)',
 
     unmount()
   })
+
+  it('reuses a persisted code only for the very order the recovery answers for — never on another order', async () => {
+    const expire = Math.floor(Date.now() / 1000) + 600
+    api.unifiedGet.mockResolvedValue({
+      status: 200,
+      body: {
+        // The answer names ANOTHER order than the record does.
+        orderNo: 'RECO-ANSWER',
+        amountCents: 10000,
+        currency: 'CNY',
+        status: 'PENDING_PAY',
+        expireTime: expire,
+        createTime: expire - 600,
+      },
+    })
+    api.unifiedAttempt.mockResolvedValue({
+      status: 201,
+      body: {
+        attemptSeq: 1,
+        codeUrl: 'weixin://wxpay/bizpayurl?pr=fresh',
+        expireTime: expire,
+      },
+    })
+    seedPending({
+      clientRequestId: 'crid-foreign-code',
+      amountCents: 10000,
+      uid: String(USER_A),
+      unified: true,
+      orderNo: 'RECO-RECORD',
+      expireTime: expire,
+      codeUrl: 'weixin://wxpay/bizpayurl?pr=kept',
+      attemptSeq: 1,
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle(50)
+    // A code is bound to one order (and its amount): it is never shown under
+    // another order's name — a fresh one is fetched for the order on screen.
+    expect({
+      askedFor: api.unifiedGet.mock.calls[0]?.[0] ?? null,
+      codeOnScreen: result.current.order?.codeUrl ?? null,
+      switches: api.unifiedAttempt.mock.calls.length,
+      codeInSlot: readPending()?.codeUrl ?? null,
+    }).toEqual({
+      askedFor: 'RECO-RECORD',
+      codeOnScreen: 'weixin://wxpay/bizpayurl?pr=fresh',
+      switches: 1,
+      codeInSlot: 'weixin://wxpay/bizpayurl?pr=fresh',
+    })
+    unmount()
+  })
 })
 
 describe('useWischoicerRecharge — unified failure boundaries (#125 R1 I-3, #244)', () => {
