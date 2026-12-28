@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1723,6 +1724,7 @@ func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
 	model.DB, model.LOG_DB = db, db
 	t.Cleanup(func() { model.DB, model.LOG_DB = previousDB, previousLogDB })
 	base := int64(1_700_000_900)
+	const unattributedSubKeyID = 126
 	// submit 阶段的链路 ID 取日志顶层列；settle / refund 阶段复用提交快照。
 	const attribution = `"internal_function":true,"source_service":"content-workstation","feature_code":"image_creation","operation_code":"image_creation.transcribe","biz_task_id":"biz-fee","account_id":"acct","app_user_id":"app-fee"`
 	mustCreate(t, db, &model.Log{UserId: receiptTestUser, CreatedAt: base + 5, Type: model.LogTypeConsume, ModelName: "test-model", Quota: 90, RequestId: "req-fee",
@@ -1731,6 +1733,9 @@ func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
 		Other: `{"task_id":"task_fee_read","wischoicer":{` + attribution + `,"request_id":"req-fee","billing_stage":"refund"}}`})
 	mustCreate(t, db, &model.Log{UserId: receiptTestUser, CreatedAt: base + 7, Type: model.LogTypeConsume, ModelName: "test-model", Quota: 12, RequestId: "req-image",
 		Other: `{"wischoicer":{` + attribution + `,"billing_stage":"request"}}`})
+
+	mustCreate(t, db, &model.Log{UserId: receiptTestUser, CreatedAt: base + 8, Type: model.LogTypeConsume, ModelName: "test-model", Quota: 88, TokenId: unattributedSubKeyID, TokenName: "unattributed-sub-key", RequestId: "req-unattr",
+		Other: `{"request_path":"/v1/tasks/_auto"}`})
 
 	type item struct {
 		model.FeatureUsageDetailItem
@@ -1751,12 +1756,12 @@ func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
 		require.FailNow(t, "no detail item for stage "+stage)
 		return item{}
 	}
-	read := func(t *testing.T, handler gin.HandlerFunc) []item {
+	read := func(t *testing.T, handler gin.HandlerFunc, query string) []item {
 		t.Helper()
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Set("id", receiptTestUser)
-		c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/details?start_timestamp=%d&end_timestamp=%d", base, base+1000), nil)
+		c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/details?start_timestamp=%d&end_timestamp=%d%s", base, base+1000, query), nil)
 		handler(c)
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		var parsed envelope
@@ -1765,7 +1770,7 @@ func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
 		return parsed.Data.Items
 	}
 
-	feeRead := read(t, GetManagedFeatureUsageDetails)
+	feeRead := read(t, GetManagedFeatureUsageDetails, "")
 	require.Len(t, feeRead, 3)
 	submit := find(t, feeRead, "submit")
 	assert.Equal(t, "task_fee_read", *submit.TaskID)
@@ -1777,13 +1782,37 @@ func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
 	request := find(t, feeRead, "request")
 	assert.Nil(t, request.TaskID, "a synchronous call has no task")
 	assert.Equal(t, "req-image", *request.RequestID)
-
-	self := read(t, GetFeatureUsageDetails)
+	feeReadToken := read(t, GetManagedFeatureUsageDetails, "&token_id="+fmt.Sprint(unattributedSubKeyID)+"&include_unattributed=true")
+	require.Len(t, feeReadToken, 1, "token_id filter keeps only the matching sub-key")
+	assert.Equal(t, 126, feeReadToken[0].TokenID)
+	assert.Equal(t, "unattributed-sub-key", feeReadToken[0].TokenName)
+	assert.Equal(t, "req-unattr", *feeReadToken[0].RequestID, "unattributed logs keep their top-level request_id")
+	
+	logRecorder := httptest.NewRecorder()
+	logCtx, _ := gin.CreateTestContext(logRecorder)
+	logCtx.Set("id", receiptTestUser)
+	logCtx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/details?start_timestamp=%d&end_timestamp=%d&include_unattributed=true&log_id=abc", base, base+1000), nil)
+	GetManagedFeatureUsageDetails(logCtx)
+	assert.Equal(t, http.StatusBadRequest, logRecorder.Code, "malformed log_id must not fail open to all logs")
+	feeReadUnattributed := read(t, GetManagedFeatureUsageDetails, "&include_unattributed=true")
+	require.Len(t, feeReadUnattributed, 4, "unattributed rows are included when explicitly requested")
+	selfUnattributed := read(t, GetFeatureUsageDetails, "&include_unattributed=true")
+	assert.Len(t, selfUnattributed, 3, "self endpoint never exposes unattributed rows")
+	selfToken := read(t, GetFeatureUsageDetails, "&token_id="+strconv.Itoa(unattributedSubKeyID))
+	assert.Len(t, selfToken, 3, "self endpoint ignores token_id")
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set("id", receiptTestUser)
+	c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/tasks?start_timestamp=%d&end_timestamp=%d&token_id=abc", base, base+1000), nil)
+	GetManagedFeatureUsageTasks(c)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code, "malformed token_id must not fail open to all tokens")
+	self := read(t, GetFeatureUsageDetails, "")
 	require.Len(t, self, 3)
 	selfSubmit := find(t, self, "submit")
 	assert.Equal(t, "task_fee_read", *selfSubmit.TaskID, "the task id is additive and appears on the self endpoint too")
 	assert.Nil(t, selfSubmit.RequestID, "the self response keeps request_id off the wire")
 	assert.Nil(t, selfSubmit.UpstreamRequestID)
+
 }
 
 // 提交路径上的适配（C01、C04、C08、C25）：回执要读的东西都在提交时写好。

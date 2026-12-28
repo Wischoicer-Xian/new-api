@@ -46,7 +46,7 @@ func routes() *gin.Engine {
 	})
 	api.GET("/balance", func(c *gin.Context) { common.ApiSuccess(c, c.MustGet("balance")) })
 	api.GET("/summary", controller.GetFeatureUsageSummary)
-	api.GET("/tasks", controller.GetFeatureUsageTasks)
+	api.GET("/tasks", controller.GetManagedFeatureUsageTasks)
 	api.GET("/details", controller.GetManagedFeatureUsageDetails)
 	api.GET("/analytics", controller.GetFeatureUsageAnalytics)
 	return r
