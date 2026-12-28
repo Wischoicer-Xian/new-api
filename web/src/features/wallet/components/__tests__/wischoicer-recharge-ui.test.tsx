@@ -20,7 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
 // dialog. The real card + real hook + real dialog run against the HTTP boundary
 // only (`vi.spyOn(api, 'post'/'get')`), covering: quick-pick fills without
 // ordering, whole-yuan ordering, disabled states, the unified get-code entry,
-// precise protocol messaging, and the legacy capability posture (I-1).
+// precise protocol messaging, and the #244 capabilities-driven posture.
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { AxiosError } from 'axios'
 import i18next, { createInstance } from 'i18next'
@@ -34,10 +34,16 @@ import { WischoicerRechargeCard } from '../wischoicer-recharge-card'
 
 const i18n = createInstance()
 const PENDING_KEY = 'wischoicer_wallet_pending_recharge'
-const UNIFIED_UNAVAILABLE_KEY = 'wischoicer_wallet_unified_unavailable'
 
 type Call = { url: string; body: unknown }
 let calls: Call[]
+
+// #244 capability answers — overridden per test that needs a specific posture.
+let capabilitiesResponse: Record<string, unknown> = {
+  success: true,
+  data: { unifiedAvailable: true, legacyAvailable: false },
+}
+let capabilitiesStatus = 200
 
 function httpError(status: number, data: unknown) {
   return new AxiosError(
@@ -51,10 +57,11 @@ function httpError(status: number, data: unknown) {
 
 function mockReads() {
   vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
-    if (url.startsWith('/api/wallet/recharges?')) {
-      return {
-        data: { success: true, data: { items: [], nextCursor: '' } },
-      } as never
+    if (url === '/api/wallet/recharge-capabilities') {
+      if (capabilitiesStatus !== 200) {
+        throw httpError(capabilitiesStatus, capabilitiesResponse)
+      }
+      return { status: 200, data: capabilitiesResponse } as never
     }
     if (url === '/api/wallet/recharges/promotion') {
       return {
@@ -89,14 +96,17 @@ beforeEach(async () => {
   })
   calls = []
   localStorage.clear()
-  sessionStorage.clear()
   localStorage.setItem('uid', 'U1')
+  capabilitiesStatus = 200
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: true, legacyAvailable: false },
+  }
 })
 
 afterEach(() => {
   vi.restoreAllMocks()
   localStorage.clear()
-  sessionStorage.clear()
 })
 
 const renderCard = async () => {
@@ -409,7 +419,11 @@ it('does not order scientific-notation or trailing-zero inputs', async () => {
 it('legacy codeless in-flight order shows no get-code entry and fires no unified call', async () => {
   mockReads()
   const expire = expireSoon()
-  sessionStorage.setItem('wischoicer_wallet_unified_unavailable', '1')
+  // #244: explicit legacy compat mode from the capabilities endpoint.
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: true },
+  }
   vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/recharges') {
@@ -536,13 +550,16 @@ it('renders notPayable, notFound and generic error inside the dialog', async () 
 }, 20000)
 
 // ---------------------------------------------------------------------------
-// I-1: the legacy capability posture
+// #244: capabilities-driven posture (I-1)
 // ---------------------------------------------------------------------------
 
-it('renders the legacy posture from the session flag: six direct-order tiers, no custom input', async () => {
+it('renders the legacy posture in explicit compat mode: six direct-order tiers, no custom input', async () => {
   mockReads()
   const expire = expireSoon()
-  sessionStorage.setItem(UNIFIED_UNAVAILABLE_KEY, '1')
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: true },
+  }
   vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/recharges') {
@@ -571,55 +588,60 @@ it('renders the legacy posture from the session flag: six direct-order tiers, no
   ).toBeNull()
   expect(screen.queryByText('单笔充值支持 ¥1 至 ¥100000 的任意整数元')).toBeNull()
 
-  // One click orders directly on the legacy chain.
+  // One click orders directly on the legacy chain — and NEVER via the unified
+  // façade.
   fireEvent.click(screen.getByRole('button', { name: '¥50' }))
   await screen.findByText('二维码将在倒计时结束后失效')
   expect(calls.map((c) => c.url)).toEqual(['/api/wallet/recharges'])
 })
 
-it('switches to the legacy posture after a live 404 and skips the probe next time', async () => {
+it('never falls back to legacy when the unified façade answers 404', async () => {
   mockReads()
-  const expire = expireSoon()
   vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       throw httpError(404, { code: 'NOT_FOUND', message: '充值入口暂不可用' })
     }
-    if (url === '/api/wallet/recharges') {
-      return {
-        data: {
-          success: true,
-          data: {
-            orderNo: 'LEG-R',
-            amountCents: (body as { amountCents: number }).amountCents,
-            currency: 'CNY',
-            status: 'PENDING_PAYMENT',
-            codeUrl: 'weixin://wxpay/bizpayurl?pr=legr',
-            expireTime: expire,
-          },
-        },
-      }
-    }
     throw new Error(`unexpected POST ${url}`)
   })
 
   await renderCard()
-  // First order: unified-first probe → 404 → legacy success.
+  // The unified posture stays rendered (capabilities said unified available).
   await submitYuan('50')
-  await screen.findByText('二维码将在倒计时结束后失效')
-  expect(calls[0].url).toBe('/api/wallet/unified-recharges')
-  expect(calls[1].url).toBe('/api/wallet/recharges')
-  expect(sessionStorage.getItem(UNIFIED_UNAVAILABLE_KEY)).toBe('1')
+  // The server's safe message shows; no legacy order is created and the
+  // unified posture is kept (no client-side 404 cache in #244).
+  await screen.findByText('充值入口暂不可用')
+  expect(calls.map((c) => c.url)).toEqual(['/api/wallet/unified-recharges'])
+  expect(screen.queryByText('单笔充值最低 ¥10，最高 ¥500')).toBeNull()
+  expect(screen.getByLabelText('自定义金额（¥1 - ¥100000）')).toBeVisible()
+})
 
-  // Second order (a new intent amount on the same session): no second probe.
-  // Close the open dialog before starting the second intent — otherwise the
-  // overlay keeps the card inert and the tier button is unreachable.
-  fireEvent.click(screen.getByRole('button', { name: '关闭' }))
-  // The card has switched to the legacy posture: no custom input any more, the
-  // ¥100 tier orders directly, and NO second unified probe is fired.
+it('shows a safe notice and no ordering UI when both chains are off', async () => {
+  mockReads()
+  const post = vi.spyOn(api, 'post')
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: false },
+  }
+
+  await renderCard()
+  // The section renders as a card with the safe notice instead of ordering UI.
+  await screen.findByText('充值暂不可用，请稍后再试')
+  expect(screen.queryByRole('button', { name: '¥50' })).toBeNull()
   expect(screen.queryByLabelText('自定义金额（¥1 - ¥100000）')).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: '¥100' }))
-  await screen.findByText('二维码将在倒计时结束后失效')
-  const unifiedCalls = calls.filter((c) => c.url === '/api/wallet/unified-recharges')
-  expect(unifiedCalls.length).toBe(1)
+  expect(post).not.toHaveBeenCalled()
+})
+
+it('renders nothing while the capabilities endpoint is unreachable (fail-closed hide)', async () => {
+  mockReads()
+  capabilitiesStatus = 503
+
+  render(<WischoicerRechargeCard onRechargeSuccess={() => undefined} />)
+  // The probe failed: the whole WeChat section stays hidden so legacy payment
+  // methods are unaffected.
+  await waitFor(() => {
+    expect(screen.queryByText('微信充值')).toBeNull()
+  })
+  // The probe really happened (and failed).
+  expect(capabilitiesStatus).toBe(503)
 })

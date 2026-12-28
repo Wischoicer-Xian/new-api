@@ -57,18 +57,38 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
 
   const recharge = useWischoicerRecharge(props.onRechargeSuccess)
 
-  // While availability is being probed, or once probed as unavailable (the
-  // wallet façade is fail-closed until Token A + billing base URL are set), the
-  // WeChat Native section stays hidden so legacy payment methods are unaffected.
+  // While availability is being probed (null), or once probed without a
+  // readable answer (the wallet façade is fail-closed; capabilities 404 / 5xx
+  // / malformed), the WeChat Native section stays hidden so legacy payment
+  // methods are unaffected.
+  // #244: when the wallet IS mounted but the server reports BOTH chains off
+  // (unified switch off and no legacy compat), ordering is impossible — show
+  // a safe notice instead of a broken ordering UI.
   if (recharge.available !== true) {
+    const caps = recharge.capabilities
+    if (caps && !caps.unifiedAvailable && !caps.legacyAvailable) {
+      return (
+        <TitledCard
+          title={t('WeChat Recharge')}
+          description={t('Recharge your balance via WeChat scan')}
+          icon={<SiWechat className='h-5 w-5' style={{ color: '#07C160' }} />}
+        >
+          <p className='text-muted-foreground text-xs'>
+            {t('Recharge is temporarily unavailable, please try again later')}
+          </p>
+        </TitledCard>
+      )
+    }
     return null
   }
 
-  // #125 R1 (I-1): capability posture. Unknown / available → unified posture
-  // (quick-fill + custom whole-yuan input); this session saw a 404 → legacy
-  // posture (six tiers order directly, no custom input), so the UI never
-  // invites amounts the active legacy gate will reject.
-  const legacyPosture = recharge.unifiedAvailable === false
+  // #244: capability posture. Unified available → unified posture (quick-fill
+  // + custom whole-yuan input); explicit compat mode (unified off, legacy on)
+  // → legacy posture (six tiers order directly, no custom input), so the UI
+  // never invites amounts the legacy gate will reject.
+  const legacyPosture = recharge.capabilities
+    ? !recharge.capabilities.unifiedAvailable
+    : false
 
   const handleQuickPick = (cents: number) => {
     if (legacyPosture) {
@@ -245,6 +265,17 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
           {recharge.promotionUnavailable ? (
             <p className='text-destructive text-xs'>
               {t('Price unavailable, please try again later')}
+            </p>
+          ) : null}
+
+          {/* #244: a kept key-only intent awaiting authorized verification —
+              the browser neither replays nor rebuilds it; the history dialog
+              re-reads the new history endpoint on open. */}
+          {recharge.pendingVerification ? (
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Your previous recharge is pending verification. Please check your recharge history or contact support.'
+              )}
             </p>
           ) : null}
 

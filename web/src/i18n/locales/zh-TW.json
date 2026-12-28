@@ -7917,6 +7917,9 @@
     "This payment has been refunded to your WeChat account.": "該筆付款已退回您的微信帳戶。",
     "The QR code is not ready yet. Fetch it to continue.": "二維碼尚未就緒，請取得二維碼後繼續",
     "Get QR code": "取得二維碼",
-    "Retrying in {{seconds}}s": "{{seconds}} 秒後可重試"
+    "Retrying in {{seconds}}s": "{{seconds}} 秒後可重試",
+    "Recharge is temporarily unavailable, please try again later": "充值暫不可用，請稍後再試",
+    "Your previous recharge is pending verification. Please check your recharge history or contact support.": "您有一筆充值正在核實中，請查看充值記錄或聯絡客服。",
+    "Recharge history is temporarily unavailable, please try again later": "充值記錄暫時無法載入，請稍後再試"
   }
 }

@@ -7917,6 +7917,9 @@
     "This payment has been refunded to your WeChat account.": "This payment has been refunded to your WeChat account.",
     "The QR code is not ready yet. Fetch it to continue.": "The QR code is not ready yet. Fetch it to continue.",
     "Get QR code": "Get QR code",
-    "Retrying in {{seconds}}s": "Retrying in {{seconds}}s"
+    "Retrying in {{seconds}}s": "Retrying in {{seconds}}s",
+    "Recharge is temporarily unavailable, please try again later": "Recharge is temporarily unavailable, please try again later",
+    "Your previous recharge is pending verification. Please check your recharge history or contact support.": "Your previous recharge is pending verification. Please check your recharge history or contact support.",
+    "Recharge history is temporarily unavailable, please try again later": "Recharge history is temporarily unavailable, please try again later"
   }
 }

@@ -24,11 +24,10 @@ import {
   createWischoicerRecharge,
   createWischoicerUnifiedPaymentAttempt,
   createWischoicerUnifiedRecharge,
-  getWischoicerRecharge,
+  getWischoicerRechargeCapabilities,
+  getWischoicerRechargeHistoryDetail,
   getWischoicerRechargePromotion,
   getWischoicerUnifiedRecharge,
-  isWischoicerRechargeAvailable,
-  type WischoicerUnifiedCall,
 } from '../api'
 import {
   clearPendingRecharge,
@@ -38,16 +37,18 @@ import {
   isIntentForUser,
   isWischoicerRechargeTerminal,
   isWischoicerUnifiedAmountCents,
-  isWischoicerUnifiedUnavailable,
-  markWischoicerUnifiedUnavailable,
+  parseWischoicerHistoryDetail,
   parseWischoicerPaymentAttempt,
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
+  resolveWischoicerOrderChannel,
   toSafePromotion,
+  toSafeRechargeCapabilities,
   toSafeRechargeView,
   writePendingRecharge,
   type WischoicerPaymentAttemptResult,
+  type WischoicerRechargeCapabilities,
   type WischoicerRechargePhase,
   type WischoicerRechargePromotion,
   type WischoicerWalletRechargeView,
@@ -59,8 +60,13 @@ const POLL_INTERVAL_MS = 3000
 const nowSeconds = () => Math.floor(Date.now() / 1000)
 
 export interface UseWischoicerRechargeResult {
-  /** null while probing; true once the wallet façade is mounted, false otherwise. */
+  /** null while probing; true once an ordering channel is confirmed available
+   * (#244: unifiedAvailable || legacyAvailable), false otherwise. */
   available: boolean | null
+  /** #244: the server-reported ordering capabilities, or null while probing /
+   * when the capabilities endpoint could not be read (404 / 5xx / malformed —
+   * fail-closed: no ordering, no legacy attempt). */
+  capabilities: WischoicerRechargeCapabilities | null
   /** The active (in-flight or just-resolved) order, or null. */
   order: WischoicerWalletRechargeView | null
   phase: WischoicerRechargePhase
@@ -73,12 +79,14 @@ export interface UseWischoicerRechargeResult {
   fetchingCode: boolean
   /** #125 R1 (m2): the latest payment-attempt outcome (automatic or manual). */
   attemptResult: WischoicerPaymentAttemptResult | null
-  /** #125 R1 (I-1): null = unified posture unknown (render unified), false =
-   * this session saw the unified façade answer 404 (render legacy posture). */
-  unifiedAvailable: boolean | null
   /** #125 R1 (m10): whether the active order lives on the unified façade —
    * the fetch-code entry is only meaningful for unified orders. */
   isUnified: boolean
+  /** #244: true when a persisted intent has a request key but NO orderNo that
+   * must not be re-POSTed (a key-only legacy intent, or a unified one while
+   * unified is unavailable). The intent stays persisted for authorized
+   * verification; the UI shows a safe notice instead of silently retrying. */
+  pendingVerification: boolean
   /** Safe, user-facing error message (never an internal code). */
   error: string | null
   /** Read-only promotion config; null while probing or when unavailable
@@ -107,13 +115,24 @@ export interface UseWischoicerRechargeResult {
  * Drives the WeChat Native wallet recharge lifecycle against the new-api wallet
  * façade.
  *
+ * Channel selection (#244): the mount probe reads the capabilities endpoint,
+ * never the legacy list. While the server reports unified available, orders
+ * are placed on the unified chain ONLY — a unified failure (non-201, 404, 5xx,
+ * network) never falls back to the legacy POST. A new legacy order exists only
+ * in the explicit compat mode (unifiedAvailable:false + legacyAvailable:true).
+ * Capabilities missing / 404 / 5xx / malformed → no order is created at all.
+ *
  * Idempotency invariant: one recharge intent reuses a single clientRequestId
  * across its first POST, any result-unknown retry, and page-refresh recovery —
  * so a create response that was lost (server created the order, client never saw
  * it) never turns into a duplicate order. The intent is persisted to localStorage
  * BEFORE the POST, and only rotated when the user starts a genuinely new intent.
- * On mount, an intent without an orderNo is recovered by re-POSTing with the
- * same key (billing returns the original order); one with an orderNo is GETted.
+ * On mount, a legacy-origin intent with an orderNo is read through the NEW
+ * history detail endpoint; a key-only LEGACY intent is never re-POSTed on any
+ * chain — it stays persisted for authorized verification with a safe notice.
+ * A key-only UNIFIED intent re-POSTs with the same key on the unified chain
+ * only while the server reports unified available; otherwise it is kept the
+ * same way (never downgraded to legacy).
  *
  * Balance refresh fires exactly once on SUCCESS, whether the success is learned
  * from polling or from mount recovery. Never surfaces quota / token / internal
@@ -124,6 +143,10 @@ export function useWischoicerRecharge(
   onRechargeSuccess?: () => void
 ): UseWischoicerRechargeResult {
   const [available, setAvailable] = useState<boolean | null>(null)
+  // #244: capabilities decide the ordering channel; null = probe failed or in
+  // flight (fail-closed).
+  const [capabilities, setCapabilities] =
+    useState<WischoicerRechargeCapabilities | null>(null)
   const [order, setOrder] = useState<WischoicerWalletRechargeView | null>(null)
   const [phase, setPhase] = useState<WischoicerRechargePhase>('pending_payment')
   const [remainingSeconds, setRemainingSeconds] = useState(0)
@@ -132,11 +155,9 @@ export function useWischoicerRecharge(
   const [error, setError] = useState<string | null>(null)
   // #125: true while a QR-code fetch/re-fetch is in flight (dialog spinner).
   const [fetchingCode, setFetchingCode] = useState(false)
-  // #125 R1 (I-1): null = unknown (unified posture), false = this browsing
-  // session already saw the unified façade answer 404 (legacy posture).
-  const [unifiedAvailable, setUnifiedAvailable] = useState<boolean | null>(() =>
-    isWischoicerUnifiedUnavailable() ? false : null
-  )
+  // #244: a kept key-only intent awaiting authorized verification (no auto
+  // replay, no rebuild).
+  const [pendingVerification, setPendingVerification] = useState(false)
   // #125 R1 (m10/II-3): whether the active order lives on the unified façade —
   // the card only exposes the fetch-code entry for unified orders.
   const [isUnified, setIsUnified] = useState(false)
@@ -157,9 +178,10 @@ export function useWischoicerRecharge(
   // #125: whether the active intent lives on the unified-checkout façade.
   // Decides the polling / recovery channel; absent = legacy chain.
   const unifiedRef = useRef(false)
-  // #125 R1 (I-1): synchronous mirror of the session capability probe, so a
-  // create right after a 404 goes straight to legacy without an extra probe.
-  const unifiedUnavailableRef = useRef(isWischoicerUnifiedUnavailable())
+  // #244: synchronous mirror of the capabilities probe, so createOrder cannot
+  // place an order on a chain the server did not confirm. Never cached across
+  // mounts — every mount re-probes.
+  const capabilitiesRef = useRef<WischoicerRechargeCapabilities | null>(null)
   // #125 R1 (B-1): attempt sequence of the code in orderRef — persisted into
   // the intent so recovery knows which code the browser already holds.
   const attemptSeqRef = useRef<number | undefined>(undefined)
@@ -215,17 +237,22 @@ export function useWischoicerRecharge(
   const pollOnce = useCallback(
     async (orderNo: string) => {
       try {
-        // #125: a unified intent polls its own façade — the legacy GET cannot
+        // #125: a unified intent polls its own façade — the history view cannot
         // see pay_orders rows (only billing's two-table adapter can).
+        // #244: a legacy-origin order is read through the NEW history detail
+        // endpoint — the legacy order GET no longer exists.
         let view: unknown = null
         if (unifiedRef.current) {
           const res = await getWischoicerUnifiedRecharge(orderNo)
           if (res.status !== 200 || !res.body) return
           view = res.body
         } else {
-          const res = await getWischoicerRecharge(orderNo)
-          if (!res?.success || !res.data) return
-          view = res.data
+          const res = await getWischoicerRechargeHistoryDetail(orderNo)
+          const detail = parseWischoicerHistoryDetail(res.status, res.body)
+          // 404 / 503 / unknown shape: not a status answer — keep polling; a
+          // definitive 404 leaves the user to reset manually (as before).
+          if (detail.kind !== 'order') return
+          view = detail.order
         }
         if (!mountedRef.current) return
         const merged = toSafeRechargeView(view)
@@ -345,9 +372,10 @@ export function useWischoicerRecharge(
     [applyOrder, attemptErrorMessage, handleTerminalPhase, tickCountdown]
   )
 
-  // Mount: probe availability + recover an in-flight intent (re-POST if its
-  // response was lost, GET if we already have the orderNo). A transient failure
-  // here KEEPS the intent so the next mount/retry can still recover it.
+  // Mount: probe the ordering capabilities (#244) + recover an in-flight
+  // intent (read it on its own channel, or keep it for verification when the
+  // protocol forbids a re-POST). A transient failure here KEEPS the intent so
+  // the next mount/retry can still recover it.
   useEffect(() => {
     let cancelled = false
     // Snapshot the intent + current user at mount (before any await) so recovery
@@ -356,10 +384,16 @@ export function useWischoicerRecharge(
     const pending = readPendingRecharge()
     const uid = getCurrentWischoicerUserId()
     void (async () => {
-      const ok = await isWischoicerRechargeAvailable()
+      // #244: the capability endpoint replaces the legacy-list probe. Anything
+      // but a readable 200 envelope (404 / 5xx / timeout / malformed) is
+      // fail-closed: no ordering, no recovery, never a legacy attempt.
+      const capsRes = await getWischoicerRechargeCapabilities()
       if (cancelled || !mountedRef.current) return
-      setAvailable(ok)
-      if (!ok) return
+      const caps = toSafeRechargeCapabilities(capsRes.status, capsRes.body)
+      capabilitiesRef.current = caps
+      setCapabilities(caps)
+      setAvailable(caps ? caps.unifiedAvailable || caps.legacyAvailable : false)
+      if (!caps) return
 
       // Read-only promotion config. Fail-closed: any failure disables ordering
       // so no order is created at an unverified price.
@@ -393,45 +427,66 @@ export function useWischoicerRecharge(
         clearPendingRecharge()
         return
       }
-      const action = resolveRecoveryAction(pending)
+      const action = resolveRecoveryAction(pending, caps)
       if (action === 'none') return
 
       try {
         let data: WischoicerWalletRechargeView | null = null
-        // #125: a unified intent recovers on its own façade (re-POST is
-        // idempotent via billing's two-layer key, same as legacy).
+        // #125/#244: an intent recovers on its own channel only.
         const isUnified = pending.unified === true
         unifiedRef.current = isUnified
         // #125 R1 (B-1/m3): the code persisted before the refresh is still the
         // live one — reusing it avoids a real switch (which would close the
         // code the user may already be scanning).
         attemptSeqRef.current = pending.attemptSeq
-        if (action === 'get' && pending.orderNo) {
-          if (isUnified) {
-            const res = await getWischoicerUnifiedRecharge(pending.orderNo)
-            if (res.status === 200 && res.body) {
-              data = toSafeRechargeView(res.body)
-            }
-          } else {
-            const res = await getWischoicerRecharge(pending.orderNo)
-            if (res?.success && res.data) data = toSafeRechargeView(res.data)
+        if (action === 'get-unified') {
+          const res = await getWischoicerUnifiedRecharge(
+            pending.orderNo as string
+          )
+          if (res.status === 200 && res.body) {
+            data = toSafeRechargeView(res.body)
           }
-        } else if (isUnified) {
-          // repost: idempotent re-fetch of an order whose create response dropped
+        } else if (action === 'get-history') {
+          // #244: a legacy-origin orderNo is read through the NEW history
+          // detail endpoint — the legacy order GET no longer exists.
+          const res = await getWischoicerRechargeHistoryDetail(
+            pending.orderNo as string
+          )
+          const detail = parseWischoicerHistoryDetail(res.status, res.body)
+          if (detail.kind === 'order') {
+            data = detail.order
+          } else if (detail.kind === 'unavailable' || detail.kind === 'error') {
+            // Transient (503 / unknown shape): this is not a lost order —
+            // keep the intent persisted for the next mount.
+            return
+          }
+          // 'notFound' falls through: definitive — the stale intent is dropped
+          // below.
+        } else if (action === 'repost-unified') {
+          // Same-key unified re-fetch of an order whose create response
+          // dropped; allowed only while the server reports unified available
+          // (checked by resolveRecoveryAction above).
           const res = await createWischoicerUnifiedRecharge({
             clientRequestId: pending.clientRequestId,
             amountCents: pending.amountCents,
           })
           if (res.status === 201 && res.body) {
             data = toSafeRechargeView(res.body)
+          } else {
+            // #244: a failed unified recovery is an UNKNOWN result — never
+            // downgrade to legacy, never drop the intent.
+            setPendingVerification(true)
+            return
           }
         } else {
-          // repost: idempotent re-fetch of an order whose create response dropped
-          const res = await createWischoicerRecharge({
-            clientRequestId: pending.clientRequestId,
-            amountCents: pending.amountCents,
-          })
-          if (res?.success && res.data) data = toSafeRechargeView(res.data)
+          // 'pending-verification': a key-only LEGACY intent (or a unified one
+          // while unified is unavailable) must NOT be re-POSTed on any chain.
+          // Keep it persisted and let authorized staff verify it by the
+          // original request key; the recharge-history dialog re-reads the new
+          // history endpoint on open. Never guess a match by amount, never
+          // auto-clear or rebuild (#244).
+          setPendingVerification(true)
+          return
         }
         if (cancelled || !mountedRef.current) return
 
@@ -526,6 +581,21 @@ export function useWischoicerRecharge(
     async (amountCents: number) => {
       setError(null)
 
+      // #244 fail-closed channel selection: an order is placed ONLY on a chain
+      // the capabilities endpoint confirmed. Unknown capabilities or both
+      // chains off → no order at all; the legacy POST is never a fallback of a
+      // failed unified attempt. Checked before the price gates so a direct
+      // call against a closed wallet surfaces the honest refusal.
+      const channel = resolveWischoicerOrderChannel(capabilitiesRef.current)
+      if (!channel) {
+        const msg = i18next.t(
+          'Recharge is temporarily unavailable, please try again later'
+        )
+        setError(msg)
+        toast.error(msg)
+        return false
+      }
+
       // Fail-closed: never create an order when pricing is unavailable.
       if (promotionUnavailable) {
         const msg = i18next.t('Price unavailable, please try again later')
@@ -552,7 +622,8 @@ export function useWischoicerRecharge(
       }
 
       // Same intent (same amount, result unknown) reuses the persisted
-      // clientRequestId; a different amount / first attempt mints a fresh one.
+      // clientRequestId — but only when the #244 rules allow it on the chosen
+      // channel (a key-only legacy intent is never replayed or re-routed).
       // Never reuse another user's leftover intent (A→B switch).
       const uid = getCurrentWischoicerUserId()
       const persisted = readPendingRecharge()
@@ -560,19 +631,21 @@ export function useWischoicerRecharge(
       if (persisted && !ownIntent) {
         clearPendingRecharge()
       }
-      const { clientRequestId } = resolveCreateIntent(ownIntent, amountCents)
+      const { clientRequestId } = resolveCreateIntent(
+        ownIntent,
+        amountCents,
+        channel
+      )
       clientRequestIdRef.current = clientRequestId
 
       // Persist the intent BEFORE the POST so a lost response is recoverable:
-      // mount recovery will re-POST with this same key and get the original
-      // order. #125 R1 (I1/II-4): the unified flag goes in now, not after the
-      // response — a lost unified create response must recover on the unified
-      // channel; a 404 below rewrites the flag to legacy.
+      // unified intents re-POST with the same key while unified stays
+      // available; the channel flag goes in now, not after the response.
       writePendingRecharge({
         clientRequestId,
         amountCents,
         uid: uid ?? undefined,
-        ...(unifiedUnavailableRef.current ? {} : { unified: true }),
+        ...(channel === 'unified' ? { unified: true } : {}),
       })
 
       orderRef.current = null
@@ -581,49 +654,38 @@ export function useWischoicerRecharge(
       setExpired(false)
       setRemainingSeconds(0)
       setAttemptResult(null)
+      setPendingVerification(false)
       successFiredRef.current = false
       attemptSeqRef.current = undefined
 
       setCreating(true)
       try {
-        // #125: unified checkout first; only an unmounted façade (404) falls
-        // back to the legacy six-tier chain. Any other outcome is a real
-        // answer from a mounted façade and must not silently re-route.
-        // #125 R1 (I-1): once a 404 was seen this session, skip the doomed
-        // probe entirely and order on the legacy chain straight away.
         let view: WischoicerWalletRechargeView | null = null
         let failedMessage: string | null = null
-        let isUnified = !unifiedUnavailableRef.current
-        let unifiedRes: WischoicerUnifiedCall | null = null
+        const isUnified = channel === 'unified'
         if (isUnified) {
-          unifiedRes = await createWischoicerUnifiedRecharge({
+          const unifiedRes = await createWischoicerUnifiedRecharge({
             clientRequestId,
             amountCents,
           })
           if (!mountedRef.current) return false
-        }
-        if (unifiedRes && unifiedRes.status === 201 && unifiedRes.body) {
-          view = toSafeRechargeView(unifiedRes.body)
-        } else if (!unifiedRes || unifiedRes.status === 404) {
-          // Façade unmounted (unified switch off, seen live or earlier this
-          // session): legacy chain, same intent. Record the fact for this
-          // browsing session so the card renders the honest legacy posture and
-          // later creates skip the probe; rewrite the persisted intent to the
-          // legacy shape so a refresh recovers on the legacy channel too.
-          if (unifiedRes) {
-            isUnified = false
-            unifiedUnavailableRef.current = true
-            setUnifiedAvailable(false)
-            markWischoicerUnifiedUnavailable()
-            const stale = readPendingRecharge()
-            if (stale && stale.clientRequestId === clientRequestId) {
-              writePendingRecharge({
-                clientRequestId: stale.clientRequestId,
-                amountCents: stale.amountCents,
-                uid: stale.uid,
-              })
-            }
+          if (unifiedRes.status === 201 && unifiedRes.body) {
+            view = toSafeRechargeView(unifiedRes.body)
+          } else {
+            // #244: ANY unified failure (404, 5xx, timeout, business error) is
+            // final — the legacy POST is never attempted as a fallback. The
+            // flat protocol body carries the safe user message.
+            const flatMessage =
+              typeof unifiedRes.body?.message === 'string'
+                ? unifiedRes.body.message
+                : null
+            failedMessage =
+              (unifiedRes.status >= 400 && flatMessage) ||
+              i18next.t('Recharge failed, please try again')
           }
+        } else {
+          // Explicit legacy compat mode: the server reported
+          // unifiedAvailable:false AND legacyAvailable:true.
           const res = await createWischoicerRecharge({
             clientRequestId,
             amountCents,
@@ -635,16 +697,6 @@ export function useWischoicerRecharge(
             failedMessage =
               res?.message || i18next.t('Recharge failed, please try again')
           }
-        } else {
-          // The unified façade speaks the flat protocol: the body is the safe
-          // user message; anything else falls back to the generic text.
-          const flatMessage =
-            typeof unifiedRes.body?.message === 'string'
-              ? unifiedRes.body.message
-              : null
-          failedMessage =
-            (unifiedRes.status >= 400 && flatMessage) ||
-            i18next.t('Recharge failed, please try again')
         }
 
         if (!view) {
@@ -720,6 +772,7 @@ export function useWischoicerRecharge(
     unifiedRef.current = false
     attemptSeqRef.current = undefined
     setAttemptResult(null)
+    setPendingVerification(false)
     successFiredRef.current = false
     orderRef.current = null
     setOrder(null)
@@ -746,6 +799,7 @@ export function useWischoicerRecharge(
 
   return {
     available,
+    capabilities,
     order,
     phase,
     remainingSeconds,
@@ -753,8 +807,8 @@ export function useWischoicerRecharge(
     creating,
     fetchingCode,
     attemptResult,
-    unifiedAvailable,
     isUnified,
+    pendingVerification,
     error,
     promotion,
     promotionLoading,

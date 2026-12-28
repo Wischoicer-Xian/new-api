@@ -24,8 +24,9 @@ For commercial licensing, please contact support@quantumnous.com
 // (`POST/GET /api/wallet/recharges*`). The new-api wallet backend is the single
 // authority on amount tiers, ownership and status; this module only:
 //   - mirrors the six server tiers (¥10–¥500) for quick-pick rendering, plus
-//     the unified whole-yuan bounds (¥1–¥100000) and a session-level capability
-//     probe that keeps the legacy posture honest when the unified façade is off,
+//     the unified whole-yuan bounds (¥1–¥100000) and the fail-closed
+//     capability-driven channel selector (#244) that decides which chain —
+//     unified or explicit legacy compat — an order may be placed on,
 //   - maps the backend order status string to a small user-facing phase,
 //   - mints/persists the per-order clientRequestId idempotency key so retries
 //     and page refreshes never create a duplicate order,
@@ -187,16 +188,19 @@ export interface PersistedPendingRecharge {
   uid?: string
   /** Filled once the create-order response arrives. Absent while the response
    * is in flight — in that case mount recovery re-POSTs by clientRequestId
-   * (idempotent re-fetch) instead of GETting an unknown orderNo. */
+   * (idempotent re-fetch) ONLY for a unified intent while unified is
+   * available; a legacy intent without an orderNo is kept for verification
+   * and never re-POSTed (#244). */
   orderNo?: string
   /** Unix seconds — filled from the create-order response's expireTime. */
   expireTime?: number
   /** #125: true when the intent was placed on the unified-checkout façade
    * (`/api/wallet/unified-recharges`). Recovery/polling must use the matching
-   * channel — a unified order is invisible to the legacy façade until billing's
-   * two-table adapter is enabled. Absent = legacy. Written BEFORE the unified
-   * POST (a lost create response must recover on the unified channel, R1 I1);
-   * cleared when the façade answers 404 and the intent falls back to legacy. */
+   * channel — a unified order is invisible to the legacy view until billing's
+   * two-table adapter is enabled. Absent = legacy origin: recovery reads the
+   * NEW history detail endpoint and a key-only intent is never re-POSTed
+   * (#244). Written BEFORE the unified POST (a lost create response must
+   * recover on the unified channel, R1 I1). */
   unified?: boolean
   /** #125 R1 (B-1): the QR code fetched for this order, persisted so a page
    * refresh keeps showing the live code instead of issuing a new one — every
@@ -335,59 +339,73 @@ export function clearPendingRecharge(): void {
 }
 
 // ---------------------------------------------------------------------------
-// Session-level capability probe (#125 R1, I-1)
+// Ordering capabilities (#244) — the fail-closed channel selector
 //
-// The browser cannot ask the server whether the unified façade is mounted
-// (there is no read-only capability endpoint), so the first unified create
-// that answers 404 records "unified unavailable" for this browsing session.
-// Until then the card renders the unified posture; after it, the card renders
-// the honest legacy posture (six direct-order tiers, no custom input) instead
-// of inviting amounts the legacy gate will reject.
+// The server reports the ordering posture explicitly via the read-only
+// session route GET /api/wallet/recharge-capabilities:
+//   unifiedAvailable = W && U, legacyAvailable = W && K
+// (W = wallet façade mounted, U = unified switch, K = legacy compat switch).
+// The browser keeps NO client-side cache of this answer — every mount
+// re-probes, and anything the probe cannot confirm (missing endpoint, 404 /
+// 5xx / timeout, malformed body) means NO order may be created and the
+// legacy POST is never attempted.
 // ---------------------------------------------------------------------------
 
-/** sessionStorage key holding the "unified façade answered 404" fact. Session
- * scoped on purpose: a deploy flipping the switch on takes effect after a new
- * session (tab open), never mid-session. */
-export const WISCHOICER_UNIFIED_UNAVAILABLE_KEY =
-  'wischoicer_wallet_unified_unavailable'
+/** Server-reported ordering capabilities (#244). */
+export interface WischoicerRechargeCapabilities {
+  unifiedAvailable: boolean
+  legacyAvailable: boolean
+}
 
-function safeSessionStorage(): Storage | null {
-  try {
-    const g = globalThis as {
-      sessionStorage?: Storage
-      window?: { sessionStorage?: Storage }
-    }
-    if (g.sessionStorage) return g.sessionStorage
-    if (g.window?.sessionStorage) return g.window.sessionStorage
-  } catch {
-    /* sessionStorage may throw in private mode / sandboxed contexts */
-  }
+/** Project the capabilities HTTP response down to the two flags. Returns null
+ * unless the endpoint answered 200 with a success envelope carrying both
+ * booleans — an unknown probe is fail-closed, never "assume unified". */
+export function toSafeRechargeCapabilities(
+  status: number,
+  payload: unknown
+): WischoicerRechargeCapabilities | null {
+  if (status !== 200) return null
+  const o = (payload ?? {}) as Record<string, unknown>
+  if (o.success !== true) return null
+  const data = (o.data ?? null) as Record<string, unknown> | null
+  if (!data) return null
+  const unified = data.unifiedAvailable
+  const legacy = data.legacyAvailable
+  if (typeof unified !== 'boolean' || typeof legacy !== 'boolean') return null
+  return { unifiedAvailable: unified, legacyAvailable: legacy }
+}
+
+/** The chain a NEW order may be placed on. */
+export type WischoicerOrderChannel = 'unified' | 'legacy'
+
+/** Fail-closed channel selection for a NEW order (#244). Unified first
+ * whenever the server says it is available; a new LEGACY order exists only in
+ * the explicit compat mode (unified off AND legacy on). Capabilities unknown
+ * or both chains off → null: no order is created, and the legacy POST is
+ * never attempted as a fallback. */
+export function resolveWischoicerOrderChannel(
+  capabilities: WischoicerRechargeCapabilities | null
+): WischoicerOrderChannel | null {
+  if (!capabilities) return null
+  if (capabilities.unifiedAvailable) return 'unified'
+  if (capabilities.legacyAvailable) return 'legacy'
   return null
 }
 
-/** Whether the unified façade is already known to be unmounted in this
- * browsing session (a previous unified create answered 404). */
-export function isWischoicerUnifiedUnavailable(): boolean {
-  const ss = safeSessionStorage()
-  if (!ss) return false
-  try {
-    return ss.getItem(WISCHOICER_UNIFIED_UNAVAILABLE_KEY) === '1'
-  } catch {
-    return false
-  }
-}
-
-/** Record that the unified façade answered 404: subsequent create attempts in
- * this session go straight to the legacy chain and the card renders the legacy
- * posture. Silent on storage failure. */
-export function markWischoicerUnifiedUnavailable(): void {
-  const ss = safeSessionStorage()
-  if (!ss) return
-  try {
-    ss.setItem(WISCHOICER_UNIFIED_UNAVAILABLE_KEY, '1')
-  } catch {
-    /* ignore quota / private mode */
-  }
+/** Whether a persisted intent's idempotency key may be reused for a create
+ * attempt on the given channel (#244). A key-only LEGACY intent is never
+ * re-POSTed — no legacy replay, and never re-routed onto the unified chain;
+ * a UNIFIED intent may re-post with the same key only on the unified chain.
+ * On the legacy compat chain an intent whose orderNo is already known may be
+ * idempotently re-fetched (the server returns the original order). */
+export function canReuseIntentKey(
+  intent: PersistedPendingRecharge,
+  amountCents: number,
+  channel: WischoicerOrderChannel
+): boolean {
+  if (intent.amountCents !== amountCents) return false
+  if (channel === 'unified') return intent.unified === true
+  return Boolean(intent.orderNo) && intent.unified !== true
 }
 
 // ---------------------------------------------------------------------------
@@ -430,32 +448,53 @@ export interface CreateIntentDecision {
   reused: boolean
 }
 
-/** Decide which clientRequestId to use for a create attempt. The same intent
- * (same amount, result unknown) MUST reuse the persisted idempotency key — that
- * is what stops a retry / page refresh from creating a duplicate order when the
- * first response was lost. A different amount (or no prior intent) starts a
- * fresh key. Pure on purpose: this decision is the thing the tests lock down. */
+/** Decide which clientRequestId to use for a create attempt on the given
+ * channel. The same intent (same amount, result unknown) MUST reuse the
+ * persisted idempotency key — that is what stops a retry / page refresh from
+ * creating a duplicate order when the first response was lost. #244: what
+ * counts as reusable depends on the channel (see `canReuseIntentKey`) — a
+ * key-only LEGACY intent is never replayed or re-routed, so it always starts
+ * a fresh key. Pure on purpose: this decision is the thing the tests lock
+ * down. */
 export function resolveCreateIntent(
   persisted: PersistedPendingRecharge | null,
-  amountCents: number
+  amountCents: number,
+  channel: WischoicerOrderChannel
 ): CreateIntentDecision {
-  if (persisted && persisted.amountCents === amountCents) {
+  if (persisted && canReuseIntentKey(persisted, amountCents, channel)) {
     return { clientRequestId: persisted.clientRequestId, reused: true }
   }
   return { clientRequestId: newClientRequestId(), reused: false }
 }
 
-export type RecoveryAction = 'none' | 'get' | 'repost'
+/** How to recover an in-flight intent on mount (#244). With the orderNo known
+ * the order is GETted on its own channel: a unified order through the unified
+ * façade, a legacy-origin order through the NEW history detail endpoint (the
+ * legacy GET no longer exists). A key-only intent (create response lost) is
+ * re-POSTed ONLY on the unified chain while the server reports unified
+ * available; a key-only LEGACY intent is never re-POSTed on any chain — it
+ * stays persisted for authorized verification and the UI shows a safe
+ * "pending verification" notice. Pure on purpose: this decision is what the
+ * tests lock down. */
+export type RecoveryAction =
+  | 'none'
+  | 'get-history'
+  | 'get-unified'
+  | 'repost-unified'
+  | 'pending-verification'
 
-/** Decide how to recover an in-flight intent on mount. With the orderNo known,
- * GET it; without it (create response was lost), re-POST idempotently with the
- * same clientRequestId to re-fetch the original order rather than abandon it. */
 export function resolveRecoveryAction(
-  persisted: PersistedPendingRecharge | null
+  persisted: PersistedPendingRecharge | null,
+  capabilities: WischoicerRechargeCapabilities | null
 ): RecoveryAction {
   if (!persisted) return 'none'
-  if (persisted.orderNo) return 'get'
-  return 'repost'
+  if (persisted.orderNo) {
+    return persisted.unified === true ? 'get-unified' : 'get-history'
+  }
+  if (persisted.unified === true && capabilities?.unifiedAvailable) {
+    return 'repost-unified'
+  }
+  return 'pending-verification'
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +608,80 @@ export const SAFE_RECHARGE_VIEW_KEYS = [
   'payAmountCents',
   'discountBasisPoints',
 ] as const
+
+// ---------------------------------------------------------------------------
+// New recharge-history endpoints (#244) — GET /api/wallet/recharge-history*
+//
+// The legacy order list/detail routes are removed by default (compat switch
+// K off), so both the history dialog and legacy-origin order recovery read
+// these. The response carries the same browser-safe whitelist as the old
+// legacy view; `codeUrl` appears in DETAIL responses only, for a still-valid
+// legacy pending order. HTTP 400 means the opaque cursor is bad / expired /
+// the scope changed; HTTP 503 means billing is temporarily unavailable —
+// never an empty "no records".
+// ---------------------------------------------------------------------------
+
+/** Discriminated outcome of a history LIST call. */
+export type WischoicerHistoryPageResult =
+  | { kind: 'page'; items: WischoicerWalletRechargeView[]; nextCursor: string }
+  | { kind: 'invalidCursor' }
+  | { kind: 'unavailable' }
+  | { kind: 'error' }
+
+/** Project a history-list HTTP response. Every item passes through the same
+ * safe view as create/get, so a leaked internal field can never reach state.
+ * A 200 envelope without usable data is an unknown shape, not an empty page. */
+export function parseWischoicerHistoryPage(
+  status: number,
+  payload: unknown
+): WischoicerHistoryPageResult {
+  if (status === 200) {
+    const o = (payload ?? {}) as Record<string, unknown>
+    const data = (o.data ?? null) as Record<string, unknown> | null
+    if (o.success === true && data) {
+      return {
+        kind: 'page',
+        items: toSafeRechargeList(data.items),
+        nextCursor: typeof data.nextCursor === 'string' ? data.nextCursor : '',
+      }
+    }
+    return { kind: 'error' }
+  }
+  // 400 INVALID_ARGUMENT: bad / expired cursor or scope changed — the caller
+  // restarts from the first page. 503 UPSTREAM_UNAVAILABLE: a safe
+  // "temporarily unavailable" state, never an empty list.
+  if (status === 400) return { kind: 'invalidCursor' }
+  if (status === 503) return { kind: 'unavailable' }
+  return { kind: 'error' }
+}
+
+/** Discriminated outcome of a history DETAIL call. */
+export type WischoicerHistoryDetailResult =
+  | { kind: 'order'; order: WischoicerWalletRechargeView }
+  | { kind: 'notFound' }
+  | { kind: 'unavailable' }
+  | { kind: 'error' }
+
+/** Project a history-detail HTTP response (#244). 404 ORDER_NOT_FOUND is
+ * definitive (absent or not yours); 503 and everything else are transient —
+ * callers must keep a recovery intent persisted instead of dropping it. */
+export function parseWischoicerHistoryDetail(
+  status: number,
+  payload: unknown
+): WischoicerHistoryDetailResult {
+  if (status === 200) {
+    const o = (payload ?? {}) as Record<string, unknown>
+    const data = o.data ?? null
+    if (o.success === true && data) {
+      const order = toSafeRechargeView(data)
+      if (order.orderNo) return { kind: 'order', order }
+    }
+    return { kind: 'error' }
+  }
+  if (status === 404) return { kind: 'notFound' }
+  if (status === 503) return { kind: 'unavailable' }
+  return { kind: 'error' }
+}
 
 // ---------------------------------------------------------------------------
 // Read-only promotion config (#98)

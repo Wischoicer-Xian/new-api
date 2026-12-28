@@ -75,11 +75,14 @@ const promotion = {
 // display contract (not the idempotency wiring covered by the hook's bun tests).
 const hookState = {
   available: true as boolean | null,
+  capabilities: null as Record<string, unknown> | null,
   order: null as Record<string, unknown> | null,
   phase: 'pending_payment',
   remainingSeconds: 600,
   expired: false,
   creating: false,
+  isUnified: false,
+  pendingVerification: false,
   error: null as string | null,
   promotion: null as Record<string, unknown> | null,
   promotionLoading: false,
@@ -104,6 +107,7 @@ beforeEach(() => {
   hookState.promotionUnavailable = false
   hookState.createOrder = vi.fn(async () => false)
   vi.spyOn(api, 'get').mockResolvedValue({
+    status: 200,
     data: { success: true, data: { items: [], nextCursor: '' } },
   } as never)
 })
@@ -227,6 +231,7 @@ it('shows credited balance and discounted payment in the QR dialog', () => {
 // 也不把二维码过期时间冒充创建时间；记录不标来源、不带内部字段。
 it('shows real creation time for mixed workbench/API history, never a source or a cross-product QR', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
+    status: 200,
     data: {
       success: true,
       data: {
@@ -314,6 +319,7 @@ it('shows real creation time for mixed workbench/API history, never a source or 
 
 it('falls back to an honestly labelled validity window only when the façade has no createTime', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
+    status: 200,
     data: {
       success: true,
       data: {
@@ -332,6 +338,7 @@ it('falls back to an honestly labelled validity window only when the façade has
 
 it('shows the actual payment line only for discounted history orders and never a recharge source', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
+    status: 200,
     data: {
       success: true,
       data: {
@@ -373,6 +380,7 @@ it('appends a mixed cursor page without duplicates or internal fields', async ()
     const cursor = new URL(url, 'http://localhost').searchParams.get('cursor')
     if (cursor === 'C1') {
       return Promise.resolve({
+        status: 200,
         data: {
           success: true,
           data: {
@@ -385,6 +393,7 @@ it('appends a mixed cursor page without duplicates or internal fields', async ()
       } as never)
     }
     return Promise.resolve({
+      status: 200,
       data: {
         success: true,
         data: {

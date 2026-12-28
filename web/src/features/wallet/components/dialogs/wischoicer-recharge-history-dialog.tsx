@@ -33,12 +33,12 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatTimestampToDate } from '@/lib/format'
 
-import { listWischoicerRecharges } from '../../api'
+import { listWischoicerRechargeHistory } from '../../api'
 import {
   authoritativePayAmountCents,
   formatCentsAsYuan,
   getWischoicerRechargePhase,
-  toSafeRechargeList,
+  parseWischoicerHistoryPage,
   type WischoicerWalletRechargeView,
 } from '../../lib/wischoicer-recharge'
 import { getWischoicerPhaseStatus } from '../../lib/wischoicer-recharge-ui'
@@ -67,14 +67,25 @@ export function WischoicerRechargeHistoryDialog(
     setLoading(true)
     setError(null)
     try {
-      const res = await listWischoicerRecharges({ limit: PAGE_SIZE })
-      if (res?.success && res.data) {
-        // Project every item through the safe view before it hits state, so the
-        // list path gets the same no-leak guarantee as create/get.
-        setItems(toSafeRechargeList(res.data.items ?? []))
-        setNextCursor(res.data.nextCursor)
+      // #244: the read-only history endpoint replaced the legacy order list.
+      // Only cursor + limit are ever sent; the server scopes by session.
+      const res = await listWischoicerRechargeHistory({ limit: PAGE_SIZE })
+      const page = parseWischoicerHistoryPage(res.status, res.body)
+      if (page.kind === 'page') {
+        setItems(page.items)
+        setNextCursor(page.nextCursor)
+      } else if (page.kind === 'unavailable') {
+        // 503 UPSTREAM_UNAVAILABLE: billing is temporarily unreachable — this
+        // must NOT render as an empty "no records" list.
+        setError(
+          t(
+            'Recharge history is temporarily unavailable, please try again later'
+          )
+        )
+        setItems([])
+        setNextCursor(undefined)
       } else {
-        setError(res?.message || t('Failed to load history'))
+        setError(t('Failed to load history'))
         setItems([])
         setNextCursor(undefined)
       }
@@ -95,21 +106,29 @@ export function WischoicerRechargeHistoryDialog(
     if (!nextCursor || loadingMore) return
     setLoadingMore(true)
     try {
-      const res = await listWischoicerRecharges({
+      const res = await listWischoicerRechargeHistory({
         cursor: nextCursor,
         limit: PAGE_SIZE,
       })
-      if (res?.success && res.data) {
-        const data = res.data
-        setItems((prev) => [...prev, ...toSafeRechargeList(data.items ?? [])])
-        setNextCursor(data.nextCursor)
+      const page = parseWischoicerHistoryPage(res.status, res.body)
+      if (page.kind === 'page') {
+        setItems((prev) => [...prev, ...page.items])
+        setNextCursor(page.nextCursor)
+      } else if (page.kind === 'invalidCursor') {
+        // #244: the opaque cursor expired or the listing scope changed — the
+        // server says to restart from the first page, not to show a broken
+        // tail. Reload the whole list.
+        setNextCursor(undefined)
+        await loadFirst()
       }
+      // 'unavailable' / 'error': a transient failure keeps the existing items
+      // instead of clearing the list.
     } catch {
       // keep existing items; a transient failure does not clear the list
     } finally {
       setLoadingMore(false)
     }
-  }, [nextCursor, loadingMore])
+  }, [nextCursor, loadingMore, loadFirst])
 
   const renderContent = (): ReactNode => {
     if (loading) {
