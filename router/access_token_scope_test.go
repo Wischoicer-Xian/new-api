@@ -389,6 +389,7 @@ func TestTokenQuotaPrimitivesRequireMatchingScopeOnRealAuthChain(t *testing.T) {
 	assert.Contains(t, string(params), `"period":"2026-W51"`)
 	assert.Contains(t, string(params), `"idempotency_key":"route:DEC-1"`)
 	assert.NotContains(t, string(params), "quota-route-key")
+}
 
 func TestDashboardPOSTAliases(t *testing.T) {
 	engine := newAccessTokenScopeTestEngine(t)
