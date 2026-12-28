@@ -27,7 +27,7 @@ func SetApiRouter(router *gin.Engine) {
 	fees := ssoRouter.Group("/internal/wischoicer/fees/:id", middleware.NoStore(), middleware.WischoicerFeeReadAuth(), controller.ManagedFeeOwner)
 	fees.GET("/balance", controller.ManagedBalance)
 	fees.GET("/summary", controller.GetFeatureUsageSummary)
-	fees.GET("/tasks", controller.GetFeatureUsageTasks)
+	fees.GET("/tasks", controller.GetManagedFeatureUsageTasks)
 	fees.GET("/details", controller.GetManagedFeatureUsageDetails)
 	fees.GET("/analytics", controller.GetFeatureUsageAnalytics)
 	if common.WischoicerSubscriptionGrantEnabled {
