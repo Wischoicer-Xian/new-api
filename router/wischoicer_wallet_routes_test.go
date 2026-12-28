@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -268,5 +269,51 @@ func TestWalletRechargeRoute_PostureTruthTable(t *testing.T) {
 				assert.Equal(t, wallet && legacy, posture.LegacyAvailable, "%s: capabilities.legacyAvailable", name)
 			}
 		}
+	}
+}
+
+// TestWalletRouteMiss_AnswersGenericNotFoundEnvelope 钉住浏览器区分「路由未挂载」与
+// 「权威不存在」所依赖的线上形状（#244 评审 R2）。生产引擎上 /api 前缀的路由 miss 由
+// SetWebRouter 的 NoRoute → controller.RelayNotFound 回答：OpenAI 风格的
+// {error:{message,type,param,code}}，顶层只有 error 一个键——既没有旧包络的 success，
+// 也没有统一扁平包络的顶层 code。钱包 handler 的权威不存在是 {success:false,message}
+// （历史详情）或 {code:"NOT_FOUND",message}（统一详情）。浏览器只把这两种判为权威终态，
+// 其余 404 一律按「服务不可用」保留恢复意图：任何一个钱包路由被撤下时，回答都不得
+// 撞上权威形状，否则停单/故障期间存量意图会被当成「订单不存在」丢弃。
+func TestWalletRouteMiss_AnswersGenericNotFoundEnvelope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origWallet, origUnified := common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled
+	origLegacy := common.WischoicerLegacyOrderRoutesEnabled
+	t.Cleanup(func() {
+		common.WischoicerWalletRechargeEnabled = origWallet
+		common.WischoicerUnifiedRechargeEnabled = origUnified
+		common.WischoicerLegacyOrderRoutesEnabled = origLegacy
+	})
+	common.WischoicerWalletRechargeEnabled = false
+	common.WischoicerUnifiedRechargeEnabled = false
+	common.WischoicerLegacyOrderRoutesEnabled = false
+
+	// 生产形态：API 路由与 web fallback（NoRoute）挂在同一个引擎上。
+	engine := gin.New()
+	SetApiRouter(engine)
+	SetWebRouter(engine, WebAssets{IndexPage: []byte("dashboard")}, func(c *gin.Context) { c.Next() })
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/wallet/unified-recharges/2A7B9C00000000000000"},
+		{http.MethodGet, "/api/wallet/recharge-history/2A7B9C00000000000000"},
+		{http.MethodGet, "/api/wallet/recharges/2A7B9C00000000000000"},
+		{http.MethodPost, "/api/wallet/recharges"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"amountCents":23000}`)))
+			require.Equal(t, http.StatusNotFound, rec.Code, "a withdrawn wallet route is a route miss")
+			var body map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), "the route miss answers JSON")
+			assert.Len(t, body, 1)
+			assert.Contains(t, body, "error")
+			assert.NotContains(t, body, "success", "a route miss never carries the legacy handler envelope")
+			assert.NotContains(t, body, "code", "a route miss never carries the unified flat NOT_FOUND code")
+		})
 	}
 }
