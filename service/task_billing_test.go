@@ -390,11 +390,15 @@ func TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution(t *testing.T) {
 	require.NoError(t, model.DB.AutoMigrate(&model.WischoicerIdentity{}))
 	t.Cleanup(func() { model.DB.Where("1 = 1").Delete(&model.WischoicerIdentity{}) })
 	const ownerID = 7151
+	const wsOwnerID = 7152
 	require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
 		CloudID: "abdef12345678951", UserID: ownerID, TokenID: 8151,
 	}).Error)
+	require.NoError(t, model.DB.Create(&model.WischoicerIdentity{
+		CloudID: "p:ws:abdef12345678952", UserID: wsOwnerID, TokenID: 8152,
+	}).Error)
 
-	submit := func(enterpriseID, appUserID string) *model.Task {
+	submit := func(payingOwnerID, keyTokenID int, enterpriseID, appUserID string) *model.Task {
 		gin.SetMode(gin.TestMode)
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
@@ -405,25 +409,37 @@ func TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution(t *testing.T) {
 		if enterpriseID != "" {
 			c.Request.Header.Set(common.HeaderWischoicerAccountID, enterpriseID)
 		}
-		c.Set("id", ownerID)
-		c.Set("token_id", 8151)
-		task := &model.Task{TaskID: "task_attr_1", UserId: ownerID}
+		c.Set("id", payingOwnerID)
+		c.Set("token_id", keyTokenID)
+		task := &model.Task{TaskID: "task_attr_1", UserId: payingOwnerID}
 		SnapshotTaskAttribution(task, c)
 		return task
 	}
 
-	member := submit("", "abdef1234567member")
+	member := submit(ownerID, 8151, "", "abdef1234567member")
 	assert.Nil(t, member.PrivateData.Wischoicer, "a member's login id must not be frozen as the enterprise id")
 
-	primary := submit("", "abdef12345678951")
+	primary := submit(ownerID, 8151, "", "abdef12345678951")
 	require.NotNil(t, primary.PrivateData.Wischoicer)
 	assert.Equal(t, "abdef12345678951", primary.PrivateData.Wischoicer.AccountID)
 	assert.Equal(t, "abdef12345678951", primary.PrivateData.Wischoicer.AppUserID)
+	assert.Equal(t, "", primary.PrivateData.Wischoicer.ProductCode)
 
-	split := submit("ent-0000000000000051", "member-000000000051")
+	split := submit(ownerID, 8151, "ent-0000000000000051", "member-000000000051")
 	require.NotNil(t, split.PrivateData.Wischoicer)
 	assert.Equal(t, "ent-0000000000000051", split.PrivateData.Wischoicer.AccountID)
 	assert.Equal(t, "member-000000000051", split.PrivateData.Wischoicer.AppUserID)
+
+	// WIS-1080：个人 ws 复合键在托管令牌一致时冻结登记的个人 16hex 与服务端派生的
+	// product_code；同属主换一把普通 Key（令牌不一致）不冻结。
+	ws := submit(wsOwnerID, 8152, "", "abdef123-4567-8952-0000-000000000000")
+	require.NotNil(t, ws.PrivateData.Wischoicer)
+	assert.Equal(t, "abdef12345678952", ws.PrivateData.Wischoicer.AccountID)
+	assert.Equal(t, "ws", ws.PrivateData.Wischoicer.ProductCode)
+	assert.Equal(t, "abdef123-4567-8952-0000-000000000000", ws.PrivateData.Wischoicer.AppUserID)
+
+	wrongToken := submit(wsOwnerID, 8153, "", "abdef12345678952")
+	assert.Nil(t, wrongToken.PrivateData.Wischoicer, "another token of the same owner gains no attribution")
 
 	// settle/refund reuse the submit-time snapshot even after the owner mapping
 	// is revoked: no re-validation happens on the settlement path.
@@ -433,6 +449,15 @@ func TestSnapshotTaskAttributionFreezesOnlyConfirmedAttribution(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "abdef12345678951", w["account_id"])
 	assert.Equal(t, "abdef12345678951", w["app_user_id"])
+	_, hasProduct := w["product_code"]
+	assert.False(t, hasProduct, "enterprise attribution omits product_code")
+
+	require.NoError(t, model.DB.Model(&model.WischoicerIdentity{}).Where("user_id = ?", wsOwnerID).Update("revoked_at", 1).Error)
+	wsOther := taskBillingOther(ws).Snapshot()
+	wsW, wsOK := wsOther["wischoicer"].(map[string]any)
+	require.True(t, wsOK)
+	assert.Equal(t, "abdef12345678952", wsW["account_id"])
+	assert.Equal(t, "ws", wsW["product_code"])
 }
 
 // TestAsyncSubmitResolvesAttributionOnce pins the whole submit chain

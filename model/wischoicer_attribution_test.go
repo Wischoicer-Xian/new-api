@@ -143,7 +143,10 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 		revoked   bool
 		blankEnt  bool // enterprise header present but whitespace-only
 		appUserID string
+		tokenID   int    // managed token registered on the row; 0 = ownerID+1000
+		keyToken  int    // token_id left by TokenAuth; 0 = ownerID+1000, negative = absent
 		want      string // expected effective_account_id; empty = rejected
+		wantProd  string // expected product_code; empty = omitted
 		reason    string
 	}{
 		{
@@ -184,6 +187,72 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 			name: "blank enterprise header counts as missing", ownerID: 7107,
 			appUserID: "abdef12345678907", blankEnt: true, reason: "managed_identity_missing",
 		},
+		// WIS-1080：个人 ws 产品复合键分支。
+		{
+			name: "ws product key confirms operator on its managed token", ownerID: 7201,
+			cloudID: "p:ws:abdef12345678901", appUserID: "abdef12345678901",
+			want: "abdef12345678901", wantProd: "ws",
+		},
+		{
+			name: "padded uuid operator confirms ws key", ownerID: 7202,
+			cloudID: "p:ws:abdef12345678902", appUserID: "abdef123-4567-8902-0000-000000000000",
+			want: "abdef12345678902", wantProd: "ws",
+		},
+		{
+			name: "uppercase operator normalizes onto the ws mapping", ownerID: 7203,
+			cloudID: "p:ws:abcdef123456789a", appUserID: "ABCDEF123456789A",
+			want: "abcdef123456789a", wantProd: "ws",
+		},
+		{
+			// 同属主换一把普通 Key：令牌与托管映射不一致，不给归因资格。
+			name: "ws key rejects another token of the same owner", ownerID: 7204,
+			cloudID: "p:ws:abdef12345678904", appUserID: "abdef12345678904", keyToken: 8205,
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			name: "ws key without token in context is rejected", ownerID: 7205,
+			cloudID: "p:ws:abdef12345678905", appUserID: "abdef12345678905", keyToken: -1,
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			name: "other product keys stay closed", ownerID: 7206,
+			cloudID: "p:shop:abdef12345678906", appUserID: "abdef12345678906",
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			// u: 是钱包自然人键型：人再对也不开放消费归因。
+			name: "u: person key stays closed", ownerID: 7207,
+			cloudID: "u:abdef12345678907", appUserID: "abdef12345678907",
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			name: "e: enterprise key stays closed", ownerID: 7208,
+			cloudID: "e:abdef12345678908", appUserID: "abdef12345678908",
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			// 操作人发整串复合键：绝不退回整串比较。
+			name: "composite string as operator never folds", ownerID: 7209,
+			cloudID: "p:ws:abdef12345678909", appUserID: "p:ws:abdef12345678909",
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			// 手工脏行：第三段不是 16hex，fail-closed。
+			name: "malformed product key stays closed", ownerID: 7210,
+			cloudID: "p:ws:zzzz", appUserID: "p:ws:zzzz",
+			reason: "owner_cloud_id_mismatch",
+		},
+		{
+			// 历史大写裸键脏行：保留既有忽略大小写本人匹配，写登记值。
+			name: "uppercase legacy cloud id still confirms verbatim", ownerID: 7211,
+			cloudID: "ABCDEF123456789B", appUserID: "abcdef123456789b",
+			want: "ABCDEF123456789B",
+		},
+		{
+			name: "revoked ws mapping is rejected", ownerID: 7212,
+			cloudID: "p:ws:abdef12345678912", appUserID: "abdef12345678912", revoked: true,
+			reason: "managed_identity_revoked",
+		},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -192,8 +261,12 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 				if tc.revoked {
 					revokedAt = 1
 				}
+				rowToken := tc.ownerID + 1000
+				if tc.tokenID != 0 {
+					rowToken = tc.tokenID
+				}
 				require.NoError(t, DB.Create(&WischoicerIdentity{
-					CloudID: tc.cloudID, UserID: tc.ownerID, TokenID: tc.ownerID + 1000, RevokedAt: revokedAt,
+					CloudID: tc.cloudID, UserID: tc.ownerID, TokenID: rowToken, RevokedAt: revokedAt,
 				}).Error)
 			}
 			h := attributionHeaders("", tc.appUserID)
@@ -201,12 +274,20 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 				h[common.HeaderWischoicerAccountID] = "   "
 			}
 			requestID := fmt.Sprintf("req-matrix-%d", i)
-			tokenID := 0
+			contextToken := 0
 			if tc.ownerID > 0 {
-				tokenID = tc.ownerID + 1000
+				contextToken = tc.ownerID + 1000
 			}
 			out := captureWarnLines(t)
 			c := newAttributionContext(t, tc.ownerID, requestID, h)
+			if tc.keyToken != 0 {
+				if tc.keyToken < 0 {
+					contextToken = 0 // 上下文缺 token_id 时 c.GetInt 读到 0
+				} else {
+					contextToken = tc.keyToken
+				}
+				c.Set("token_id", contextToken)
+			}
 
 			a := ResolveWischoicerAttribution(c)
 			if tc.want == "" {
@@ -214,7 +295,7 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 				line := out.String()
 				assert.Contains(t, line, "wischoicer attribution rejected")
 				assert.Contains(t, line, "reason="+tc.reason)
-				assert.Contains(t, line, fmt.Sprintf("token_id=%d", tokenID))
+				assert.Contains(t, line, fmt.Sprintf("token_id=%d", contextToken))
 				assert.Contains(t, line, "request_id="+requestID)
 				assert.NotContains(t, line, tc.appUserID, "identity strings stay out of the log")
 				return
@@ -222,6 +303,7 @@ func runWischoicerAttributionOwnerMatrix(t *testing.T) {
 			require.NotNil(t, a)
 			assert.Equal(t, tc.want, a.AccountID, "effective_account_id is the confirmed primary account")
 			assert.Equal(t, tc.appUserID, a.AppUserID, "the operator is kept verbatim")
+			assert.Equal(t, tc.wantProd, a.ProductCode, "product_code is derived from the confirmed mapping only")
 			assert.True(t, a.IsAttributed())
 			assert.Empty(t, out.String(), "a confirmed primary account does not warn")
 		})
@@ -281,16 +363,20 @@ func TestResolveWischoicerAttribution_OwnerLookupErrorIsUnconfirmed(t *testing.T
 func TestRecordConsumeLog_AttributionFollowsOwnerConfirmation(t *testing.T) {
 	useWischoicerAttributionIdentityTable(t)
 	require.NoError(t, DB.Create(&WischoicerIdentity{CloudID: "abdef12345678941", UserID: 7141, TokenID: 8141}).Error)
+	require.NoError(t, DB.Create(&WischoicerIdentity{CloudID: "p:ws:abdef12345678942", UserID: 7142, TokenID: 8142}).Error)
 	cases := []struct {
 		name        string
 		userID      int
 		enterprise  string
 		appUserID   string
 		wantAccount string
+		wantProduct string
 	}{
-		{"enterprise header and operator differ", 7140, "ent-0000000000000041", "member-000000000041", "ent-0000000000000041"},
-		{"primary account without enterprise header", 7141, "", "abdef12345678941", "abdef12345678941"},
-		{"member without enterprise header is dropped", 7141, "", "abdef1234567member", ""},
+		{"enterprise header and operator differ", 7140, "ent-0000000000000041", "member-000000000041", "ent-0000000000000041", ""},
+		{"primary account without enterprise header", 7141, "", "abdef12345678941", "abdef12345678941", ""},
+		{"member without enterprise header is dropped", 7141, "", "abdef1234567member", "", ""},
+		{"ws product mapping without enterprise header", 7142, "", "abdef12345678942", "abdef12345678942", "ws"},
+		{"ws key with foreign operator is dropped", 7142, "", "abdef1234567member", "", ""},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,6 +390,8 @@ func TestRecordConsumeLog_AttributionFollowsOwnerConfirmation(t *testing.T) {
 
 			var log Log
 			require.NoError(t, LOG_DB.First(&log, "request_id = ?", requestID).Error, "the consume log is still written")
+			assert.EqualValues(t, 20, log.Quota, "attribution never changes the charge")
+			assert.EqualValues(t, tc.userID, log.UserId, "attribution never changes the paying user")
 			other, err := common.StrToMap(log.Other)
 			require.NoError(t, err)
 			w, ok := other["wischoicer"].(map[string]any)
@@ -314,6 +402,12 @@ func TestRecordConsumeLog_AttributionFollowsOwnerConfirmation(t *testing.T) {
 			require.True(t, ok, "an allowed attribution must be persisted")
 			assert.Equal(t, tc.wantAccount, w["account_id"])
 			assert.Equal(t, tc.appUserID, w["app_user_id"])
+			if tc.wantProduct == "" {
+				_, hasProduct := w["product_code"]
+				assert.False(t, hasProduct, "enterprise attribution omits product_code for schema v1 compatibility")
+			} else {
+				assert.Equal(t, tc.wantProduct, w["product_code"])
+			}
 		})
 	}
 }
