@@ -428,7 +428,7 @@ func TestUnifiedBillingClient_GetOrder_ParsesCanonicalDetail(t *testing.T) {
 		seenToken = r.Header.Get(billingInternalTokenHeader)
 		seenPath, seenMethod = r.URL.Path, r.Method
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000","orderType":"QUOTA_TOPUP","productId":"token","sourceOrderId":"crid-1","ownerType":"USER","ownerId":"7777777777777777","operatorUserId":"7777777777777777","amountCents":23000,"payAmountCents":23000,"currency":"CNY","creditAmount":11500,"aggregateStatus":"PENDING_PAY","createdAt":"2026-12-23T04:30:00Z","paidTime":"","source":"pay_orders","skuId":"sku-quota-topup","quantity":230,"expireTime":"2026-12-23T05:00:00Z","attemptSeq":1,"attemptCount":1,"pricing":{"priceVersionId":"v1"}}`))
+		_, _ = w.Write([]byte(`{"orderNo":"2A7B9C00000000000000","orderType":"QUOTA_TOPUP","productId":"token","sourceOrderId":"crid-1","ownerType":"USER","ownerId":"7777777777777777","operatorUserId":"7777777777777777","amountCents":23000,"payAmountCents":23000,"currency":"CNY","creditAmount":11500,"aggregateStatus":"PENDING_PAY","createdAt":"2026-12-23T04:30:00Z","paidTime":"","source":"PAY_ORDER","skuId":"sku-quota-topup","quantity":230,"expireTime":"2026-12-23T05:00:00Z","attemptSeq":1,"attemptCount":1,"pricing":{"priceVersionId":"v1"}}`))
 	}))
 	defer srv.Close()
 
@@ -439,6 +439,11 @@ func TestUnifiedBillingClient_GetOrder_ParsesCanonicalDetail(t *testing.T) {
 	assert.Equal(t, "2A7B9C00000000000000", detail.OrderNo)
 	assert.Equal(t, "7777777777777777", detail.OwnerID, "ownerId is required for the façade ownership check")
 	assert.Equal(t, "USER", detail.OwnerType)
+	// GH#244 / WIS-1081：订单形态三字段是换码闸的契约输入（billing wire 值逐字）。
+	assert.Equal(t, BillingUnifiedOrderTypeQuotaTopup, detail.OrderType)
+	assert.Equal(t, BillingUnifiedWalletProductID, detail.ProductID)
+	assert.Equal(t, BillingUnifiedOrderSourcePayOrder, detail.Source)
+	assert.True(t, detail.IsWalletQuotaTopupOrder())
 	assert.Equal(t, "CNY", detail.Currency)
 	assert.Equal(t, uint64(23000), detail.AmountCents)
 	assert.Equal(t, uint64(23000), detail.PayAmountCents)
@@ -450,6 +455,42 @@ func TestUnifiedBillingClient_GetOrder_ParsesCanonicalDetail(t *testing.T) {
 	assert.Equal(t, "token-A-secret", seenToken)
 	assert.Equal(t, billingUnifiedOrderDetailPath+"2A7B9C00000000000000", seenPath)
 	assert.Equal(t, http.MethodGet, seenMethod)
+}
+
+// IsWalletQuotaTopupOrder 是换码闸的订单形态判定（GH#244 / WIS-1081）：只有
+// QUOTA_TOPUP + token + PAY_ORDER 三者齐备才为 true。同产品下别的单（MEMBERSHIP、
+// PRODUCT_MEMBERSHIP）、非 PAY_ORDER 来源的旧钱包原单、他产品单、任一契约字段缺失
+// 一律 false——缺字段不猜测。
+func TestUnifiedOrderDetail_IsWalletQuotaTopupOrder(t *testing.T) {
+	canonical := func() BillingUnifiedOrderDetail {
+		return BillingUnifiedOrderDetail{
+			OrderType: "QUOTA_TOPUP",
+			ProductID: "token",
+			Source:    "PAY_ORDER",
+		}
+	}
+	exact := canonical()
+	assert.True(t, exact.IsWalletQuotaTopupOrder(), "the exact form this façade creates")
+	var missing *BillingUnifiedOrderDetail
+	assert.False(t, missing.IsWalletQuotaTopupOrder(), "a nil detail is never a recharge order")
+
+	for name, mutate := range map[string]func(*BillingUnifiedOrderDetail){
+		"membership":            func(d *BillingUnifiedOrderDetail) { d.OrderType = "MEMBERSHIP" },
+		"product membership":    func(d *BillingUnifiedOrderDetail) { d.OrderType = "PRODUCT_MEMBERSHIP" },
+		"entitlement pack":      func(d *BillingUnifiedOrderDetail) { d.OrderType = "ENTITLEMENT_PACK" },
+		"case drift":            func(d *BillingUnifiedOrderDetail) { d.OrderType = "quota_topup" },
+		"legacy recharge order": func(d *BillingUnifiedOrderDetail) { d.Source = "LEGACY_RECHARGE" },
+		"table-name source":     func(d *BillingUnifiedOrderDetail) { d.Source = "pay_orders" },
+		"other product":         func(d *BillingUnifiedOrderDetail) { d.ProductID = "entws" },
+		"other product (ws)":    func(d *BillingUnifiedOrderDetail) { d.ProductID = "ws" },
+		"orderType missing":     func(d *BillingUnifiedOrderDetail) { d.OrderType = "" },
+		"productId missing":     func(d *BillingUnifiedOrderDetail) { d.ProductID = "" },
+		"source missing":        func(d *BillingUnifiedOrderDetail) { d.Source = "" },
+	} {
+		detail := canonical()
+		mutate(&detail)
+		assert.False(t, detail.IsWalletQuotaTopupOrder(), name)
+	}
 }
 
 // billing 404 ORDER_NOT_FOUND：4xx 业务终态，透传不重试。

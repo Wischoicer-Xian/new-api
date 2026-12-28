@@ -1838,9 +1838,16 @@ func callUnifiedAttempt(t *testing.T, userID int, orderNo string) *httptest.Resp
 
 // testUnifiedOrderDetail 的 AggregateStatus 用非首枚举值（#125 R1 G11：与常量
 // 相同的夹具值会让「投影写死 PENDING_PAY」的变异存活）。
+//
+// GH#244 / WIS-1081：夹具带齐 billing canonical detail 的订单形态三字段
+// （wire 值逐字：QUOTA_TOPUP / token / PAY_ORDER）——缺了它们，取码闸会把每一张
+// 单都当「非充值单」拒掉，其余用例全数假红。
 func testUnifiedOrderDetail(ownerID string) *service.BillingUnifiedOrderDetail {
 	return &service.BillingUnifiedOrderDetail{
 		OrderNo:         "2A7B9C00000000000000",
+		OrderType:       service.BillingUnifiedOrderTypeQuotaTopup,
+		ProductID:       service.BillingUnifiedWalletProductID,
+		Source:          service.BillingUnifiedOrderSourcePayOrder,
 		OwnerID:         ownerID,
 		OwnerType:       "USER",
 		Currency:        "CNY",
@@ -2092,6 +2099,55 @@ func TestWalletUnifiedGetAndAttempt_NonUserOwnerIs404(t *testing.T) {
 		require.Equal(t, 404, wAttempt.Code, name)
 		assert.Equal(t, 0, mock.attemptCalls, name+" must never reach the switch")
 	}
+}
+
+// GH#244 / WIS-1081 评审（RFC v2 §1「读权限不授予换码权；原统一换码另验 PAY_ORDER、
+// token 充值及本人自然人 USER 归属」）：自然人对上只证明「这张单属于本人」。同产品下
+// 本人的非充值单（MEMBERSHIP / PRODUCT_MEMBERSHIP）、非 PAY_ORDER 来源的旧钱包原单、
+// 他产品单，以及契约字段缺失（billing 漂移），查单与取码一律同形 404 且换码入口零调用；
+// 应答不泄露这张单的任何形态信息。
+func TestWalletUnifiedGetAndAttempt_OwnNonQuotaTopupOrderNeverSwitches(t *testing.T) {
+	enableUnifiedRecharge(t, "sku-quota-topup")
+	for name, mutate := range map[string]func(*service.BillingUnifiedOrderDetail){
+		"own MEMBERSHIP order":                  func(d *service.BillingUnifiedOrderDetail) { d.OrderType = "MEMBERSHIP" },
+		"own PRODUCT_MEMBERSHIP order":          func(d *service.BillingUnifiedOrderDetail) { d.OrderType = "PRODUCT_MEMBERSHIP" },
+		"own ENTITLEMENT_PACK order":            func(d *service.BillingUnifiedOrderDetail) { d.OrderType = "ENTITLEMENT_PACK" },
+		"legacy recharge order (not PAY_ORDER)": func(d *service.BillingUnifiedOrderDetail) { d.Source = "LEGACY_RECHARGE" },
+		"other product":                         func(d *service.BillingUnifiedOrderDetail) { d.ProductID = "entws" },
+		"contract drift: orderType missing":     func(d *service.BillingUnifiedOrderDetail) { d.OrderType = "" },
+		"contract drift: productId missing":     func(d *service.BillingUnifiedOrderDetail) { d.ProductID = "" },
+		"contract drift: source missing":        func(d *service.BillingUnifiedOrderDetail) { d.Source = "" },
+	} {
+		detail := testUnifiedOrderDetail(testUnifiedNaturalPersonID)
+		mutate(detail)
+		mock := &mockUnifiedBillingClient{detail: detail}
+		injectMockUnifiedBillingClient(t, mock)
+
+		wGet := callUnifiedGet(t, 42, "2A7B9C00000000000000")
+		require.Equal(t, 404, wGet.Code, name+", body: "+wGet.Body.String())
+		assert.Contains(t, wGet.Body.String(), `"code":"NOT_FOUND"`, name)
+		assert.NotContains(t, wGet.Body.String(), "aggregateStatus", name+": no order data may leak")
+
+		wAttempt := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
+		require.Equal(t, 404, wAttempt.Code, name)
+		assert.Equal(t, 0, mock.attemptCalls, name+" must never reach the switch")
+	}
+
+	// 对照组：恰为本 façade 所建充值单形态的本人单，查单与取码照常放行。
+	mock := &mockUnifiedBillingClient{
+		detail: testUnifiedOrderDetail(testUnifiedNaturalPersonID),
+		attempt: &service.BillingUnifiedPaymentAttempt{
+			OrderNo:        "2A7B9C00000000000000",
+			AttemptSeq:     1,
+			CodeURL:        "weixin://wxpay/bizpayurl?pr=quota",
+			PayAmountCents: 23000,
+			ExpireTime:     "2026-12-23T05:00:00Z",
+		},
+	}
+	injectMockUnifiedBillingClient(t, mock)
+	require.Equal(t, 200, callUnifiedGet(t, 42, "2A7B9C00000000000000").Code)
+	require.Equal(t, 201, callUnifiedAttempt(t, 42, "2A7B9C00000000000000").Code)
+	assert.Equal(t, 1, mock.attemptCalls)
 }
 
 // 未登录（UserAuth 缺失 / userID<=0）：查单与取码 handler 各自的纵深守卫 401，

@@ -890,13 +890,24 @@ func fetchUnifiedOrderForUser(c *gin.Context, userID int, orderNo string) (*serv
 		walletUnifiedRespondBillingError(c, err)
 		return nil, true
 	}
-	// 归属不匹配：与「订单不存在」同形回应（防枚举，§I Q16），服务端留审计。
+	// 归属或订单形态任一不符：与「订单不存在」同形回应（防枚举，§I Q16），服务端
+	// 按原因留审计。
 	// #125 R1（m5 纵深防御）：本钱包 façade 只创建 owner.type=USER 的单（建单
 	// 恒 USER，#123 复审 R3），非 USER 形态在这里出现只可能是配置错配——同样
 	// 按不存在回应，绝不为它开任何查单/取码口子。
-	if detail.OwnerType != "USER" || detail.OwnerID != naturalPersonID {
-		common.SysError("wischoicer wallet unified order owner mismatch: user=" + strconv.Itoa(userID) +
-			" orderNo=" + detail.OrderNo)
+	// GH#244 / WIS-1081 评审（RFC v2 §1「读权限不授予换码权；原统一换码另验
+	// PAY_ORDER、token 充值及本人自然人 USER 归属」）：自然人对上只证明「这张单
+	// 属于本人」。内部链按 Token 绑定的产品域查询，产品域 ≠ 充值类型——同产品下
+	// 本人的 MEMBERSHIP 等非充值单、非 PAY_ORDER 来源的旧钱包原单、他产品单都可能
+	// 在这里被读到，一律不得经本 façade 查单投影或取码/换码。契约字段缺失
+	// （billing 漂移）同样按不符处理，不猜测。
+	ownerMismatch := detail.OwnerType != "USER" || detail.OwnerID != naturalPersonID
+	formMismatch := !detail.IsWalletQuotaTopupOrder()
+	if ownerMismatch || formMismatch {
+		common.SysError("wischoicer wallet unified order refused: user=" + strconv.Itoa(userID) +
+			" orderNo=" + detail.OrderNo +
+			" reasonOwner=" + strconv.FormatBool(ownerMismatch) +
+			" reasonOrderForm=" + strconv.FormatBool(formMismatch))
 		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "订单不存在")
 		return nil, true
 	}

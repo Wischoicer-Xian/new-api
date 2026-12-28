@@ -84,8 +84,16 @@ type BillingUnifiedOrder struct {
 // 服务端用于归属校验（ownerId == 当前用户自然人 ID，不匹配按 404 防枚举），
 // 绝不进入浏览器投影；creditAmount/baseQuotaTotal 等记账字段刻意不进 DTO，
 // billing 误返即被丢弃。
+//
+// OrderType / ProductID / Source 是换码闸的契约字段（GH#244 / WIS-1081 评审）：
+// 读权限不授予换码权——Token 绑定的是产品域（productId），产品域查询不等于充值
+// 类型过滤，所以 controller 在取码/换码前逐项核对「本 façade 所建单的形态」。
+// 三者缺失（billing 契约漂移）时按不符处理（fail-closed），不猜测。
 type BillingUnifiedOrderDetail struct {
 	OrderNo         string `json:"orderNo"`
+	OrderType       string `json:"orderType"`
+	ProductID       string `json:"productId"`
+	Source          string `json:"source"`
 	OwnerID         string `json:"ownerId"`
 	OwnerType       string `json:"ownerType"`
 	Currency        string `json:"currency"`
@@ -95,6 +103,24 @@ type BillingUnifiedOrderDetail struct {
 	ExpireTime      string `json:"expireTime,omitempty"`
 	CreatedAt       string `json:"createdAt"`
 	PaidTime        string `json:"paidTime,omitempty"`
+}
+
+// 钱包 façade 建单的唯一订单形态（billing #119/#123：QUOTA_TOPUP 业务单、
+// productId=token、pay_orders 来源）。与 billing model.OrderTypeQuotaTopup /
+// CanonicalSourcePayOrder 逐字相同；取码前按此核对，任一不符一律 404。
+const (
+	BillingUnifiedOrderTypeQuotaTopup = "QUOTA_TOPUP"
+	BillingUnifiedOrderSourcePayOrder = "PAY_ORDER"
+	BillingUnifiedWalletProductID     = "token"
+)
+
+// IsWalletQuotaTopupOrder 报告一张单是否恰为本 façade 所建的充值单形态：
+// QUOTA_TOPUP、token 产品、PAY_ORDER 来源。空字段一律 false。
+func (d *BillingUnifiedOrderDetail) IsWalletQuotaTopupOrder() bool {
+	return d != nil &&
+		d.OrderType == BillingUnifiedOrderTypeQuotaTopup &&
+		d.ProductID == BillingUnifiedWalletProductID &&
+		d.Source == BillingUnifiedOrderSourcePayOrder
 }
 
 // BillingUnifiedPaymentAttempt 是 POST /internal/billing/orders/{orderNo}/
