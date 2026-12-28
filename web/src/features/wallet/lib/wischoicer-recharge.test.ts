@@ -424,6 +424,52 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     expect(readPendingRecharge(USER)?.clientRequestId).toBe('rc-next')
   })
 
+  it('never lets a LATE answer for an earlier order displace the newer RESOLVED record either (#244 R3)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-resolved',
+      amountCents: 5000,
+      uid: USER,
+      unified: true,
+      orderNo: 'ORD-RESOLVED',
+    })
+    // Another tab of the same user moved on: its new intent replaced the
+    // resolved pointer, and its own order answered.
+    writePendingRecharge({
+      clientRequestId: 'rc-next',
+      amountCents: 3000,
+      uid: USER,
+      unified: true,
+    })
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-next',
+        amountCents: 3000,
+        uid: USER,
+        unified: true,
+        orderNo: 'ORD-NEXT',
+      })
+    ).toBe(true)
+    // The first tab's recovery read was in flight all along. Its answer for
+    // the EARLIER order is a write that names an order — it never takes the
+    // slot from another intent, resolved or not.
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-resolved',
+        amountCents: 5000,
+        uid: USER,
+        unified: true,
+        orderNo: 'ORD-RESOLVED',
+      })
+    ).toBe(false)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-next',
+      amountCents: 3000,
+      uid: USER,
+      unified: true,
+      orderNo: 'ORD-NEXT',
+    })
+  })
+
   it("moves a record of the previous build that names this user into this user's slot, dropping the old copy only once the new one is there", () => {
     const ls = (globalThis as { localStorage: Storage }).localStorage
     const legacy = {

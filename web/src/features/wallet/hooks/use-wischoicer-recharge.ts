@@ -326,6 +326,11 @@ export function useWischoicerRecharge(
         channel: intent.unified === true ? 'unified' : 'legacy',
         reason,
         ...(intent.orderNo ? { orderNo: intent.orderNo } : {}),
+        // #244 R3: a record that cannot be shown to be this user's is never
+        // re-POSTed under this session — not even as the identical request.
+        ...(isIntentForUser(intent, getCurrentWischoicerUserId())
+          ? {}
+          : { unattributed: true as const }),
       }
       heldIntentRef.current = held
       setHeldIntent(held)
@@ -364,13 +369,17 @@ export function useWischoicerRecharge(
   // still be true for the user on screen — an earlier order of THIS user was
   // credited — and then the balance is really there: it refreshes, silently,
   // once per earlier intent however many of its reads answer late. An order
-  // that is only paid (still crediting) is not a credit yet.
-  const staleCreditedRef = useRef<number | null>(null)
+  // that is only paid (still crediting) is not a credit yet. Every earlier
+  // intent is remembered, so its late reads cannot repeat the refresh however
+  // they interleave with those of another earlier intent.
+  const staleCreditedRef = useRef<Set<number> | null>(null)
   const settleStaleAnswer = useCallback(
     (stamp: IntentStamp, credited: boolean) => {
-      if (!credited || staleCreditedRef.current === stamp.version) return
+      if (!credited) return
       if (getCurrentWischoicerUserId() !== stamp.subject) return
-      staleCreditedRef.current = stamp.version
+      const creditedIntents = (staleCreditedRef.current ??= new Set<number>())
+      if (creditedIntents.has(stamp.version)) return
+      creditedIntents.add(stamp.version)
       onRechargeSuccess?.()
     },
     [onRechargeSuccess]
@@ -779,17 +788,26 @@ export function useWischoicerRecharge(
           return
         }
 
-        // #125 R1 (B-1/m3): a unified detail never carries codeUrl — if the
-        // persisted code belongs to this same still-pending order, show it
-        // instead of hitting the switch entry again.
-        if (
-          isUnified &&
-          data &&
-          !data.codeUrl &&
-          own.codeUrl &&
-          own.orderNo === data.orderNo
-        ) {
-          data = toSafeRechargeView({ ...data, codeUrl: own.codeUrl })
+        // #125 R1 (B-1/m3): a unified detail never carries codeUrl — if a
+        // persisted code belongs to this same order, show it instead of
+        // hitting the switch entry again. #244 R3: the slot is read again
+        // here, not just the snapshot taken at mount — another tab of this
+        // user may have recovered this very intent meanwhile and holds the
+        // code it fetched, which is still the live one (a switch closes the
+        // code the user may already be scanning over there).
+        if (isUnified && data && !data.codeUrl) {
+          const recovered = data
+          const withCode = [readPendingRecharge(subject), own].find(
+            (record) =>
+              !!record &&
+              record.clientRequestId === own.clientRequestId &&
+              record.orderNo === recovered.orderNo &&
+              !!record.codeUrl
+          )
+          if (withCode?.codeUrl) {
+            data = toSafeRechargeView({ ...data, codeUrl: withCode.codeUrl })
+            attemptSeqRef.current = withCode.attemptSeq
+          }
         }
         const { safe, nextPhase } = applyOrder(data)
         unifiedRef.current = isUnified

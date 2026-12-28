@@ -70,10 +70,14 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
   // #244: a held key-only UNIFIED intent may only be re-POSTed as the identical
   // request (same key / channel / amount — idempotent). Any other held intent
   // forbids ordering outright; mount recovery in flight blocks it until the
-  // intent is either resolved or held.
+  // intent is either resolved or held. #244 R3: a held intent that cannot be
+  // shown to be the current user's is never re-POSTed, not even as the
+  // identical request — offering that retry would only ever fail.
   const held = recharge.heldIntent
   const unifiedRetryOnly =
-    held?.reason === 'unknown-result' && held.channel === 'unified'
+    held?.reason === 'unknown-result' &&
+    held.channel === 'unified' &&
+    !held.unattributed
       ? held
       : null
   // Pre-fill the amount so the visible "Recharge" sends exactly the kept

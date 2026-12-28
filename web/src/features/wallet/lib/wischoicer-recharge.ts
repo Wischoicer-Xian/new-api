@@ -343,11 +343,13 @@ export function readPendingRecharge(
  * same record in the previous build's single slot goes away.
  *
  * A record whose result is unknown owns the slot until an answer for ITS
- * request key arrives: no other request key replaces it (#244 R3). The
- * caller may have read the slot a while ago — another tab of the same user
- * can have written an intent since — so a write that is not that record's
- * own answer is reported as "not stored". A RESOLVED record (it names its
- * order) is a pointer and may be replaced by a newer intent. */
+ * request key arrives: no other request key replaces it (#244 R3). Nor does
+ * an ANSWER — a write that names an order — ever take the slot from another
+ * intent: the caller may have read the slot a while ago, and another tab of
+ * the same user can have written an intent since. Such a write is reported
+ * as "not stored". The only write that replaces another intent's record is
+ * the one a NEW intent makes before its POST, and only over a RESOLVED
+ * record (it names its order and is a pointer). */
 export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
   const uid = order.uid
   if (!uid) return false
@@ -355,12 +357,11 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
   if (!ls) return false
   const key = pendingRechargeStorageKey(uid)
   const current = readStoredIntent(ls, key)
-  if (
-    current &&
-    !current.orderNo &&
-    current.clientRequestId !== order.clientRequestId
-  ) {
-    return false
+  if (current && current.clientRequestId !== order.clientRequestId) {
+    // Another intent's record is never replaced here. The one exception is
+    // the write a NEW intent makes before its own POST, taking over from a
+    // RESOLVED record (one that names its order and is only a pointer).
+    if (order.orderNo || !current.orderNo) return false
   }
   const payload: Record<string, unknown> = {
     clientRequestId: order.clientRequestId,
@@ -654,6 +655,10 @@ export interface HeldRechargeIntent {
   channel: WischoicerOrderChannel
   reason: HeldIntentReason
   orderNo?: string
+  /** #244 R3: the record cannot be shown to be the current user's (it was
+   * written by the previous build and names no user). Not even the identical
+   * unified re-POST is permitted for it, so the UI offers no retry. */
+  unattributed?: true
 }
 
 // ---------------------------------------------------------------------------

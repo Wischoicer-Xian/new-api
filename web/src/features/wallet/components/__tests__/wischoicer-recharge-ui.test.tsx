@@ -925,6 +925,43 @@ it('a lost UNIFIED response only allows the identical retry: the amount is pre-f
   expect(calls.some((c) => c.url === '/api/wallet/recharges')).toBe(false)
 })
 
+it('a key-only intent of the previous build that names no user is held for verification with its request key — and no retry is offered for it (#244 R3)', async () => {
+  mockReads()
+  const post = vi.spyOn(api, 'post')
+  // Written by the build that had no reliable subject: no `uid`, key only.
+  localStorage.setItem(
+    PENDING_KEY,
+    JSON.stringify({
+      clientRequestId: 'rc-no-subject',
+      amountCents: 5000,
+      unified: true,
+    })
+  )
+
+  await renderCard()
+  await screen.findByText('您有一笔充值正在核实中，请查看充值记录或联系客服。')
+  expect(screen.getByText('rc-no-subject')).toBeVisible()
+  // The browser cannot prove the record is this user's, so the hook refuses
+  // even the identical re-POST — every time. The card must not offer it: no
+  // pre-filled amount, and no amount can be submitted.
+  const input = screen.getByLabelText(
+    '自定义金额（¥1 - ¥100000）'
+  ) as HTMLInputElement
+  expect(input.value).toBe('')
+  for (const name of ['¥10', '¥20', '¥50', '¥100', '¥200', '¥500']) {
+    expect(screen.getByRole('button', { name })).toBeDisabled()
+  }
+  fireEvent.change(input, { target: { value: '50' } })
+  expect(screen.getByRole('button', { name: '充值' })).toBeDisabled()
+  expect(post).not.toHaveBeenCalled()
+  expect(JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null')).toEqual({
+    clientRequestId: 'rc-no-subject',
+    amountCents: 5000,
+    unified: true,
+  })
+  expect(localStorage.getItem(SLOT_KEY)).toBeNull()
+})
+
 it('renders nothing while the capabilities endpoint is unreachable (fail-closed hide)', async () => {
   mockReads()
   capabilitiesStatus = 503
