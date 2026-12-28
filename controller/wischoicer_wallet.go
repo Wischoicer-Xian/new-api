@@ -32,6 +32,11 @@ import (
 //   - 金额档位由服务端权威门禁（common.IsWischoicerRechargeAmountAllowed）；
 //     前端无法改金额/quota/用户归属，绕过前端直接构造越界金额一律被拒。
 //   - billing 内部错误码一律映射为用户文案，不透传 code/HTTP/quota/token。
+//
+// #244：旧建单 / 旧列表 / 旧详情三条入口默认撤下，只在 K=1 显式兼容模式挂载
+// （WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED），handler 另有同构的第二道闸。钱包历史与
+// 旧单刷新改走只读的 /api/wallet/recharge-history*（controller/wischoicer_wallet_history.go）；
+// credit 的归属校验同样改经只读历史链的详情。
 
 // wischoicerBillingClientInstance 是钱包 façade 使用的 billing Token A client
 // （包级单例，E2E 依赖 S3 端点就绪；测试可经 injectMockBillingClient 注入）。
@@ -110,11 +115,25 @@ type createWalletRechargeRequest struct {
 
 const wischoicerClientRequestIDMaxLen = 64
 
+// requireLegacyOrderRoutes 是旧订单入口的第二道闸（#244 纵深防御）：旧建单 / 列表 /
+// 详情只在钱包 façade 已挂载且 K=1 显式兼容模式时可达，与路由挂载条件同构；被误挂载
+// 时按路由不存在回应，绝不进入旧逻辑。
+func requireLegacyOrderRoutes(c *gin.Context) bool {
+	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerLegacyOrderRoutesEnabled {
+		walletErrorResponse(c, http.StatusNotFound, "充值入口暂不可用")
+		return false
+	}
+	return true
+}
+
 // CreateWischoicerWalletRecharge — POST /api/wallet/recharges
 //
 // 创建或重取充值订单。newApiUserID 仅来自 UserAuth context；金额档位服务端门禁；
 // clientRequestId 缺省时生成。响应只投影安全字段。
 func CreateWischoicerWalletRecharge(c *gin.Context) {
+	if !requireLegacyOrderRoutes(c) {
+		return
+	}
 	userID := c.GetInt("id")
 	if userID <= 0 {
 		// UserAuth 中间件已保证 id 非空；走到这里说明鉴权异常，fail-closed。
@@ -164,6 +183,9 @@ func CreateWischoicerWalletRecharge(c *gin.Context) {
 // 查单。newApiUserID 仅来自 UserAuth；billing 侧按归属过滤，跨用户查单返回
 // ORDER_NOT_FOUND（防枚举）。响应只投影安全字段。
 func GetWischoicerWalletRecharge(c *gin.Context) {
+	if !requireLegacyOrderRoutes(c) {
+		return
+	}
 	userID := c.GetInt("id")
 	if userID <= 0 {
 		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
@@ -190,6 +212,9 @@ func GetWischoicerWalletRecharge(c *gin.Context) {
 //
 // 订单历史/恢复。newApiUserID 仅来自 UserAuth；limit 钳制到 1–50。
 func ListWischoicerWalletRecharges(c *gin.Context) {
+	if !requireLegacyOrderRoutes(c) {
+		return
+	}
 	userID := c.GetInt("id")
 	if userID <= 0 {
 		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
@@ -293,10 +318,12 @@ func walletMachineError(c *gin.Context, status int, code string, message string)
 	})
 }
 
-// walletMachineBillingError 把 billing 查单错误映射为带稳定 code 的响应。
-// 只透出登记过的 billing 业务错误码，状态码与文案和 walletRespondBillingError 一致；
-// 空错误码（重定向、响应无法解码）、未登记的错误码以及传输与鉴权故障一律归为
-// UPSTREAM_UNAVAILABLE。可重试的传输状态优先于响应体里可能带着的业务码：
+// walletMachineBillingError 把 billing 只读查单的错误映射为带稳定 code 的响应。
+// 只读查单（#244 钱包只读历史链详情）只有两个终态业务结果可透出：入参非法
+// INVALID_ARGUMENT 与订单不属于本钱包 / 不存在 ORDER_NOT_FOUND；状态码与文案和
+// walletRespondBillingError 一致。空错误码（重定向、响应无法解码）、其余任何码
+// （含旧 Token A 查单才会出现的 ORDER_CONFLICT 等）以及传输与鉴权故障一律归为
+// UPSTREAM_UNAVAILABLE——未确认归属时不返回到账数据。可重试的传输状态优先于响应体里可能带着的业务码：
 // 调用方对 503 只会原样重试，不会被一个与 HTTP 状态对不上的业务码带进终态分支。
 // billing 的 message 不透传。
 func walletMachineBillingError(c *gin.Context, err error) {
@@ -313,10 +340,7 @@ func walletMachineBillingError(c *gin.Context, err error) {
 			" user=" + strconv.Itoa(c.GetInt("id")))
 		walletMachineError(c, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "充值服务暂不可用，请稍后再试")
 	case berr.Code == service.BillingErrInvalidArgument,
-		berr.Code == service.BillingErrOrderNotFound,
-		berr.Code == service.BillingErrOrderConflict,
-		berr.Code == service.BillingErrQuotaCapacityExceeded,
-		berr.Code == service.BillingErrCreditUserUnavailable:
+		berr.Code == service.BillingErrOrderNotFound:
 		status, message := walletUserMessageForCode(berr.Code)
 		walletMachineError(c, status, berr.Code, message)
 	default:
@@ -382,8 +406,9 @@ type walletRechargeCreditView struct {
 
 // GetWischoicerWalletRechargeCredit — GET /api/wallet/recharges/:orderNo/credit
 //
-// 一笔订单在 new-api 侧的入账事实。归属先经 billing 查单校验（跨用户即
-// ORDER_NOT_FOUND，防枚举），再核对凭据归属。creditedQuota 直接取自
+// 一笔订单在 new-api 侧的入账事实。归属先经 billing 钱包只读历史链的详情校验（#244：
+// 旧 Token A 查单随旧入口撤下；越权、他钱包与不存在同为 ORDER_NOT_FOUND，防枚举），
+// 再核对凭据归属。creditedQuota 直接取自
 // wischoicer_recharge_credits.quota；尚未入账返回 PENDING 与 0。
 func GetWischoicerWalletRechargeCredit(c *gin.Context) {
 	userID := c.GetInt("id")
@@ -399,8 +424,14 @@ func GetWischoicerWalletRechargeCredit(c *gin.Context) {
 		walletMachineError(c, http.StatusBadRequest, "INVALID_ARGUMENT", "订单参数有误")
 		return
 	}
-	// 只借用 billing 的归属过滤；订单状态由调用方另行查单。
-	if _, err := getWischoicerBillingClient().GetRechargeOrder(c.Request.Context(), orderNo, userID); err != nil {
+	// 只借用 billing 的归属过滤；订单状态由调用方另行查单。发送槽缺失、billing
+	// 故障、超时或鉴权失败一律 503：未确认归属绝不返回到账数据，也不回落旧查单。
+	if !walletReadUsable() {
+		common.SysError("wischoicer wallet credit ownership check is not usable on this instance: sending slot missing or shared")
+		walletMachineError(c, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "充值服务暂不可用，请稍后再试")
+		return
+	}
+	if _, err := getWischoicerWalletReadClient().GetWalletOrder(c.Request.Context(), orderNo, userID); err != nil {
 		walletMachineBillingError(c, err)
 		return
 	}

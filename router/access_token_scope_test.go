@@ -109,7 +109,13 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	// 钱包 façade 按 Token A 配置条件挂载；这里强制挂上，它的 PAT 规则才会被下面的覆盖断言到。
 	walletRechargeEnabled := common.WischoicerWalletRechargeEnabled
 	common.WischoicerWalletRechargeEnabled = true
-	t.Cleanup(func() { common.WischoicerWalletRechargeEnabled = walletRechargeEnabled })
+	// #244：旧建单/列表/详情另受 K 门控，这里同样强制挂上，三条旧路由的 PAT 规则才被覆盖断言到。
+	legacyOrderRoutesEnabled := common.WischoicerLegacyOrderRoutesEnabled
+	common.WischoicerLegacyOrderRoutesEnabled = true
+	t.Cleanup(func() {
+		common.WischoicerWalletRechargeEnabled = walletRechargeEnabled
+		common.WischoicerLegacyOrderRoutesEnabled = legacyOrderRoutesEnabled
+	})
 	subGrantEnabled := common.WischoicerSubscriptionGrantEnabled
 	common.WischoicerSubscriptionGrantEnabled = true
 	t.Cleanup(func() { common.WischoicerSubscriptionGrantEnabled = subGrantEnabled })
@@ -277,6 +283,10 @@ func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
 		"GET /api/wallet/recharges/solvency":        "wallet:read",
 		"GET /api/wallet/recharges/:orderNo":        "wallet:read",
 		"GET /api/wallet/recharges/:orderNo/credit": "wallet:read",
+		// #244 只读能力与充值历史：取代旧列表/旧详情的机器只读路径，按 wallet:read 显式登记。
+		"GET /api/wallet/recharge-capabilities":     "wallet:read",
+		"GET /api/wallet/recharge-history":          "wallet:read",
+		"GET /api/wallet/recharge-history/:orderNo": "wallet:read",
 		"POST /api/token/ensure":                    "api_key:write",
 		"POST /api/token/:id/quota":                 "api_key:write",
 		// #26 PR-A：减额走既有调额端点（api_key:write），净消费只读原语是 api_key:read。

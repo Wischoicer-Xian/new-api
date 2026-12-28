@@ -177,6 +177,9 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 	origQuotaPerCny := WischoicerRechargeQuotaPerCny
 	origUnified := WischoicerUnifiedRechargeEnabled
 	origUnifiedSku := WischoicerUnifiedRechargeSkuID
+	origLegacy := WischoicerLegacyOrderRoutesEnabled
+	origWalletReadToken := WischoicerBillingWalletReadToken
+	origWalletRead := WischoicerWalletReadEnabled
 	return func() {
 		WischoicerBillingInternalServiceToken = origTokenB
 		WischoicerBillingInternalServiceTokenNext = origTokenBNext
@@ -189,6 +192,9 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 		WischoicerRechargeQuotaPerCny = origQuotaPerCny
 		WischoicerUnifiedRechargeEnabled = origUnified
 		WischoicerUnifiedRechargeSkuID = origUnifiedSku
+		WischoicerLegacyOrderRoutesEnabled = origLegacy
+		WischoicerBillingWalletReadToken = origWalletReadToken
+		WischoicerWalletReadEnabled = origWalletRead
 	}
 }
 
@@ -487,5 +493,152 @@ func TestParseWischoicerUnifiedRechargeEnabled_Table(t *testing.T) {
 		}
 		require.NoError(t, err, "raw=%q", tc.raw)
 		assert.Equal(t, tc.want, got, "raw=%q", tc.raw)
+	}
+}
+
+// TestParseWischoicerLegacyOrderRoutesEnabled_Table 钉住 K 的严格解析口径（#244）：
+// 仅原始字符串 "true" 开、"false" 关；缺失与空串关；其余任何取值（含大小写变体、
+// 1/T/yes、带首尾空白）一律关并报告非法——拼错或写宽永远开不了。
+func TestParseWischoicerLegacyOrderRoutesEnabled_Table(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		enabled bool
+		invalid bool
+	}{
+		{"", false, false},
+		{"false", false, false},
+		{"true", true, false},
+		{"1", false, true},
+		{"TRUE", false, true},
+		{"True", false, true},
+		{"T", false, true},
+		{"t", false, true},
+		{"yes", false, true},
+		{"on", false, true},
+		{" true", false, true},
+		{"true ", false, true},
+		{" true ", false, true},
+		{"\ttrue", false, true},
+		{"tru", false, true},
+		{"true\n", false, true},
+	} {
+		enabled, invalid := ParseWischoicerLegacyOrderRoutesEnabled(tc.raw)
+		assert.Equal(t, tc.enabled, enabled, "enabled raw=%q", tc.raw)
+		assert.Equal(t, tc.invalid, invalid, "invalid raw=%q", tc.raw)
+	}
+}
+
+// TestInitWischoicerRechargeConfig_LegacyOrderRoutesSwitch 钉住 K 在启动期的行为：
+// 默认关（旧入口撤下）；非法取值不 fail-fast（关着就是安全态）但保持关闭；只有显式
+// "true" 才进入兼容模式；重新初始化不残留上一次的值。
+func TestInitWischoicerRechargeConfig_LegacyOrderRoutesSwitch(t *testing.T) {
+	save := snapshotWischoicerConfig(t)
+	t.Cleanup(save)
+
+	t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, "true")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerLegacyOrderRoutesEnabled, "exactly \"true\" enters compat mode")
+
+	require.NoError(t, os.Unsetenv(EnvWischoicerLegacyOrderRoutesEnabled))
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.False(t, WischoicerLegacyOrderRoutesEnabled, "unset must reset to CLOSED on re-init")
+
+	for _, raw := range []string{"", "false", "1", "TRUE", "yes", " true", "true "} {
+		t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, raw)
+		require.NoError(t, initWischoicerRechargeConfig(), "raw=%q must not block startup", raw)
+		assert.False(t, WischoicerLegacyOrderRoutesEnabled, "raw=%q must keep the legacy order routes CLOSED", raw)
+	}
+}
+
+// TestInitWischoicerRechargeConfig_WalletReadSendingSlot 钉住钱包只读发送槽（#244）：
+// 缺失、façade 未挂载、或与本进程任何其他凭据同值 ⇒ 不可用（不发请求、历史与
+// credit 归属校验答 503），且不 fail-fast；独占时可用；取值原样读取不 trim。
+func TestInitWischoicerRechargeConfig_WalletReadSendingSlot(t *testing.T) {
+	save := snapshotWischoicerConfig(t)
+	t.Cleanup(save)
+
+	// 够长以满足订阅发放令牌「至少 32 字节」的既有启动校验，才能走到同值判定。
+	sharedSlot := "shared-slot-" + strings.Repeat("x", 32)
+
+	t.Setenv(EnvNewApiToBillingServiceToken, "token-A")
+	t.Setenv(EnvWischoicerBillingBaseURL, "http://127.0.0.1:8080")
+	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "false")
+	t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, "false")
+
+	// 发送槽缺失：façade 已挂载，但只读历史不可用。
+	require.NoError(t, os.Unsetenv(EnvWischoicerBillingWalletReadToken))
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerWalletRechargeEnabled, "façade only needs Token A + base URL")
+	assert.False(t, WischoicerWalletReadEnabled, "missing sending slot keeps the read chain unusable")
+
+	// 独占发送槽：可用，且原样读取（不 trim）。
+	t.Setenv(EnvWischoicerBillingWalletReadToken, "wallet-read")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.True(t, WischoicerWalletReadEnabled)
+	assert.Equal(t, "wallet-read", WischoicerBillingWalletReadToken)
+	t.Setenv(EnvWischoicerBillingWalletReadToken, " wallet-read ")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.Equal(t, " wallet-read ", WischoicerBillingWalletReadToken, "the slot is read verbatim, like the billing side")
+
+	// 与任何其他凭据同值：不可用，报告的凭据族不含值本身。
+	for _, tc := range []struct{ env, family string }{
+		{EnvNewApiToBillingServiceToken, "NEWAPI_TO_BILLING_SERVICE_TOKEN"},
+		{EnvNewApiToBillingServiceTokenNext, "NEWAPI_TO_BILLING_SERVICE_TOKEN_NEXT"},
+		{EnvBillingToNewApiServiceToken, "BILLING_TO_NEWAPI_SERVICE_TOKEN"},
+		{EnvBillingToNewApiServiceTokenNext, "BILLING_TO_NEWAPI_SERVICE_TOKEN_NEXT"},
+		{EnvWischoicerSsoServiceToken, "WISCHOICER_SSO_SERVICE_TOKEN"},
+		{EnvWischoicerFeeReadTokenNext, "WISCHOICER_FEE_READ_TOKEN_NEXT"},
+		{EnvWischoicerSubscriptionGrantToken, "WISCHOICER_SUBSCRIPTION_GRANT_TOKEN"},
+	} {
+		t.Setenv(tc.env, sharedSlot)
+		t.Setenv(EnvWischoicerBillingWalletReadToken, sharedSlot)
+		require.NoError(t, initWischoicerRechargeConfig(), "%s: a shared slot must not block startup", tc.env)
+		assert.False(t, WischoicerWalletReadEnabled, "%s: a shared slot must disable the read chain", tc.env)
+		assert.Equal(t, tc.family, walletReadTokenConflict(sharedSlot))
+		require.NoError(t, os.Unsetenv(tc.env))
+	}
+
+	// 空的其他凭据槽不构成冲突（未配置不是共享）。
+	assert.Empty(t, walletReadTokenConflict("wallet-read"))
+
+	// façade 未挂载（基址缺失）：发送槽配置了也没有可用的 billing 地址。
+	t.Setenv(EnvWischoicerBillingWalletReadToken, "wallet-read")
+	t.Setenv(EnvWischoicerBillingBaseURL, "")
+	require.NoError(t, initWischoicerRechargeConfig())
+	assert.False(t, WischoicerWalletRechargeEnabled)
+	assert.False(t, WischoicerWalletReadEnabled, "no validated base URL means the read chain cannot be used")
+}
+
+// TestResolveWischoicerRechargePosture_TruthTable 钉住 #244 RFC v2 §3 的 W×U×K 真值表：
+// 能力接口的两个布尔与组合告警同源。W=0 时 U、K 都不生效；目标姿态（W=1、U=1、
+// K=0）无告警；其余组合各有一条可检索的告警。
+func TestResolveWischoicerRechargePosture_TruthTable(t *testing.T) {
+	type row struct {
+		name            string
+		wallet, unified bool
+		legacy          bool
+		wantUnified     bool
+		wantLegacy      bool
+		wantNoWarnings  bool
+		wantWarnings    []string
+	}
+	for _, tc := range []row{
+		{"off/off/off", false, false, false, false, false, false, []string{postureWarningFacadeOff}},
+		{"off/off/on", false, false, true, false, false, false, []string{postureWarningFacadeOff, postureWarningLegacyIneffect}},
+		{"off/on/off", false, true, false, false, false, false, []string{postureWarningFacadeOff, postureWarningUnifiedIneffect}},
+		{"off/on/on", false, true, true, false, false, false, []string{postureWarningFacadeOff, postureWarningUnifiedIneffect, postureWarningLegacyIneffect}},
+		{"on/off/off = read-only", true, false, false, false, false, false, []string{postureWarningReadOnly}},
+		{"on/off/on = legacy compat", true, false, true, false, true, false, []string{postureWarningLegacyCompat}},
+		{"on/on/off = release target", true, true, false, true, false, true, nil},
+		{"on/on/on = dual compat", true, true, true, true, true, false, []string{postureWarningDualCompat}},
+	} {
+		posture := ResolveWischoicerRechargePosture(tc.wallet, tc.unified, tc.legacy)
+		assert.Equal(t, tc.wantUnified, posture.UnifiedAvailable, tc.name)
+		assert.Equal(t, tc.wantLegacy, posture.LegacyAvailable, tc.name)
+		if tc.wantNoWarnings {
+			assert.Empty(t, posture.Warnings, tc.name)
+		} else {
+			assert.Equal(t, tc.wantWarnings, posture.Warnings, tc.name)
+		}
 	}
 }

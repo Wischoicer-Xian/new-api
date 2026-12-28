@@ -20,16 +20,18 @@ import (
 
 // TestWalletUnifiedRechargeRoute_GatedByFlag 钉住 #123 路由层门禁隔离：真实
 // SetApiRouter 上，新链路充值路由仅在钱包 façade（Token A + 基址齐备）与新链路
-// 开关同时开启时挂载；开关关时整条路由不存在（404 路由 miss，而非 401/403），
-// legacy 六档建单路由的挂载不受影响——这就是「开关回退即恢复 legacy」的路由层
-// 语义。handler 行为（纵深守卫、金额门禁、身份派生）由 controller/
+// 开关同时开启时挂载；开关关时整条路由不存在（404 路由 miss，而非 401/403）。
+// #244 起 legacy 六档建单路由另受 K 门控：U=0 不再自动恢复 legacy，只有显式兼容
+// （K=1）才挂载，完整真值表见 TestWalletRechargeRoute_PostureTruthTable。handler 行为（纵深守卫、金额门禁、身份派生）由 controller/
 // wischoicer_wallet_test.go 覆盖，此处不重复。
 func TestWalletUnifiedRechargeRoute_GatedByFlag(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	origWallet, origUnified := common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled
+	origLegacy := common.WischoicerLegacyOrderRoutesEnabled
 	t.Cleanup(func() {
 		common.WischoicerWalletRechargeEnabled = origWallet
 		common.WischoicerUnifiedRechargeEnabled = origUnified
+		common.WischoicerLegacyOrderRoutesEnabled = origLegacy
 	})
 	buildEngine := func() *gin.Engine {
 		engine := gin.New()
@@ -54,15 +56,21 @@ func TestWalletUnifiedRechargeRoute_GatedByFlag(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/unified-recharges"), "unified route must NOT exist when gates are off")
 	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/recharges"), "legacy route also absent without Token A/base URL (fail-closed)")
 
-	// 钱包 façade 开、新链路开关关（= 回退 legacy 的运行形态）：legacy 建单路由
-	// 挂载（未登录 401 证明命中），unified 路由仍不存在。
+	// 钱包 façade 开、新链路开关关、K 默认关（#244 的只读停单姿态）：unified 路由
+	// 不存在，legacy 建单路由也已撤下——U=0 不再自动恢复 legacy。
 	common.WischoicerWalletRechargeEnabled = true
 	common.WischoicerUnifiedRechargeEnabled = false
+	common.WischoicerLegacyOrderRoutesEnabled = false
 	engine = buildEngine()
 	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/unified-recharges"), "unified route must NOT mount while the flag is off")
-	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/recharges"), "legacy six-tier recharge route must stay mounted (401 without session)")
+	assert.Equal(t, http.StatusNotFound, probe(engine, "/api/wallet/recharges"), "#244: the legacy route stays retired unless K is explicitly on")
 
-	// 双闸全开：unified 路由挂载（未登录 401 证明命中路由，进入 UserAuth 链）。
+	// 显式兼容（K=1）：legacy 建单路由才恢复挂载（未登录 401 证明命中）。
+	common.WischoicerLegacyOrderRoutesEnabled = true
+	engine = buildEngine()
+	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/recharges"), "legacy six-tier recharge route mounts only in explicit compat")
+
+	// 双闸全开 + 显式兼容：unified 路由挂载（未登录 401 证明命中路由，进入 UserAuth 链）。
 	// #125 的查单与取码路由与建单同闸挂载；取码路由是 POST（换码副作用），
 	// 未登录同样 401。
 	common.WischoicerUnifiedRechargeEnabled = true
@@ -70,7 +78,7 @@ func TestWalletUnifiedRechargeRoute_GatedByFlag(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/unified-recharges"), "unified route must mount when both gates are on (401 without session)")
 	assert.Equal(t, http.StatusUnauthorized, probeGet(engine, "/api/wallet/unified-recharges/2A7B9C00000000000000"), "#125 detail route must mount with the same gates")
 	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/unified-recharges/2A7B9C00000000000000/payment-attempts"), "#125 payment-attempt route must mount with the same gates")
-	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/recharges"), "legacy route unaffected by the unified flag")
+	assert.Equal(t, http.StatusUnauthorized, probe(engine, "/api/wallet/recharges"), "legacy route follows K, not the unified flag")
 
 	// 只开新链路开关、钱包 façade 关（Token A 缺失）：仍不挂载（fail-closed 组合门）。
 	common.WischoicerWalletRechargeEnabled = false
@@ -184,4 +192,81 @@ func TestWalletUnifiedAttemptRoute_UserScopedRateLimit(t *testing.T) {
 	// 另一用户不受 A 的计数影响（按 user id 隔离）：503（空 billing 基址）证明
 	// 穿过了限流器与归属闸门，进入下游调用。
 	assert.NotEqual(t, http.StatusTooManyRequests, call(tokenB), "another user must have an independent bucket")
+}
+
+// TestWalletRechargeRoute_PostureTruthTable 钉住 #244 RFC v2 §3 的 W×U×K 真值表在真实
+// SetApiRouter 上的结果。W = 钱包 façade（Token A + 基址）、U = 统一开关、K = 旧订单
+// 入口开关。每一格同时断言两层证据：
+//   - gin 的路由表里有没有该 method + pattern（撤路由的直接证据）；
+//   - 实际请求的状态：已挂载的 UserAuth 路由未登录 401，未挂载 404。
+//
+// 401/403/400/ORDER_NOT_FOUND 都不能证明撤路由，所以只看 404 是不够的——两层必须同时成立。
+func TestWalletRechargeRoute_PostureTruthTable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origWallet := common.WischoicerWalletRechargeEnabled
+	origUnified := common.WischoicerUnifiedRechargeEnabled
+	origLegacy := common.WischoicerLegacyOrderRoutesEnabled
+	t.Cleanup(func() {
+		common.WischoicerWalletRechargeEnabled = origWallet
+		common.WischoicerUnifiedRechargeEnabled = origUnified
+		common.WischoicerLegacyOrderRoutesEnabled = origLegacy
+	})
+
+	type entry struct {
+		method, path string
+		// mounted 由三个开关决定这条路由是否必须注册。
+		mounted func(wallet, unified, legacy bool) bool
+	}
+	entries := []entry{
+		// 旧三路随 W 且 K：只有显式兼容才注册，默认撤下。
+		{"POST", "/api/wallet/recharges", func(wallet, _, legacy bool) bool { return wallet && legacy }},
+		{"GET", "/api/wallet/recharges", func(wallet, _, legacy bool) bool { return wallet && legacy }},
+		{"GET", "/api/wallet/recharges/:orderNo", func(wallet, _, legacy bool) bool { return wallet && legacy }},
+		// 统一三路随 W 且 U：W=0 时整组钱包路由都不挂载，U 单独打开不生效。
+		{"POST", "/api/wallet/unified-recharges", func(wallet, unified, _ bool) bool { return wallet && unified }},
+		{"GET", "/api/wallet/unified-recharges/:orderNo", func(wallet, unified, _ bool) bool { return wallet && unified }},
+		{"GET", "/api/wallet/recharges/promotion", func(wallet, _, _ bool) bool { return wallet }},
+		{"GET", "/api/wallet/recharges/solvency", func(wallet, _, _ bool) bool { return wallet }},
+		{"GET", "/api/wallet/recharges/config", func(wallet, _, _ bool) bool { return wallet }},
+		{"GET", "/api/wallet/recharges/:orderNo/credit", func(wallet, _, _ bool) bool { return wallet }},
+		{"GET", "/api/wallet/recharge-capabilities", func(wallet, _, _ bool) bool { return wallet }},
+		{"GET", "/api/wallet/recharge-history", func(wallet, _, _ bool) bool { return wallet }},
+		{"GET", "/api/wallet/recharge-history/:orderNo", func(wallet, _, _ bool) bool { return wallet }},
+	}
+
+	for _, wallet := range []bool{false, true} {
+		for _, unified := range []bool{false, true} {
+			for _, legacy := range []bool{false, true} {
+				posture := common.ResolveWischoicerRechargePosture(wallet, unified, legacy)
+				common.WischoicerWalletRechargeEnabled = wallet
+				common.WischoicerUnifiedRechargeEnabled = unified
+				common.WischoicerLegacyOrderRoutesEnabled = legacy
+				engine := gin.New()
+				SetApiRouter(engine)
+
+				registered := map[string]bool{}
+				for _, route := range engine.Routes() {
+					registered[route.Method+" "+route.Path] = true
+				}
+				name := "W/U/K=" + map[bool]string{true: "1", false: "0"}[wallet] +
+					map[bool]string{true: "1", false: "0"}[unified] + map[bool]string{true: "1", false: "0"}[legacy]
+
+				for _, e := range entries {
+					key := e.method + " " + e.path
+					wantMounted := e.mounted(wallet, unified, legacy)
+					assert.Equal(t, wantMounted, registered[key], "%s: route table %s", name, key)
+
+					rec := httptest.NewRecorder()
+					engine.ServeHTTP(rec, httptest.NewRequest(e.method, strings.ReplaceAll(e.path, ":orderNo", "2A7B9C00000000000000"), nil))
+					wantStatus := http.StatusNotFound
+					if wantMounted {
+						wantStatus = http.StatusUnauthorized
+					}
+					assert.Equal(t, wantStatus, rec.Code, "%s: probe %s (mounted routes must stop at UserAuth)", name, key)
+				}
+				assert.Equal(t, wallet && unified, posture.UnifiedAvailable, "%s: capabilities.unifiedAvailable", name)
+				assert.Equal(t, wallet && legacy, posture.LegacyAvailable, "%s: capabilities.legacyAvailable", name)
+			}
+		}
+	}
 }

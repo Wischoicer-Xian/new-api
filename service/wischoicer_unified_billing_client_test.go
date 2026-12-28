@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -642,4 +643,267 @@ func TestUnifiedBillingClient_CreatePaymentAttempt_EmptyOrderNoIsUnknown(t *test
 	var berr *BillingRechargeError
 	require.ErrorAs(t, err, &berr)
 	assert.True(t, berr.Retryable, "missing orderNo in a 201 is an unknown outcome")
+}
+
+// ---------------------------------------------------------------------------
+// #244 钱包只读历史链 client（service/wischoicer_wallet_read_client.go）
+// ---------------------------------------------------------------------------
+
+func newWalletReadTestClient(t *testing.T, baseURL, token string) *httpWalletReadClient {
+	t.Helper()
+	return &httpWalletReadClient{core: newUnifiedTestClient(t, baseURL, token)}
+}
+
+// TestWalletReadClient_ListSendsWalletSlotAndOwner 钉住只读列表的线上契约：
+// GET /internal/billing/wallet-orders，查询串恰为 newApiUserId/cursor/limit 三个键
+// （无 cursor 时该键不出现），X-Internal-Service-Token 恰一行且是钱包只读发送槽——
+// 不是 Token A；响应是平铺 {items,nextCursor}。
+func TestWalletReadClient_ListSendsWalletSlotAndOwner(t *testing.T) {
+	var seenToken, seenPath, seenQuery, seenMethod string
+	var tokenLines, hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		seenToken, seenPath, seenQuery, seenMethod = r.Header.Get(billingInternalTokenHeader), r.URL.Path, r.URL.RawQuery, r.Method
+		tokenLines = len(r.Header.Values(billingInternalTokenHeader))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"orderNo":"LEG-1","amountCents":1000,"currency":"CNY","status":"PENDING_PAYMENT","createTime":1700000000,"expireTime":1700000900,"payAmountCents":900,"discountBasisPoints":9000}],"nextCursor":"w1.abc.def"}`))
+	}))
+	defer srv.Close()
+
+	c := newWalletReadTestClient(t, srv.URL, "wallet-read-slot")
+	page, err := c.ListWalletOrders(context.Background(), 42, "w1.prev.sig", 7)
+	require.NoError(t, err)
+	require.NotNil(t, page)
+	assert.Equal(t, http.MethodGet, seenMethod)
+	assert.Equal(t, billingWalletOrdersPath, seenPath)
+	assert.Equal(t, "wallet-read-slot", seenToken, "the wire header must carry the wallet read slot, not Token A")
+	assert.Equal(t, 1, tokenLines, "exactly one credential header line")
+	q, err := url.ParseQuery(seenQuery)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"newApiUserId": {"42"}, "cursor": {"w1.prev.sig"}, "limit": {"7"}}, map[string][]string(q),
+		"the owner id is injected by new-api; no other key is ever sent")
+	assert.Equal(t, "w1.abc.def", page.NextCursor)
+	require.Len(t, page.Items, 1)
+	first := page.Items[0]
+	assert.Equal(t, "LEG-1", first.OrderNo)
+	assert.Equal(t, int64(1000), first.AmountCents)
+	assert.Equal(t, uint64(900), first.PayAmountCents)
+	assert.Equal(t, uint32(9000), first.DiscountBasisPoints)
+	assert.Equal(t, int64(1700000000), first.CreateTime)
+	assert.Empty(t, first.CodeURL, "billing's list contract carries no code")
+
+	// 首页（无 cursor）：查询串只有 newApiUserId 与 limit。
+	page, err = c.ListWalletOrders(context.Background(), 42, "", BillingWalletOrderMaxLimit)
+	require.NoError(t, err)
+	q, err = url.ParseQuery(seenQuery)
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"newApiUserId": {"42"}, "limit": {"50"}}, map[string][]string(q))
+	assert.Equal(t, 2, hits)
+}
+
+// TestWalletReadClient_GetSendsOwnerAndEscapesPath 钉住只读详情契约：
+// GET /internal/billing/wallet-orders/{orderNo}?newApiUserId=，单号做路径转义。
+func TestWalletReadClient_GetSendsOwnerAndEscapesPath(t *testing.T) {
+	var seenToken, seenPath, seenQuery, seenMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken, seenPath, seenQuery, seenMethod = r.Header.Get(billingInternalTokenHeader), r.URL.EscapedPath(), r.URL.RawQuery, r.Method
+		_, _ = w.Write([]byte(`{"orderNo":"LEG 1","amountCents":1000,"currency":"CNY","status":"PENDING_PAYMENT","createTime":1700000000,"codeUrl":"weixin://wxpay/bizpayurl?pr=x","expireTime":1700000900}`))
+	}))
+	defer srv.Close()
+
+	c := newWalletReadTestClient(t, srv.URL, "wallet-read-slot")
+	order, err := c.GetWalletOrder(context.Background(), "LEG 1", 42)
+	require.NoError(t, err)
+	require.NotNil(t, order)
+	assert.Equal(t, http.MethodGet, seenMethod)
+	assert.Equal(t, billingWalletOrdersPath+"/LEG%201", seenPath)
+	assert.Equal(t, "newApiUserId=42", seenQuery)
+	assert.Equal(t, "wallet-read-slot", seenToken)
+	assert.Equal(t, "LEG 1", order.OrderNo)
+	assert.Equal(t, "weixin://wxpay/bizpayurl?pr=x", order.CodeURL, "the detail may carry the stored code")
+}
+
+// TestWalletReadClient_FailureOutcomes 钉住只读链的失败口径：404 ORDER_NOT_FOUND、
+// 400 INVALID_ARGUMENT、401、405 是终态（不重试）；503 可重试且同路径重试到预算用尽；
+// 无 JSON 错误体的 404 保持空码，绝不推断成 ORDER_NOT_FOUND。
+func TestWalletReadClient_FailureOutcomes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status    int
+		body      string
+		wantCode  string
+		retryable bool
+		wantHits  int
+	}{
+		"order not found":       {http.StatusNotFound, `{"code":"ORDER_NOT_FOUND","message":"order not found"}`, BillingErrOrderNotFound, false, 1},
+		"invalid cursor":        {http.StatusBadRequest, `{"code":"INVALID_ARGUMENT","message":"invalid argument"}`, BillingErrInvalidArgument, false, 1},
+		"slot rejected":         {http.StatusUnauthorized, `{"code":"UNAUTHORIZED","message":"missing or invalid internal service token"}`, BillingErrUnauthorized, false, 1},
+		"method not allowed":    {http.StatusMethodNotAllowed, `{"code":"METHOD_NOT_ALLOWED","message":"only GET is allowed"}`, "METHOD_NOT_ALLOWED", false, 1},
+		"read chain disabled":   {http.StatusServiceUnavailable, `{"code":"WALLET_READ_UNAVAILABLE","message":"wallet read-only history is not available"}`, "WALLET_READ_UNAVAILABLE", true, 3},
+		"route absent upstream": {http.StatusNotFound, `404 page not found`, "", false, 1},
+	} {
+		hits := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		c := newWalletReadTestClient(t, srv.URL, "wallet-read-slot")
+		_, err := c.GetWalletOrder(context.Background(), "LEG-1", 42)
+		var berr *BillingRechargeError
+		require.ErrorAs(t, err, &berr, name)
+		assert.Equal(t, tc.status, berr.HTTPStatus, name)
+		assert.Equal(t, tc.wantCode, berr.Code, name)
+		assert.Equal(t, tc.retryable, berr.Retryable, name)
+		assert.Equal(t, tc.wantHits, hits, "%s: retry budget", name)
+		srv.Close()
+	}
+}
+
+// TestWalletReadClient_RedirectNotFollowed_SlotNotLeaked：billing 返回 3xx 时不跟随，
+// 发送槽绝不随 redirect 出 billing（与 Token A client 同一安全边界）。
+func TestWalletReadClient_RedirectNotFollowed_SlotNotLeaked(t *testing.T) {
+	var targetHits int32
+	var targetToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		targetToken = r.Header.Get(billingInternalTokenHeader)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer target.Close()
+	billing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer billing.Close()
+
+	c := newWalletReadTestClient(t, billing.URL, "wallet-read-slot")
+	_, err := c.ListWalletOrders(context.Background(), 42, "", 20)
+	require.Error(t, err)
+	var berr *BillingRechargeError
+	require.ErrorAs(t, err, &berr)
+	assert.Equal(t, http.StatusFound, berr.HTTPStatus)
+	assert.False(t, berr.Retryable)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits), "the redirect target must receive NO request")
+	assert.Empty(t, targetToken)
+}
+
+// TestWalletReadClient_ProductionConstructorUsesWalletSlot 走真实生产构造函数：发送
+// 凭据必须是 common.WischoicerBillingWalletReadToken（换成 Token A 即泄露旧链身份），
+// 基址复用已校验的 billing 基址，超时 / 重试 / 禁跟随 redirect 与其他 client 同源。
+func TestWalletReadClient_ProductionConstructorUsesWalletSlot(t *testing.T) {
+	origBaseURL := common.WischoicerBillingBaseURL
+	origTokenA := common.NewApiToBillingServiceToken
+	origSlot := common.WischoicerBillingWalletReadToken
+	origTimeout := common.WischoicerBillingClientTimeoutSeconds
+	t.Cleanup(func() {
+		common.WischoicerBillingBaseURL = origBaseURL
+		common.NewApiToBillingServiceToken = origTokenA
+		common.WischoicerBillingWalletReadToken = origSlot
+		common.WischoicerBillingClientTimeoutSeconds = origTimeout
+	})
+
+	var targetHits int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer target.Close()
+	var seenToken string
+	billing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get(billingInternalTokenHeader)
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer billing.Close()
+
+	common.WischoicerBillingBaseURL = billing.URL
+	common.NewApiToBillingServiceToken = "token-A-production"
+	common.WischoicerBillingWalletReadToken = "wallet-read-production"
+	common.WischoicerBillingClientTimeoutSeconds = 3
+
+	client := NewWischoicerWalletReadClient()
+	impl, ok := client.(*httpWalletReadClient)
+	require.True(t, ok, "production constructor must return the HTTP implementation")
+	assert.Equal(t, billing.URL, impl.core.baseURL, "base URL must be the validated billing base URL")
+	assert.Equal(t, "wallet-read-production", impl.core.token, "the sending credential must be the wallet read slot")
+	assert.NotEqual(t, common.NewApiToBillingServiceToken, impl.core.token)
+	assert.Equal(t, 3*time.Second, impl.core.httpClient.Timeout)
+	assert.Equal(t, 2, impl.core.maxRetries)
+	require.NotNil(t, impl.core.httpClient.CheckRedirect)
+	assert.ErrorIs(t, impl.core.httpClient.CheckRedirect(httptest.NewRequest(http.MethodGet, target.URL, nil), nil), http.ErrUseLastResponse)
+
+	_, err := client.GetWalletOrder(context.Background(), "LEG-1", 42)
+	require.Error(t, err)
+	assert.Equal(t, "wallet-read-production", seenToken, "the wire header must carry the wallet read slot")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits), "the redirect guard must keep the slot from the redirect target")
+}
+
+// TestWalletReadClient_LocalValidationRejectsBeforeDialing：明显非法的入参在本地
+// 拒绝（400 INVALID_ARGUMENT），绝不发出站请求。
+func TestWalletReadClient_LocalValidationRejectsBeforeDialing(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+	c := newWalletReadTestClient(t, srv.URL, "wallet-read-slot")
+
+	for name, call := range map[string]func() error{
+		"zero wallet":     func() error { _, err := c.ListWalletOrders(context.Background(), 0, "", 20); return err },
+		"negative wallet": func() error { _, err := c.ListWalletOrders(context.Background(), -1, "", 20); return err },
+		"zero limit":      func() error { _, err := c.ListWalletOrders(context.Background(), 42, "", 0); return err },
+		"limit above the cap": func() error {
+			_, err := c.ListWalletOrders(context.Background(), 42, "", BillingWalletOrderMaxLimit+1)
+			return err
+		},
+		"oversized cursor": func() error {
+			_, err := c.ListWalletOrders(context.Background(), 42, strings.Repeat("c", billingWalletCursorMaxLen+1), 20)
+			return err
+		},
+		"empty order number": func() error { _, err := c.GetWalletOrder(context.Background(), "", 42); return err },
+		"oversized order number": func() error {
+			_, err := c.GetWalletOrder(context.Background(), strings.Repeat("L", billingUnifiedMaxKeyLen+1), 42)
+			return err
+		},
+		"detail without wallet": func() error { _, err := c.GetWalletOrder(context.Background(), "LEG-1", 0); return err },
+	} {
+		err := call()
+		var berr *BillingRechargeError
+		require.ErrorAs(t, err, &berr, name)
+		assert.Equal(t, BillingErrInvalidArgument, berr.Code, name)
+		assert.False(t, berr.Retryable, name)
+	}
+	assert.Zero(t, hits, "locally rejected input must never reach billing")
+}
+
+// TestWalletReadClient_EmptySuccessIsUnknown：2xx 但没有资源对象（或列表缺 items）的
+// 响应按「结果未知」上抛（可重试），绝不把损坏的响应当成空历史或空订单；items 为空
+// 数组的合法空页照常返回。
+func TestWalletReadClient_EmptySuccessIsUnknown(t *testing.T) {
+	for _, body := range []string{``, `null`, `{}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		c := newWalletReadTestClient(t, srv.URL, "wallet-read-slot")
+		_, err := c.GetWalletOrder(context.Background(), "LEG-1", 42)
+		var berr *BillingRechargeError
+		require.ErrorAs(t, err, &berr, "detail body %q", body)
+		assert.True(t, berr.Retryable, "detail body %q: an empty detail is an unknown result", body)
+
+		_, err = c.ListWalletOrders(context.Background(), 42, "", 20)
+		require.ErrorAs(t, err, &berr, "list body %q", body)
+		assert.True(t, berr.Retryable, "list body %q: an empty page is an unknown result", body)
+		srv.Close()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[],"nextCursor":""}`))
+	}))
+	defer srv.Close()
+	c := newWalletReadTestClient(t, srv.URL, "wallet-read-slot")
+	page, err := c.ListWalletOrders(context.Background(), 42, "", 20)
+	require.NoError(t, err)
+	require.NotNil(t, page)
+	assert.NotNil(t, page.Items, "an empty page is an empty array, never nil")
+	assert.Empty(t, page.Items)
 }

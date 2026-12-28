@@ -66,6 +66,14 @@ func (m *mockBillingClient) GetRechargePromotion(ctx context.Context) (*service.
 
 func injectMockBillingClient(t *testing.T, m service.WischoicerBillingClient) {
 	t.Helper()
+	// #244 起旧建单/列表/详情 handler 另有第二道闸（钱包 façade 已挂载且 K=1 兼容
+	// 模式，见 requireLegacyOrderRoutes）；旧入口用例全部经本函数注入 mock，这里一并
+	// 打开两个开关。闸本身的负例见 TestWalletLegacyOrderHandlers_GatedBySwitch。
+	origWallet, origLegacy := common.WischoicerWalletRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled
+	common.WischoicerWalletRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled = true, true
+	t.Cleanup(func() {
+		common.WischoicerWalletRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled = origWallet, origLegacy
+	})
 	// 注入与恢复都走写锁：与生产惰性初始化共用同一把锁，不留并发读写口子。
 	wischoicerBillingClientMu.Lock()
 	original := wischoicerBillingClientInstance
@@ -513,6 +521,7 @@ var machineCaller = walletMachineCaller{userID: 42, pat: true, params: map[strin
 func TestWalletMachineEndpoints_RejectBrowserSession(t *testing.T) {
 	setupWalletMachineTestDB(t)
 	injectMockBillingClient(t, &mockBillingClient{})
+	injectMockWalletReadClient(t, &mockWalletReadClient{})
 
 	session := machineCaller
 	session.pat = false
@@ -562,11 +571,17 @@ func TestWalletRechargeConfig_ReturnsRateOrFailsClosed(t *testing.T) {
 	assert.NotContains(t, body, "data")
 }
 
-// 入账事实：归属先过 billing 查单；creditedQuota 取自凭据，未入账为 0。
+// 入账事实：归属先过 billing 钱包只读历史链的详情查单（#244）；creditedQuota 取自
+// 凭据，未入账为 0。
 func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.T) {
 	db := setupWalletMachineTestDB(t)
-	mock := &mockBillingClient{order: &service.BillingRechargeOrder{OrderNo: "ORD-42", AmountCents: 1000, Currency: "CNY", Status: "SUCCESS"}}
-	injectMockBillingClient(t, mock)
+	mock := &mockWalletReadClient{order: &service.BillingRechargeOrder{OrderNo: "ORD-42", AmountCents: 1000, Currency: "CNY", Status: "SUCCESS"}}
+	injectMockWalletReadClient(t, mock)
+	// #244：归属校验不再经过旧 Token A 查单——那条链随旧入口撤下。旧 client 一旦被
+	// 调用就会让下面的用例失败。
+	legacy := &mockBillingClient{err: errors.New("the retired Token A order query must not be reached")}
+	injectMockBillingClient(t, legacy)
+	setWalletReadSwitches(t, true, true)
 
 	// 订单存在但还没有凭据（或仍在预留）：PENDING / 0。
 	w := callWalletMachine(t, machineCaller, "GET", "/api/wallet/recharges/ORD-42/credit", "", GetWischoicerWalletRechargeCredit)
@@ -606,12 +621,16 @@ func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.
 		status int
 		code   string
 	}{
-		"order owned by someone else":  {&service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}, http.StatusNotFound, "ORDER_NOT_FOUND"},
-		"billing unreachable":          {&service.BillingRechargeError{HTTPStatus: 0, Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
-		"billing rejected its token":   {&service.BillingRechargeError{HTTPStatus: http.StatusUnauthorized, Code: service.BillingErrUnauthorized}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
-		"conflicting order":            {&service.BillingRechargeError{HTTPStatus: http.StatusConflict, Code: service.BillingErrOrderConflict}, http.StatusConflict, "ORDER_CONFLICT"},
-		"invalid order number":         {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: service.BillingErrInvalidArgument}, http.StatusBadRequest, "INVALID_ARGUMENT"},
-		"account unavailable upstream": {&service.BillingRechargeError{HTTPStatus: http.StatusForbidden, Code: service.BillingErrCreditUserUnavailable}, http.StatusForbidden, "CREDIT_USER_UNAVAILABLE"},
+		"order owned by someone else": {&service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}, http.StatusNotFound, "ORDER_NOT_FOUND"},
+		"billing unreachable":         {&service.BillingRechargeError{HTTPStatus: 0, Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"billing rejected its token":  {&service.BillingRechargeError{HTTPStatus: http.StatusUnauthorized, Code: service.BillingErrUnauthorized}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"invalid order number":        {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: service.BillingErrInvalidArgument}, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		// 只读查单不会出现这两个码；即便 billing 答了，也按未确认归属处理（503），不透传。
+		"conflicting order":            {&service.BillingRechargeError{HTTPStatus: http.StatusConflict, Code: service.BillingErrOrderConflict}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"account unavailable upstream": {&service.BillingRechargeError{HTTPStatus: http.StatusForbidden, Code: service.BillingErrCreditUserUnavailable}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		// #244：billing 的钱包读链在那一侧被禁用（发送槽缺失或冲突）——这里同样 503。
+		"wallet read chain disabled upstream": {&service.BillingRechargeError{HTTPStatus: http.StatusServiceUnavailable, Code: "WALLET_READ_UNAVAILABLE", Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
+		"wallet history out of cursor secret": {&service.BillingRechargeError{HTTPStatus: http.StatusServiceUnavailable, Code: "ORDER_QUERY_UNAVAILABLE", Retryable: true}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
 		// billing client 对重定向与无法解码的成功包络给出的就是空错误码，不能原样透传成空 code。
 		"billing redirected": {&service.BillingRechargeError{HTTPStatus: http.StatusFound}, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE"},
 		// HTTP 状态可重试时以它为准，不被响应体里捎带的业务码带进终态分支。
@@ -627,6 +646,10 @@ func TestWalletRechargeCredit_ReportsCreditedQuotaForOwnedOrdersOnly(t *testing.
 		assert.NotContains(t, body, "data", name)
 		assert.NotContains(t, strings.ToLower(w.Body.String()), "quota", name)
 	}
+	assert.Nil(t, legacy.lastCreateReq, "the credit endpoint must not use the retired Token A client")
+	assert.Empty(t, legacy.lastGetOrderNo, "the credit endpoint must not use the retired Token A client")
+	assert.Equal(t, 0, legacy.lastListUser, "the credit endpoint must not use the retired Token A client")
+	assert.Zero(t, legacy.promotionCalls, "the credit endpoint must not use the retired Token A client")
 }
 
 // 兑付视图读不到用户时按不存在回应，带稳定 code。
@@ -2101,4 +2124,374 @@ func TestWalletUnifiedAttempt_BillingNotFoundIs404(t *testing.T) {
 	w := callUnifiedAttempt(t, 42, "2A7B9C00000000000000")
 	require.Equal(t, 404, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), `"code":"NOT_FOUND"`)
+}
+
+// ---------------------------------------------------------------------------
+// #244 旧订单入口撤下：旧 handler 第二道闸、只读能力与充值历史、credit 归属改道
+// ---------------------------------------------------------------------------
+
+// mockWalletReadClient 记录只读历史链下发的请求，返回预设结果，用于隔离 billing。
+type mockWalletReadClient struct {
+	calls          int
+	lastListUser   int
+	lastListCursor string
+	lastListLimit  int
+	lastGetOrderNo string
+	lastGetUser    int
+	listResult     *service.BillingListResult
+	order          *service.BillingRechargeOrder
+	err            error
+}
+
+func (m *mockWalletReadClient) ListWalletOrders(ctx context.Context, newApiUserID int, cursor string, limit int) (*service.BillingListResult, error) {
+	m.calls++
+	m.lastListUser, m.lastListCursor, m.lastListLimit = newApiUserID, cursor, limit
+	return m.listResult, m.err
+}
+
+func (m *mockWalletReadClient) GetWalletOrder(ctx context.Context, orderNo string, newApiUserID int) (*service.BillingRechargeOrder, error) {
+	m.calls++
+	m.lastGetOrderNo, m.lastGetUser = orderNo, newApiUserID
+	return m.order, m.err
+}
+
+func injectMockWalletReadClient(t *testing.T, m service.WischoicerWalletReadClient) {
+	t.Helper()
+	wischoicerWalletReadClientMu.Lock()
+	original := wischoicerWalletReadClientInstance
+	wischoicerWalletReadClientInstance = m
+	wischoicerWalletReadClientMu.Unlock()
+	t.Cleanup(func() {
+		wischoicerWalletReadClientMu.Lock()
+		wischoicerWalletReadClientInstance = original
+		wischoicerWalletReadClientMu.Unlock()
+	})
+}
+
+// setWalletReadSwitches 设置钱包 façade 与只读发送槽两个生效开关，cleanup 恢复。
+func setWalletReadSwitches(t *testing.T, walletFacade, walletRead bool) {
+	t.Helper()
+	origFacade, origRead := common.WischoicerWalletRechargeEnabled, common.WischoicerWalletReadEnabled
+	common.WischoicerWalletRechargeEnabled, common.WischoicerWalletReadEnabled = walletFacade, walletRead
+	t.Cleanup(func() {
+		common.WischoicerWalletRechargeEnabled, common.WischoicerWalletReadEnabled = origFacade, origRead
+	})
+}
+
+// 旧建单 / 列表 / 详情的第二道闸：K 关（默认）或钱包 façade 未挂载时，即便 handler 被
+// 误挂载也按路由不存在回应，且不碰任何 billing 调用。闸一开，同一个请求就进入旧逻辑
+// （对照组，证明负例不是被别的分支拦下的）。
+func TestWalletLegacyOrderHandlers_GatedBySwitch(t *testing.T) {
+	mock := &mockBillingClient{
+		order:      &service.BillingRechargeOrder{OrderNo: "LEGACY-1", AmountCents: 1000, Currency: "CNY", Status: "PENDING_PAYMENT"},
+		listResult: &service.BillingListResult{},
+	}
+	injectMockBillingClient(t, mock) // 同时打开 W 与 K（兼容模式）
+	calls := map[string]struct {
+		method, target, body string
+		handler              gin.HandlerFunc
+	}{
+		"create": {"POST", "/api/wallet/recharges", `{"amountCents":1000}`, CreateWischoicerWalletRecharge},
+		"list":   {"GET", "/api/wallet/recharges?limit=5", "", ListWischoicerWalletRecharges},
+		"detail": {"GET", "/api/wallet/recharges/LEGACY-1", "", GetWischoicerWalletRecharge},
+	}
+	legit := walletMachineCaller{userID: 42, params: map[string]string{"orderNo": "LEGACY-1"}}
+
+	// 对照组：K=1 时三条旧入口都进入旧逻辑（到达 Token A client，钱包 ID 取自登录态）。
+	for name, call := range calls {
+		mock.lastCreateReq, mock.lastListUser, mock.lastGetOrderNo = nil, 0, ""
+		w := callWalletMachine(t, legit, call.method, call.target, call.body, call.handler)
+		require.Equal(t, http.StatusOK, w.Code, "%s: %s", name, w.Body.String())
+		switch name {
+		case "create":
+			require.NotNil(t, mock.lastCreateReq, "create must reach the Token A client")
+			assert.Equal(t, 42, mock.lastCreateReq.NewApiUserID)
+		case "list":
+			assert.Equal(t, 42, mock.lastListUser, "list must reach the Token A client")
+		case "detail":
+			assert.Equal(t, "LEGACY-1", mock.lastGetOrderNo, "detail must reach the Token A client")
+			assert.Equal(t, 42, mock.lastGetUser)
+		}
+	}
+
+	// K 关：三条入口一律 404（与路由撤下同形），零 billing 调用。
+	for _, switches := range []struct {
+		name           string
+		wallet, legacy bool
+	}{
+		{"K off (default)", true, false},
+		{"wallet facade off", false, true},
+		{"both off", false, false},
+	} {
+		origFacade, origLegacy := common.WischoicerWalletRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled
+		common.WischoicerWalletRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled = switches.wallet, switches.legacy
+		for name, call := range calls {
+			mock.lastCreateReq, mock.lastListUser, mock.lastGetOrderNo = nil, 0, ""
+			w := callWalletMachine(t, legit, call.method, call.target, call.body, call.handler)
+			require.Equal(t, http.StatusNotFound, w.Code, "%s / %s: %s", switches.name, name, w.Body.String())
+			body := decodeWalletBody(t, w)
+			assert.Equal(t, false, body["success"], "%s / %s", switches.name, name)
+			assert.NotContains(t, body, "data", "%s / %s", switches.name, name)
+			assert.Nil(t, mock.lastCreateReq, "%s / %s: the retired create logic must not run", switches.name, name)
+			assert.Equal(t, 0, mock.lastListUser, "%s / %s: the retired list logic must not run", switches.name, name)
+			assert.Empty(t, mock.lastGetOrderNo, "%s / %s: the retired detail logic must not run", switches.name, name)
+		}
+		common.WischoicerWalletRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled = origFacade, origLegacy
+	}
+}
+
+// 能力接口与路由挂载同源：两个布尔就是 W&&U、W&&K（真值表），data 里只有这两个键，
+// 不带额度、SKU 或任何内部状态；未登录 401。
+func TestWalletRechargeCapabilities_FollowRoutePosture(t *testing.T) {
+	caller := walletMachineCaller{userID: 42}
+	for _, wallet := range []bool{false, true} {
+		for _, unified := range []bool{false, true} {
+			for _, legacy := range []bool{false, true} {
+				origFacade, origUnified, origLegacy := common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled
+				common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled = wallet, unified, legacy
+				w := callWalletMachine(t, caller, "GET", "/api/wallet/recharge-capabilities", "", GetWischoicerWalletRechargeCapabilities)
+				require.Equal(t, http.StatusOK, w.Code, "W/U/K=%t%t%t: %s", wallet, unified, legacy, w.Body.String())
+				body := decodeWalletBody(t, w)
+				assert.Equal(t, true, body["success"])
+				data, ok := body["data"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, map[string]any{
+					"unifiedAvailable": wallet && unified,
+					"legacyAvailable":  wallet && legacy,
+				}, data, "W/U/K=%t%t%t", wallet, unified, legacy)
+				common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled = origFacade, origUnified, origLegacy
+			}
+		}
+	}
+
+	w := callWalletMachine(t, walletMachineCaller{userID: 0}, "GET", "/api/wallet/recharge-capabilities", "", GetWischoicerWalletRechargeCapabilities)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Equal(t, false, decodeWalletBody(t, w)["success"])
+}
+
+// 列表查询串是白名单：伪造的身份/产品参数、重复键、越界 limit 一律 400，绝不静默忽略，
+// 也绝不发出任何 billing 请求（本接口不读的参数不能看起来像被采纳了）。
+func TestWalletRechargeHistory_ListRejectsUnexpectedQuery(t *testing.T) {
+	setWalletReadSwitches(t, true, true)
+	mock := &mockWalletReadClient{listResult: &service.BillingListResult{}}
+	injectMockWalletReadClient(t, mock)
+	caller := walletMachineCaller{userID: 42}
+
+	for name, target := range map[string]string{
+		"ownerId":                    "/api/wallet/recharge-history?ownerId=org-1",
+		"userId":                     "/api/wallet/recharge-history?userId=43",
+		"newApiUserId":               "/api/wallet/recharge-history?newApiUserId=43",
+		"enterpriseId":               "/api/wallet/recharge-history?enterpriseId=org-1",
+		"productId":                  "/api/wallet/recharge-history?productId=entws",
+		"bare unexpected key":        "/api/wallet/recharge-history?newApiUserId",
+		"cursor repeated":            "/api/wallet/recharge-history?cursor=a&cursor=b",
+		"limit repeated":             "/api/wallet/recharge-history?limit=5&limit=6",
+		"limit zero":                 "/api/wallet/recharge-history?limit=0",
+		"limit negative":             "/api/wallet/recharge-history?limit=-1",
+		"limit above the cap":        "/api/wallet/recharge-history?limit=51",
+		"limit not numeric":          "/api/wallet/recharge-history?limit=big",
+		"limit with forged identity": "/api/wallet/recharge-history?limit=5&userId=43",
+	} {
+		w := callWalletMachine(t, caller, "GET", target, "", ListWischoicerWalletRechargeHistory)
+		require.Equal(t, http.StatusBadRequest, w.Code, "%s: %s", name, w.Body.String())
+		body := decodeWalletBody(t, w)
+		assert.Equal(t, false, body["success"], name)
+		assert.NotContains(t, body, "data", name)
+	}
+	assert.Zero(t, mock.calls, "a rejected query must never reach billing")
+}
+
+// 历史列表与详情：钱包 ID 只来自登录态并原样下发给 billing；响应是白名单投影——列表
+// 永不带 codeUrl，详情只在 billing 给出时带 codeUrl；任何 quota / 归属 / 产品 / 来源
+// 字段都不出境。
+func TestWalletRechargeHistory_ProjectsSafeViews(t *testing.T) {
+	setWalletReadSwitches(t, true, true)
+	mock := &mockWalletReadClient{listResult: &service.BillingListResult{
+		Items: []service.BillingRechargeOrder{
+			{OrderNo: "LEG-000000000000000000000000", AmountCents: 1000, Currency: "CNY", Status: "PENDING_PAYMENT",
+				CodeURL: "weixin://wxpay/bizpayurl?pr=test-only", ExpireTime: 1700000900, CreateTime: 1700000000,
+				PayAmountCents: 900, DiscountBasisPoints: 9000},
+			{OrderNo: "2A7B9C00000000000000", AmountCents: 23000, Currency: "CNY", Status: "COMPLETED",
+				CreateTime: 1700000500, PaidTime: 1700000550, PayAmountCents: 23000},
+		},
+		NextCursor: "w1.eyJoIjoxfQ.cafebabe",
+	}}
+	injectMockWalletReadClient(t, mock)
+	caller := walletMachineCaller{userID: 42, params: map[string]string{"orderNo": "2A7B9C00000000000000"}}
+
+	// 列表：cursor / limit 透传，钱包 ID 取自登录态。
+	w := callWalletMachine(t, caller, "GET", "/api/wallet/recharge-history?cursor=w1.eyJoIjoxfQ.deadbeef&limit=7", "", ListWischoicerWalletRechargeHistory)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, 42, mock.lastListUser, "the wallet id must come from the login context")
+	assert.Equal(t, "w1.eyJoIjoxfQ.deadbeef", mock.lastListCursor, "the cursor is passed through verbatim")
+	assert.Equal(t, 7, mock.lastListLimit)
+	body := decodeWalletBody(t, w)
+	assert.Equal(t, true, body["success"])
+	data, ok := body["data"].(map[string]any)
+	require.True(t, ok)
+	assert.Len(t, data, 2, "the list payload carries only items and nextCursor")
+	assert.Equal(t, "w1.eyJoIjoxfQ.cafebabe", data["nextCursor"])
+	items, ok := data["items"].([]any)
+	require.True(t, ok)
+	require.Len(t, items, 2)
+	first, ok := items[0].(map[string]any)
+	require.True(t, ok)
+	for key := range first {
+		assert.Contains(t, []string{"orderNo", "amountCents", "currency", "status", "createTime", "paidTime", "expireTime", "payAmountCents", "discountBasisPoints"}, key, "list items carry only wallet-safe keys")
+	}
+	assert.Equal(t, "LEG-000000000000000000000000", first["orderNo"])
+	assert.Equal(t, float64(1000), first["amountCents"])
+	assert.Equal(t, float64(900), first["payAmountCents"], "legacy orders keep their actual paid amount")
+	assert.Equal(t, float64(9000), first["discountBasisPoints"])
+	assert.Equal(t, float64(1700000000), first["createTime"], "createTime is the real creation time")
+	assert.NotContains(t, first, "codeUrl", "the list never carries a QR code even if billing sent one")
+	// 空页：items 恒为数组而不是 null，nextCursor 为空串。
+	mock.listResult = &service.BillingListResult{}
+	w = callWalletMachine(t, caller, "GET", "/api/wallet/recharge-history", "", ListWischoicerWalletRechargeHistory)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, 20, mock.lastListLimit, "limit defaults to 20")
+	assert.Empty(t, mock.lastListCursor)
+	data = decodeWalletBody(t, w)["data"].(map[string]any)
+	assert.Equal(t, []any{}, data["items"])
+	assert.Equal(t, "", data["nextCursor"])
+
+	// 详情：codeUrl 只在详情出现，查询串必须为空。
+	mock.order = &service.BillingRechargeOrder{OrderNo: "LEG-000000000000000000000000", AmountCents: 1000, Currency: "CNY",
+		Status: "PENDING_PAYMENT", CodeURL: "weixin://wxpay/bizpayurl?pr=test-only", ExpireTime: 1700000900, CreateTime: 1700000000}
+	caller.params = map[string]string{"orderNo": "LEG-000000000000000000000000"}
+	mock.calls = 0
+	w = callWalletMachine(t, caller, "GET", "/api/wallet/recharge-history/LEG-000000000000000000000000", "", GetWischoicerWalletRechargeHistory)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "LEG-000000000000000000000000", mock.lastGetOrderNo)
+	assert.Equal(t, 42, mock.lastGetUser, "the wallet id must come from the login context")
+	detail := decodeWalletBody(t, w)["data"].(map[string]any)
+	for key := range detail {
+		assert.Contains(t, []string{"orderNo", "amountCents", "currency", "status", "createTime", "paidTime", "expireTime", "payAmountCents", "discountBasisPoints", "codeUrl"}, key, "the detail carries only wallet-safe keys")
+	}
+	assert.Equal(t, "weixin://wxpay/bizpayurl?pr=test-only", detail["codeUrl"])
+	assert.Equal(t, float64(1700000900), detail["expireTime"])
+	for _, target := range []string{
+		"/api/wallet/recharge-history/LEG-000000000000000000000000?newApiUserId=43",
+		"/api/wallet/recharge-history/LEG-000000000000000000000000?userId=43",
+	} {
+		w = callWalletMachine(t, caller, "GET", target, "", GetWischoicerWalletRechargeHistory)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "the detail takes no query parameter: %s", target)
+	}
+	assert.Equal(t, 1, mock.calls, "rejected detail requests must never reach billing")
+	for _, orderNo := range []string{"", " LEG-1", "LEG-1 ", strings.Repeat("L", 65)} {
+		caller.params = map[string]string{"orderNo": orderNo}
+		w = callWalletMachine(t, caller, "GET", "/api/wallet/recharge-history/x", "", GetWischoicerWalletRechargeHistory)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "orderNo %q must be rejected locally", orderNo)
+	}
+	assert.Equal(t, 1, mock.calls, "malformed order numbers must never reach billing")
+}
+
+// 历史与 credit 的失败口径：只有「入参非法 400」与「订单不属于本钱包 / 不存在 404」是
+// 业务终态；其余一切（传输、5xx、超时、billing 鉴权失败、未登记码、重定向、响应
+// 损坏）脱敏 503——billing 的 code 与 message 绝不出境，也不回落旧链。
+func TestWalletRechargeHistory_FailuresAreSanitized(t *testing.T) {
+	setWalletReadSwitches(t, true, true)
+	mock := &mockWalletReadClient{}
+	injectMockWalletReadClient(t, mock)
+	caller := walletMachineCaller{userID: 42, params: map[string]string{"orderNo": "LEG-1"}}
+	list := func() *httptest.ResponseRecorder {
+		return callWalletMachine(t, caller, "GET", "/api/wallet/recharge-history", "", ListWischoicerWalletRechargeHistory)
+	}
+	detail := func() *httptest.ResponseRecorder {
+		return callWalletMachine(t, caller, "GET", "/api/wallet/recharge-history/LEG-1", "", GetWischoicerWalletRechargeHistory)
+	}
+	for name, tc := range map[string]struct {
+		err     error
+		status  int
+		message string
+	}{
+		"invalid cursor":       {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: service.BillingErrInvalidArgument}, http.StatusBadRequest, "订单参数有误"},
+		"order not found":      {&service.BillingRechargeError{HTTPStatus: http.StatusNotFound, Code: service.BillingErrOrderNotFound}, http.StatusNotFound, "订单不存在"},
+		"billing unreachable":  {&service.BillingRechargeError{Retryable: true, Message: "dial tcp 127.0.0.1:10104: connection refused (token wallet-secret)"}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"billing rejected":     {&service.BillingRechargeError{HTTPStatus: http.StatusUnauthorized, Code: service.BillingErrUnauthorized}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"read chain disabled":  {&service.BillingRechargeError{HTTPStatus: http.StatusServiceUnavailable, Code: "WALLET_READ_UNAVAILABLE", Retryable: true}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"method not allowed":   {&service.BillingRechargeError{HTTPStatus: http.StatusMethodNotAllowed, Code: "METHOD_NOT_ALLOWED"}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"billing redirected":   {&service.BillingRechargeError{HTTPStatus: http.StatusFound}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"undecodable response": {&service.BillingRechargeError{HTTPStatus: http.StatusOK}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"unregistered code":    {&service.BillingRechargeError{HTTPStatus: http.StatusBadRequest, Code: "SOME_NEW_CODE"}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		// HTTP 状态可重试时以它为准：不被响应体里捎带的业务码带进终态分支（503 而非 404）。
+		"retryable carrying not-found": {&service.BillingRechargeError{HTTPStatus: http.StatusServiceUnavailable, Code: service.BillingErrOrderNotFound, Retryable: true}, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+		"non-billing error":            {errors.New("boom wallet-secret"), http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试"},
+	} {
+		mock.err = tc.err
+		for _, call := range []struct {
+			name string
+			do   func() *httptest.ResponseRecorder
+		}{{"list", list}, {"detail", detail}} {
+			w := call.do()
+			require.Equal(t, tc.status, w.Code, "%s / %s: %s", name, call.name, w.Body.String())
+			body := decodeWalletBody(t, w)
+			assert.Equal(t, false, body["success"], "%s / %s", name, call.name)
+			assert.Equal(t, tc.message, body["message"], "%s / %s", name, call.name)
+			assert.Len(t, body, 2, "%s / %s: an error body carries only success and message", name, call.name)
+			assert.NotContains(t, strings.ToLower(w.Body.String()), "wallet-secret", "%s / %s: no upstream detail may leak", name, call.name)
+			assert.NotContains(t, w.Body.String(), service.BillingErrInvalidArgument, "%s / %s: billing codes stay internal", name, call.name)
+		}
+	}
+}
+
+// 只读链不可用时（发送槽缺失或冲突）不发任何请求、答脱敏 503；钱包 façade 未挂载按路由
+// 不存在回应。credit 的归属校验同理：未确认归属绝不返回到账数据。
+func TestWalletRechargeHistory_NotUsableNeverCallsBilling(t *testing.T) {
+	mock := &mockWalletReadClient{
+		listResult: &service.BillingListResult{Items: []service.BillingRechargeOrder{{OrderNo: "LEG-1"}}},
+		order:      &service.BillingRechargeOrder{OrderNo: "LEG-1"},
+	}
+	injectMockWalletReadClient(t, mock)
+	caller := walletMachineCaller{userID: 42, params: map[string]string{"orderNo": "LEG-1"}}
+
+	setWalletReadSwitches(t, true, false)
+	db := setupWalletMachineTestDB(t)
+	require.NoError(t, db.Create(&model.WischoicerRechargeCredit{
+		OrderNo: "LEG-1", NewAPIUserId: 42, Quota: 500_000, AmountCents: 1000, Currency: "CNY",
+		PaymentProvider: "wischoicer_wechat", Status: model.WischoicerCreditStatusSuccess,
+	}).Error)
+	// credit 是机器端点：持 wallet:read 的 Scoped PAT 调用。
+	creditCaller := walletMachineCaller{userID: 42, pat: true, scopes: []string{"wallet:read"}, params: map[string]string{"orderNo": "LEG-1"}}
+	for name, call := range map[string]struct {
+		target  string
+		handler gin.HandlerFunc
+		caller  walletMachineCaller
+	}{
+		"history list":   {"/api/wallet/recharge-history", ListWischoicerWalletRechargeHistory, caller},
+		"history detail": {"/api/wallet/recharge-history/LEG-1", GetWischoicerWalletRechargeHistory, caller},
+		"credit":         {"/api/wallet/recharges/LEG-1/credit", GetWischoicerWalletRechargeCredit, creditCaller},
+	} {
+		w := callWalletMachine(t, call.caller, "GET", call.target, "", call.handler)
+		require.Equal(t, http.StatusServiceUnavailable, w.Code, "%s: %s", name, w.Body.String())
+		body := decodeWalletBody(t, w)
+		assert.NotContains(t, body, "data", "%s: no credit or history data without a confirmed owner", name)
+		assert.NotContains(t, strings.ToLower(w.Body.String()), "quota", name)
+		if name == "credit" {
+			assert.Equal(t, "UPSTREAM_UNAVAILABLE", body["code"], name)
+		}
+	}
+	assert.Zero(t, mock.calls, "a missing sending slot must not produce any billing request")
+
+	// 钱包 façade 未挂载：历史两条按路由不存在回应（与路由撤下同形），同样零请求。
+	setWalletReadSwitches(t, false, true)
+	for name, call := range map[string]struct {
+		target  string
+		handler gin.HandlerFunc
+	}{
+		"history list":   {"/api/wallet/recharge-history", ListWischoicerWalletRechargeHistory},
+		"history detail": {"/api/wallet/recharge-history/LEG-1", GetWischoicerWalletRechargeHistory},
+	} {
+		w := callWalletMachine(t, caller, "GET", call.target, "", call.handler)
+		assert.Equal(t, http.StatusNotFound, w.Code, "%s: %s", name, w.Body.String())
+		assert.NotContains(t, decodeWalletBody(t, w), "data", name)
+	}
+	assert.Zero(t, mock.calls)
+
+	// 发送槽可用：credit 恢复返回到账事实（对照组）。
+	setWalletReadSwitches(t, true, true)
+	w := callWalletMachine(t, creditCaller, "GET", "/api/wallet/recharges/LEG-1/credit", "", GetWischoicerWalletRechargeCredit)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "SUCCESS", decodeWalletBody(t, w)["data"].(map[string]any)["status"])
+	assert.Equal(t, 42, mock.lastGetUser)
 }
