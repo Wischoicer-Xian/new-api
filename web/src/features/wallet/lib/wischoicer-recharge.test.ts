@@ -45,6 +45,7 @@ import {
   parseWischoicerHistoryPage,
   parseWischoicerPaymentAttempt,
   parseWischoicerUnifiedOrder,
+  pendingRechargeStorageKey,
   readPendingRecharge,
   resolveCreateIntent,
   resolveRecoveryAction,
@@ -208,11 +209,16 @@ describe('wischoicer recharge — RMB formatting', () => {
 })
 
 describe('wischoicer recharge — clientRequestId idempotency & recovery', () => {
+  // #244 R3: an intent always has a subject — the logged-in user it belongs
+  // to — and lives in that user's own storage slot.
+  const USER = '1'
+  const OTHER_USER = '2'
+
   beforeEach(() => {
     installFakeLocalStorage()
   })
   afterEach(() => {
-    clearPendingRecharge()
+    installFakeLocalStorage()
   })
 
   it('mints a unique key per call within the 1–64 char server limit', () => {
@@ -224,51 +230,320 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     expect(b.length).toBeLessThanOrEqual(64)
   })
 
-  it('persists and recovers the in-flight order so refresh does not re-create', () => {
-    expect(readPendingRecharge()).toBeNull()
+  it('persists and recovers the in-flight intent of its user so a refresh does not re-create it', () => {
+    expect(readPendingRecharge(USER)).toBeNull()
     const order = {
       orderNo: 'ORD123',
       clientRequestId: newClientRequestId(),
       amountCents: 10000,
       expireTime: 1_700_000_000,
+      uid: USER,
     }
-    writePendingRecharge(order)
-    expect(readPendingRecharge()).toEqual(order)
+    expect(writePendingRecharge(order)).toBe(true)
+    expect(readPendingRecharge(USER)).toEqual(order)
   })
 
   it('persists the intent BEFORE the orderNo is known (lost-response shape)', () => {
-    // createOrder writes {clientRequestId, amountCents} before the POST; if the
-    // response drops, the row has no orderNo and must still round-trip.
-    expect(readPendingRecharge()).toBeNull()
-    writePendingRecharge({ clientRequestId: 'rc-pre', amountCents: 5000 })
-    const read = readPendingRecharge()
-    expect(read).not.toBeNull()
-    expect(read).toEqual({ clientRequestId: 'rc-pre', amountCents: 5000 })
+    // createOrder writes {clientRequestId, amountCents, uid} before the POST;
+    // if the response drops, the record has no orderNo and must round-trip.
+    expect(readPendingRecharge(USER)).toBeNull()
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-pre',
+        amountCents: 5000,
+        uid: USER,
+      })
+    ).toBe(true)
+    const read = readPendingRecharge(USER)
+    expect(read).toEqual({
+      clientRequestId: 'rc-pre',
+      amountCents: 5000,
+      uid: USER,
+    })
     expect(read?.orderNo).toBeUndefined()
     expect(read?.expireTime).toBeUndefined()
   })
 
-  it('clears the persisted order on terminal resolution', () => {
+  it('never stores an intent without a subject: there is no slot it could be reliably kept in (#244 R3)', () => {
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-no-subject',
+        amountCents: 5000,
+      })
+    ).toBe(false)
+    expect(readPendingRecharge(USER)).toBeNull()
+    // Nor is anything read without a ready identity.
+    expect(readPendingRecharge(null)).toBeNull()
+    expect(
+      (globalThis as { localStorage: Storage }).localStorage.getItem(
+        WISCHOICER_PENDING_RECHARGE_KEY
+      )
+    ).toBeNull()
+  })
+
+  it.each(['rejects', 'silently drops'])(
+    'reports "not stored" when the storage %s the write (#244 R3)',
+    (failure) => {
+      // Quota / private mode: the write may throw, or succeed on the surface
+      // and not land. Both must read as "not stored" — the caller then sends
+      // no order.
+      const real = (globalThis as { localStorage: Storage }).localStorage
+      const descriptor = Object.getOwnPropertyDescriptor(
+        globalThis,
+        'localStorage'
+      )
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: new Proxy(real, {
+          get(target, property) {
+            if (property === 'setItem') {
+              return () => {
+                if (failure === 'rejects') {
+                  throw new Error('QuotaExceededError')
+                }
+              }
+            }
+            const value = Reflect.get(target, property, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        }),
+      })
+      try {
+        const stored = writePendingRecharge({
+          clientRequestId: 'rc-unstored',
+          amountCents: 5000,
+          uid: USER,
+        })
+        expect(stored).toBe(false)
+        expect(readPendingRecharge(USER)).toBeNull()
+      } finally {
+        if (descriptor) {
+          Object.defineProperty(globalThis, 'localStorage', descriptor)
+        }
+      }
+    }
+  )
+
+  it("keeps one slot per user: another user neither reads nor clears this user's intent (#244 R3)", () => {
     writePendingRecharge({
-      orderNo: 'ORD456',
-      clientRequestId: 'rc-x',
+      clientRequestId: 'rc-of-one',
       amountCents: 5000,
-      expireTime: 1_700_000_000,
+      uid: USER,
     })
-    expect(readPendingRecharge()).not.toBeNull()
-    clearPendingRecharge()
-    expect(readPendingRecharge()).toBeNull()
+    expect(readPendingRecharge(OTHER_USER)).toBeNull()
+    expect(
+      clearPendingRecharge({ clientRequestId: 'rc-of-one' }, OTHER_USER)
+    ).toBe(false)
+    // Without a ready identity nothing is cleared at all.
+    expect(clearPendingRecharge({ clientRequestId: 'rc-of-one' }, null)).toBe(
+      false
+    )
+    expect(readPendingRecharge(USER)?.clientRequestId).toBe('rc-of-one')
+  })
+
+  it('clears ONLY the record whose request key matches — a newer intent in the slot stays (#244 R3)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-earlier',
+      amountCents: 5000,
+      uid: USER,
+      orderNo: 'ORD-EARLIER',
+    })
+    writePendingRecharge({
+      clientRequestId: 'rc-newer',
+      amountCents: 10000,
+      uid: USER,
+    })
+    // A late answer for the earlier intent must not take the newer one with it.
+    expect(clearPendingRecharge({ clientRequestId: 'rc-earlier' }, USER)).toBe(
+      false
+    )
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-newer',
+      amountCents: 10000,
+      uid: USER,
+    })
+    expect(clearPendingRecharge({ clientRequestId: 'rc-newer' }, USER)).toBe(
+      true
+    )
+    expect(readPendingRecharge(USER)).toBeNull()
+  })
+
+  it('never lets another request key replace a record whose result is unknown (#244 R3)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-unverified',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+    })
+    // Another tab of the same user still owes a write for an EARLIER order:
+    // that answer must not take the slot over.
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-earlier-order',
+        amountCents: 5000,
+        uid: USER,
+        unified: true,
+        orderNo: 'ORD-EARLIER',
+      })
+    ).toBe(false)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-unverified',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+    })
+    // The record's own answer is still welcome: the same request key.
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-unverified',
+        amountCents: 10000,
+        uid: USER,
+        unified: true,
+        orderNo: 'ORD-UNVERIFIED',
+      })
+    ).toBe(true)
+    expect(readPendingRecharge(USER)?.orderNo).toBe('ORD-UNVERIFIED')
+  })
+
+  it('lets a newer intent take over from a RESOLVED record: a known order is a pointer, not an unknown result (#244 R3)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-resolved',
+      amountCents: 5000,
+      uid: USER,
+      unified: true,
+      orderNo: 'ORD-RESOLVED',
+    })
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-next',
+        amountCents: 3000,
+        uid: USER,
+        unified: true,
+      })
+    ).toBe(true)
+    expect(readPendingRecharge(USER)?.clientRequestId).toBe('rc-next')
+  })
+
+  it("moves a record of the previous build that names this user into this user's slot, dropping the old copy only once the new one is there", () => {
+    const ls = (globalThis as { localStorage: Storage }).localStorage
+    const legacy = {
+      clientRequestId: 'rc-legacy-mine',
+      amountCents: 5000,
+      uid: USER,
+      orderNo: 'ORD-LEGACY',
+    }
+    ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(legacy))
+
+    expect(readPendingRecharge(USER)).toEqual(legacy)
+    expect(
+      JSON.parse(ls.getItem(pendingRechargeStorageKey(USER)) ?? 'null')
+    ).toEqual(legacy)
+    expect(ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY)).toBeNull()
+  })
+
+  it('returns a record of the previous build WITHOUT a subject where it lies — never moved, never cleared (#244 R3)', () => {
+    const ls = (globalThis as { localStorage: Storage }).localStorage
+    const unknown = {
+      clientRequestId: 'rc-legacy-unknown',
+      amountCents: 5000,
+      unified: true,
+    }
+    ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(unknown))
+
+    // Without a ready identity it is nobody's.
+    expect(readPendingRecharge(null)).toBeNull()
+    expect(readPendingRecharge(USER)).toEqual(unknown)
+    expect(ls.getItem(pendingRechargeStorageKey(USER))).toBeNull()
+    // Nothing can be authoritatively known about it: it is never removed.
+    expect(
+      clearPendingRecharge({ clientRequestId: 'rc-legacy-unknown' }, USER)
+    ).toBe(false)
+    expect(ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY)).not.toBeNull()
+
+    // A record with a KNOWN order names an order this build cannot show to be
+    // the current user's: under another account's session the server answers
+    // "not found" for it too, so that answer must not cost the owner the
+    // pointer. It is only ever read, never removed by this build.
+    const known = {
+      clientRequestId: 'rc-legacy-known',
+      amountCents: 5000,
+      unified: true,
+      orderNo: 'ORD-LEGACY',
+    }
+    ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(known))
+    expect(
+      clearPendingRecharge({ clientRequestId: 'rc-legacy-known' }, USER)
+    ).toBe(false)
+    expect(
+      JSON.parse(ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY) ?? 'null')
+    ).toEqual(known)
+  })
+
+  it('clears a record of the previous build only when it names this very user (#244 R3)', () => {
+    const ls = (globalThis as { localStorage: Storage }).localStorage
+    ls.setItem(
+      WISCHOICER_PENDING_RECHARGE_KEY,
+      JSON.stringify({
+        clientRequestId: 'rc-legacy-mine',
+        amountCents: 5000,
+        uid: USER,
+        orderNo: 'ORD-LEGACY-MINE',
+      })
+    )
+    expect(
+      clearPendingRecharge({ clientRequestId: 'rc-legacy-mine' }, OTHER_USER)
+    ).toBe(false)
+    expect(
+      clearPendingRecharge({ clientRequestId: 'rc-legacy-mine' }, USER)
+    ).toBe(true)
+    expect(ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY)).toBeNull()
+  })
+
+  it('leaves a record of the previous build that names ANOTHER user exactly where it is', () => {
+    const ls = (globalThis as { localStorage: Storage }).localStorage
+    const ofOther = {
+      clientRequestId: 'rc-of-other',
+      amountCents: 5000,
+      uid: OTHER_USER,
+    }
+    ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(ofOther))
+
+    expect(readPendingRecharge(USER)).toBeNull()
+    expect(clearPendingRecharge({ clientRequestId: 'rc-of-other' }, USER)).toBe(
+      false
+    )
+    expect(
+      JSON.parse(ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY) ?? 'null')
+    ).toEqual(ofOther)
+  })
+
+  it("lets this user's own slot decide over the previous build's single slot", () => {
+    const ls = (globalThis as { localStorage: Storage }).localStorage
+    ls.setItem(
+      WISCHOICER_PENDING_RECHARGE_KEY,
+      JSON.stringify({
+        clientRequestId: 'rc-stale-tab',
+        amountCents: 5000,
+        uid: USER,
+      })
+    )
+    const own = { clientRequestId: 'rc-own', amountCents: 10000, uid: USER }
+    writePendingRecharge(own)
+
+    expect(readPendingRecharge(USER)).toEqual(own)
+    // Not the same record: the old copy is not this write's to remove.
+    expect(ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY)).not.toBeNull()
   })
 
   it('ignores corrupt persisted data instead of crashing', () => {
     const ls = (globalThis as { localStorage: Storage }).localStorage
-    ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, '{not json')
-    expect(readPendingRecharge()).toBeNull()
+    ls.setItem(pendingRechargeStorageKey(USER), '{not json')
+    expect(readPendingRecharge(USER)).toBeNull()
     ls.setItem(
-      WISCHOICER_PENDING_RECHARGE_KEY,
+      pendingRechargeStorageKey(USER),
       JSON.stringify({ orderNo: 123, clientRequestId: 'x' })
     )
-    expect(readPendingRecharge()).toBeNull()
+    expect(readPendingRecharge(USER)).toBeNull()
   })
 
   it('survives a lost unified create response without producing a duplicate order', () => {
@@ -278,13 +553,18 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     writePendingRecharge({
       clientRequestId: 'rc-lost',
       amountCents: 5000,
+      uid: USER,
       unified: true,
     })
     const capsUnified = { unifiedAvailable: true, legacyAvailable: false }
     // 2) On retry the SAME amount on the unified channel MUST reuse the SAME
     //    key (idempotent re-fetch), never mint a new one that would create a
     //    second pending order.
-    const retry = resolveCreateIntent(readPendingRecharge(), 5000, 'unified')
+    const retry = resolveCreateIntent(
+      readPendingRecharge(USER),
+      5000,
+      'unified'
+    )
     expect(retry).toEqual({
       kind: 'create',
       clientRequestId: 'rc-lost',
@@ -293,7 +573,7 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     // 3) On refresh the orderNo is still unknown, so recovery re-POSTs on the
     //    unified channel with the same key instead of abandoning the order the
     //    server already created.
-    expect(resolveRecoveryAction(readPendingRecharge(), capsUnified)).toBe(
+    expect(resolveRecoveryAction(readPendingRecharge(USER), capsUnified)).toBe(
       'repost-unified'
     )
   })
@@ -303,10 +583,14 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     // may already hold an order under this key. Mount recovery must NOT
     // re-POST it, and NO create attempt — same amount, other amount, other
     // channel — may replay the key or mint a new one over the intent.
-    writePendingRecharge({ clientRequestId: 'rc-legacy', amountCents: 5000 })
+    writePendingRecharge({
+      clientRequestId: 'rc-legacy',
+      amountCents: 5000,
+      uid: USER,
+    })
     const capsCompat = { unifiedAvailable: false, legacyAvailable: true }
     const capsUnified = { unifiedAvailable: true, legacyAvailable: false }
-    const intent = readPendingRecharge()
+    const intent = readPendingRecharge(USER)
     expect(resolveRecoveryAction(intent, capsCompat)).toBe(
       'pending-verification'
     )
@@ -323,9 +607,10 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     }
     // The persisted record is untouched: same key, same amount, no channel
     // flag rewritten onto the unified chain.
-    expect(readPendingRecharge()).toEqual({
+    expect(readPendingRecharge(USER)).toEqual({
       clientRequestId: 'rc-legacy',
       amountCents: 5000,
+      uid: USER,
     })
   })
 
@@ -333,9 +618,10 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     writePendingRecharge({
       clientRequestId: 'rc-uni',
       amountCents: 5000,
+      uid: USER,
       unified: true,
     })
-    const intent = readPendingRecharge()
+    const intent = readPendingRecharge(USER)
     // Identical request: same key (idempotent on the server).
     expect(resolveCreateIntent(intent, 5000, 'unified', true)).toEqual({
       kind: 'create',
@@ -596,8 +882,9 @@ describe('wischoicer recharge — intent decisions (pure)', () => {
         'A'
       )
     ).toBe(true)
-    // Mismatched user, missing uid, or null current uid must never match — so a
-    // foreign / stale intent is never reused or re-POSTed.
+    // Mismatched user, missing uid, or null current uid must never match — a
+    // foreign intent, one of the previous build without a subject, or any
+    // intent without a ready identity is never reused, replayed or cleared.
     expect(
       isIntentForUser(
         { clientRequestId: 'rc', amountCents: 5000, uid: 'A' },
@@ -831,12 +1118,13 @@ describe('wischoicer recharge — authoritative payment & promotion config (#98)
 })
 
 describe('wischoicer recharge — unified intent flag round-trip (#125)', () => {
+  const USER = '42'
   beforeEach(() => {
     installFakeLocalStorage()
     globalThis.sessionStorage?.clear()
   })
   afterEach(() => {
-    clearPendingRecharge()
+    installFakeLocalStorage()
     globalThis.sessionStorage?.clear()
   })
 
@@ -844,19 +1132,23 @@ describe('wischoicer recharge — unified intent flag round-trip (#125)', () => 
     writePendingRecharge({
       clientRequestId: 'crid-unified',
       amountCents: 23000,
-      uid: '42',
+      uid: USER,
       orderNo: '2A7B9C00000000000000',
       expireTime: 1798002000,
       unified: true,
     })
-    const pending = readPendingRecharge()
+    const pending = readPendingRecharge(USER)
     expect(pending?.unified).toBe(true)
     expect(pending?.orderNo).toBe('2A7B9C00000000000000')
   })
 
   it('leaves the flag absent for legacy intents', () => {
-    writePendingRecharge({ clientRequestId: 'crid-legacy', amountCents: 5000 })
-    const pending = readPendingRecharge()
+    writePendingRecharge({
+      clientRequestId: 'crid-legacy',
+      amountCents: 5000,
+      uid: USER,
+    })
+    const pending = readPendingRecharge(USER)
     expect(pending?.unified).toBeUndefined()
   })
 })

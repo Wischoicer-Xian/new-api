@@ -29,14 +29,47 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
+import {
+  useAuthStore,
+  type AuthBundle,
+  type LoginSession,
+} from '@/stores/auth-store'
 
 import { WischoicerRechargeCard } from '../wischoicer-recharge-card'
 
 const i18n = createInstance()
 const PENDING_KEY = 'wischoicer_wallet_pending_recharge'
+// #244 R3: the subject of an intent is the logged-in user of the auth store,
+// and the intent is kept in that user's own slot.
+const USER_ID = 1
+const USER_UID = String(USER_ID)
+const SLOT_KEY = `${PENDING_KEY}:${USER_UID}`
 
 type Call = { url: string; body: unknown }
 let calls: Call[]
+
+/** Log the test user in through the real auth store. */
+function login() {
+  const now = Math.floor(Date.now() / 1000)
+  const session: LoginSession = {
+    sid: 'sid-test',
+    current: true,
+    login_method: 'password',
+    ip: '127.0.0.1',
+    user_agent: 'vitest',
+    created_at: now,
+    last_active_at: now,
+    expires_at: now + 3600,
+  }
+  const bundle: AuthBundle = {
+    access_token: 'test-access-token',
+    token_type: 'Bearer',
+    access_expires_at: now + 3600,
+    user: { id: USER_ID, username: 'user1', role: 1 },
+    session,
+  }
+  useAuthStore.getState().auth.setBundle(bundle)
+}
 
 // #244 capability answers — overridden per test that needs a specific posture.
 let capabilitiesResponse: Record<string, unknown> = {
@@ -96,7 +129,8 @@ beforeEach(async () => {
   })
   calls = []
   localStorage.clear()
-  localStorage.setItem('uid', 'U1')
+  useAuthStore.getState().auth.reset('complete')
+  login()
   capabilitiesStatus = 200
   capabilitiesResponse = {
     success: true,
@@ -107,6 +141,7 @@ beforeEach(async () => {
 afterEach(() => {
   vi.restoreAllMocks()
   localStorage.clear()
+  useAuthStore.getState().auth.reset('complete')
 })
 
 const renderCard = async () => {
@@ -189,7 +224,7 @@ it('entering a whole yuan amount orders exactly that amount', async () => {
     ['/api/wallet/unified-recharges/U230/payment-attempts', undefined],
   ])
   expect(calls[1].body).toEqual({})
-  expect(JSON.parse(localStorage.getItem(PENDING_KEY) ?? '')).toMatchObject({
+  expect(JSON.parse(localStorage.getItem(SLOT_KEY) ?? '')).toMatchObject({
     orderNo: 'U230',
     unified: true,
     codeUrl: 'weixin://wxpay/bizpayurl?pr=u230',
@@ -682,11 +717,11 @@ it('read-only stop-order keeps a stock in-flight order visible with its code, an
     data: { unifiedAvailable: false, legacyAvailable: false },
   }
   localStorage.setItem(
-    PENDING_KEY,
+    SLOT_KEY,
     JSON.stringify({
       clientRequestId: 'rc-ro',
       amountCents: 10000,
-      uid: 'U1',
+      uid: USER_UID,
       orderNo: 'LEG-RO',
     })
   )
@@ -754,11 +789,11 @@ it('read-only stop-order shows a key-only legacy intent as pending verification 
     data: { unifiedAvailable: false, legacyAvailable: false },
   }
   localStorage.setItem(
-    PENDING_KEY,
+    SLOT_KEY,
     JSON.stringify({
       clientRequestId: 'rc-verify-me',
       amountCents: 5000,
-      uid: 'U1',
+      uid: USER_UID,
     })
   )
 
@@ -770,10 +805,10 @@ it('read-only stop-order shows a key-only legacy intent as pending verification 
   expect(screen.getByRole('button', { name: '充值记录' })).toBeVisible()
   expect(screen.queryByRole('button', { name: '¥50' })).toBeNull()
   expect(post).not.toHaveBeenCalled()
-  expect(JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null')).toEqual({
+  expect(JSON.parse(localStorage.getItem(SLOT_KEY) ?? 'null')).toEqual({
     clientRequestId: 'rc-verify-me',
     amountCents: 5000,
-    uid: 'U1',
+    uid: USER_UID,
   })
 })
 
@@ -812,10 +847,10 @@ it('a lost LEGACY response locks ordering: no retry POST, the request key is sho
   fireEvent.click(screen.getByRole('button', { name: '¥50' }))
   expect(calls.length).toBe(1)
   expect(calls[0].url).toBe('/api/wallet/recharges')
-  expect(JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null')).toEqual({
+  expect(JSON.parse(localStorage.getItem(SLOT_KEY) ?? 'null')).toEqual({
     clientRequestId: key,
     amountCents: 5000,
-    uid: 'U1',
+    uid: USER_UID,
   })
 })
 

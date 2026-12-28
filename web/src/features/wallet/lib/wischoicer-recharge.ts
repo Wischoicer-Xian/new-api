@@ -173,18 +173,30 @@ export function formatCentsAsYuan(cents: number): string {
 // Idempotency: stable clientRequestId + pending-order recovery
 // ---------------------------------------------------------------------------
 
-/** localStorage key holding the single in-flight pending order, so a page
- * refresh recovers it instead of placing a duplicate. */
+/** localStorage key an in-flight intent is recovered from after a page
+ * refresh, so the refresh never places a duplicate. Since #244 R3 a user's
+ * intent lives in that user's own slot (`pendingRechargeStorageKey`); the bare
+ * key is the single slot of the previous build — read for migration, never
+ * written by this build. */
 export const WISCHOICER_PENDING_RECHARGE_KEY =
   'wischoicer_wallet_pending_recharge'
+
+/** #244 R3: the intent slot of one logged-in user. A slot per subject means an
+ * account switch on a shared browser neither replays nor clears the previous
+ * user's intent. */
+export function pendingRechargeStorageKey(uid: string): string {
+  return `${WISCHOICER_PENDING_RECHARGE_KEY}:${uid}`
+}
 
 export interface PersistedPendingRecharge {
   clientRequestId: string
   amountCents: number
-  /** The authenticated user this intent belongs to (same value the app sends as
-   * the `New-Api-User` header). Recovery MUST NOT re-POST an intent whose uid
-   * does not match the current user, or user A's leftover intent would be
-   * turned into user B's order under B's session. */
+  /** The logged-in user this intent belongs to (`String(AuthUser.id)`). Only
+   * an intent attributed to the CURRENT user may ever be re-POSTed or cleared:
+   * replaying another user's leftover intent would turn user A's
+   * clientRequestId into user B's order under B's session. Absent only on
+   * records of the previous build, which could not tell who wrote them — such
+   * a record is read, held and left exactly where it is. */
   uid?: string
   /** Filled once the create-order response arrives. Absent while the response
    * is in flight AND after a response was lost — in both cases the create
@@ -243,15 +255,16 @@ function safeLocalStorage(): Storage | null {
   return null
 }
 
-/** Read the persisted in-flight intent, or null if none / corrupt. Only
+/** The record stored under `key`, or null if none / corrupt. Only
  * `clientRequestId` + `amountCents` are required; `orderNo` / `expireTime` are
  * absent until the create-order response arrives. */
-export function readPendingRecharge(): PersistedPendingRecharge | null {
-  const ls = safeLocalStorage()
-  if (!ls) return null
+function readStoredIntent(
+  ls: Storage,
+  key: string
+): PersistedPendingRecharge | null {
   let raw: string | null = null
   try {
-    raw = ls.getItem(WISCHOICER_PENDING_RECHARGE_KEY)
+    raw = ls.getItem(key)
   } catch {
     return null
   }
@@ -293,51 +306,136 @@ export function readPendingRecharge(): PersistedPendingRecharge | null {
   return null
 }
 
-/** Persist the in-flight intent so refresh/retry can recover it. The intent is
- * written BEFORE the create POST (with just clientRequestId + amountCents) and
- * upgraded with orderNo / expireTime once the response arrives. Silent on
- * failure (storage unavailable). */
-export function writePendingRecharge(order: PersistedPendingRecharge): void {
+/** Read the in-flight intent of the logged-in user `uid`, or null when the
+ * user has none (#244 R3). The user's own slot decides; only when it is empty
+ * does the previous build's single slot count:
+ *   - a record it attributed to this user moves into the user's slot;
+ *   - a record without a subject is returned where it lies — nothing can prove
+ *     whose it is, so it is neither moved nor replayed, only read;
+ *   - another user's record is not this user's business: null, untouched.
+ * Without a ready identity nothing is anyone's: null. */
+export function readPendingRecharge(
+  uid: string | null
+): PersistedPendingRecharge | null {
   const ls = safeLocalStorage()
-  if (!ls) return
-  try {
-    const payload: Record<string, unknown> = {
-      clientRequestId: order.clientRequestId,
-      amountCents: order.amountCents,
-    }
-    if (order.uid) {
-      payload.uid = order.uid
-    }
-    if (order.orderNo) {
-      payload.orderNo = order.orderNo
-    }
-    if (typeof order.expireTime === 'number') {
-      payload.expireTime = order.expireTime
-    }
-    if (order.unified === true) {
-      payload.unified = true
-    }
-    if (order.codeUrl) {
-      payload.codeUrl = order.codeUrl
-    }
-    if (typeof order.attemptSeq === 'number' && Number.isFinite(order.attemptSeq)) {
-      payload.attemptSeq = order.attemptSeq
-    }
-    ls.setItem(WISCHOICER_PENDING_RECHARGE_KEY, JSON.stringify(payload))
-  } catch {
-    /* ignore quota / private mode */
+  if (!ls || !uid) return null
+  const own = readStoredIntent(ls, pendingRechargeStorageKey(uid))
+  if (own) return own
+  const legacy = readStoredIntent(ls, WISCHOICER_PENDING_RECHARGE_KEY)
+  if (!legacy) return null
+  if (legacy.uid && legacy.uid !== uid) return null
+  if (legacy.uid) {
+    // Best effort: should the copy fail, the record stays readable where it is.
+    writePendingRecharge(legacy)
   }
+  return legacy
 }
 
-/** Clear the persisted in-flight intent (on terminal success / close / cancel). */
-export function clearPendingRecharge(): void {
+/** Persist the in-flight intent so refresh/retry can recover it. The intent is
+ * written BEFORE the create POST (with just clientRequestId + amountCents) and
+ * upgraded with orderNo / expireTime once the response arrives.
+ *
+ * Returns whether the record is RELIABLY stored: the write did not throw and
+ * the slot reads back the same request key. #244 R3: an intent needs a subject
+ * (it is stored in that user's slot), and `false` means "not stored" — the
+ * caller must then not place the order, because a lost answer could never be
+ * recovered. Once the user's slot holds the record, a leftover copy of the
+ * same record in the previous build's single slot goes away.
+ *
+ * A record whose result is unknown owns the slot until an answer for ITS
+ * request key arrives: no other request key replaces it (#244 R3). The
+ * caller may have read the slot a while ago — another tab of the same user
+ * can have written an intent since — so a write that is not that record's
+ * own answer is reported as "not stored". A RESOLVED record (it names its
+ * order) is a pointer and may be replaced by a newer intent. */
+export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
+  const uid = order.uid
+  if (!uid) return false
   const ls = safeLocalStorage()
-  if (!ls) return
-  try {
-    ls.removeItem(WISCHOICER_PENDING_RECHARGE_KEY)
-  } catch {
-    /* ignore */
+  if (!ls) return false
+  const key = pendingRechargeStorageKey(uid)
+  const current = readStoredIntent(ls, key)
+  if (
+    current &&
+    !current.orderNo &&
+    current.clientRequestId !== order.clientRequestId
+  ) {
+    return false
   }
+  const payload: Record<string, unknown> = {
+    clientRequestId: order.clientRequestId,
+    amountCents: order.amountCents,
+    uid,
+  }
+  if (order.orderNo) {
+    payload.orderNo = order.orderNo
+  }
+  if (typeof order.expireTime === 'number') {
+    payload.expireTime = order.expireTime
+  }
+  if (order.unified === true) {
+    payload.unified = true
+  }
+  if (order.codeUrl) {
+    payload.codeUrl = order.codeUrl
+  }
+  if (
+    typeof order.attemptSeq === 'number' &&
+    Number.isFinite(order.attemptSeq)
+  ) {
+    payload.attemptSeq = order.attemptSeq
+  }
+  try {
+    ls.setItem(key, JSON.stringify(payload))
+  } catch {
+    /* quota / private mode */
+    return false
+  }
+  const stored = readStoredIntent(ls, key)
+  if (!stored || stored.clientRequestId !== order.clientRequestId) {
+    return false
+  }
+  const legacy = readStoredIntent(ls, WISCHOICER_PENDING_RECHARGE_KEY)
+  if (legacy && legacy.clientRequestId === order.clientRequestId) {
+    try {
+      ls.removeItem(WISCHOICER_PENDING_RECHARGE_KEY)
+    } catch {
+      /* ignore */
+    }
+  }
+  return true
+}
+
+/** Clear a persisted in-flight intent — ONLY the record whose request key is
+ * `match.clientRequestId` (#244 R3: an answer that arrives late for an earlier
+ * intent must never delete the newer intent that since took over the slot).
+ * The user's own slot and the previous build's single slot are looked at. In
+ * the latter, only a record that names this very user is removed: a record of
+ * the previous build without a subject can never be shown to be the current
+ * user's — its order may belong to whoever signs in next — so it is left for
+ * good. Returns whether a record was removed. */
+export function clearPendingRecharge(
+  match: { clientRequestId: string },
+  uid: string | null
+): boolean {
+  const ls = safeLocalStorage()
+  if (!ls || !uid) return false
+  let removed = false
+  for (const key of [
+    pendingRechargeStorageKey(uid),
+    WISCHOICER_PENDING_RECHARGE_KEY,
+  ]) {
+    const stored = readStoredIntent(ls, key)
+    if (!stored || stored.clientRequestId !== match.clientRequestId) continue
+    if (key === WISCHOICER_PENDING_RECHARGE_KEY && stored.uid !== uid) continue
+    try {
+      ls.removeItem(key)
+      removed = true
+    } catch {
+      /* ignore */
+    }
+  }
+  return removed
 }
 
 // ---------------------------------------------------------------------------
@@ -415,26 +513,12 @@ export function canReuseIntentKey(
 // Intent decisions (pure) — the core idempotency / recovery invariants
 // ---------------------------------------------------------------------------
 
-/** localStorage key the app stores the authenticated user id under — the same
- * value sent as the `New-Api-User` request header, so it matches the identity
- * the wallet façade derives from UserAuth. */
-const WISCHOICER_USER_ID_STORAGE_KEY = 'uid'
-
-/** Read the current authenticated user id, or null if absent/unreadable. */
-export function getCurrentWischoicerUserId(): string | null {
-  const ls = safeLocalStorage()
-  if (!ls) return null
-  try {
-    const uid = ls.getItem(WISCHOICER_USER_ID_STORAGE_KEY)
-    return uid && uid.length > 0 ? uid : null
-  } catch {
-    return null
-  }
-}
-
-/** Whether a persisted intent belongs to the given user. An intent with no
- * recorded uid (e.g. written before this guard existed) or a null current uid
- * never matches — so a stale or foreign intent is never reused or re-POSTed. */
+/** Whether a persisted intent is attributed to the given user — the only
+ * kind of intent that may be re-POSTed or cleared under that user's session.
+ * An intent with no recorded uid (written by the previous build, which could
+ * not tell who wrote it) or a null current uid never matches: such an intent
+ * is never reused, replayed or cleared — and it holds the user only while its
+ * result is unknown. */
 export function isIntentForUser(
   intent: PersistedPendingRecharge | null,
   uid: string | null
