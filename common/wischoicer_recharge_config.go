@@ -325,14 +325,16 @@ func initWischoicerRechargeConfig() error {
 		}
 	}
 
-	// #244 旧订单入口开关 K：仅原始字符串 "true" 开，其余一律关。非法取值不
-	// fail-fast——关着就是安全态（旧入口撤下），只 Warn 并由姿态日志暴露；绝不
-	// trim、不走 ParseBool，拼错永远开不了。
-	legacyEnabled, legacyInvalid := ParseWischoicerLegacyOrderRoutesEnabled(os.Getenv(EnvWischoicerLegacyOrderRoutesEnabled))
+	// #244 旧订单入口开关 K（RFC v2 §3）：仅原始字符串 "true" 开、"false" 关；缺失、
+	// 空串与其余任何取值一律关并 Warn。非法取值不 fail-fast——关着就是安全态（旧入口
+	// 撤下）；绝不 trim、不走 ParseBool，拼错永远开不了。告警只报类别，不回显原值；
+	// 区分「未配置」与「配了空占位」，两者的处置不同（补配置 / 清掉空值）。
+	legacyRaw, legacySet := os.LookupEnv(EnvWischoicerLegacyOrderRoutesEnabled)
+	legacyEnabled, legacyState := ParseWischoicerLegacyOrderRoutesState(legacyRaw, legacySet)
 	WischoicerLegacyOrderRoutesEnabled = legacyEnabled
-	if legacyInvalid {
-		SysLog(LogText("wischoicer recharge config: %s is set but is neither exactly true nor false; the legacy order routes stay CLOSED",
-			EnvWischoicerLegacyOrderRoutesEnabled))
+	if legacyState.NeedsWarning() {
+		SysWarn(LogText("wischoicer recharge config: %s is %s; the legacy order routes stay CLOSED",
+			EnvWischoicerLegacyOrderRoutesEnabled, legacyState))
 	}
 
 	// #244 钱包只读历史链发送槽：原样读取（billing 侧同样不 trim，两端必须配同一份）。
@@ -344,11 +346,11 @@ func initWischoicerRechargeConfig() error {
 	case !WischoicerWalletRechargeEnabled:
 		// 基址未就绪时没有可用的 billing 地址，发送槽配置了也不可用。
 	case WischoicerBillingWalletReadToken == "":
-		SysLog(LogText("wischoicer recharge config: %s is empty; the wallet read-only history answers 503",
+		SysWarn(LogText("wischoicer recharge config: %s is empty; the wallet read-only history answers 503",
 			EnvWischoicerBillingWalletReadToken))
 	default:
 		if family := walletReadTokenConflict(WischoicerBillingWalletReadToken); family != "" {
-			SysLog(LogText("wischoicer recharge config: %s shares a value with %s; the wallet read-only history answers 503",
+			SysWarn(LogText("wischoicer recharge config: %s shares a value with %s; the wallet read-only history answers 503",
 				EnvWischoicerBillingWalletReadToken, family))
 		} else {
 			WischoicerWalletReadEnabled = true
@@ -359,27 +361,66 @@ func initWischoicerRechargeConfig() error {
 	SysLog(LogText("wischoicer recharge posture: wallet=%t unified=%t legacy=%t wallet_read=%t",
 		WischoicerWalletRechargeEnabled, posture.UnifiedAvailable, posture.LegacyAvailable, WischoicerWalletReadEnabled))
 	for _, warning := range posture.Warnings {
-		SysLog(LogText("wischoicer recharge posture: %s", warning))
+		SysWarn(LogText("wischoicer recharge posture: %s", warning))
 	}
 
 	return nil
 }
 
+// WischoicerLegacyOrderRoutesState 是 K 的解析类别（#244 RFC v2 §3）。只进日志：
+// 用类别名取代原值，拼错的开关或误粘进来的其他内容不会被回显。
+type WischoicerLegacyOrderRoutesState string
+
+const (
+	// LegacyOrderRoutesUnset：变量不存在。
+	LegacyOrderRoutesUnset WischoicerLegacyOrderRoutesState = "unset"
+	// LegacyOrderRoutesEmpty：变量存在但为空串（如照抄了 .env.example 的空占位）。
+	LegacyOrderRoutesEmpty WischoicerLegacyOrderRoutesState = "empty"
+	// LegacyOrderRoutesInvalid：设置了但既不是 true 也不是 false。
+	LegacyOrderRoutesInvalid WischoicerLegacyOrderRoutesState = "invalid"
+	// LegacyOrderRoutesExplicitTrue / LegacyOrderRoutesExplicitFalse：显式姿态，
+	// 不告警（兼容模式另有姿态日志）。
+	LegacyOrderRoutesExplicitTrue  WischoicerLegacyOrderRoutesState = "explicit_true"
+	LegacyOrderRoutesExplicitFalse WischoicerLegacyOrderRoutesState = "explicit_false"
+)
+
+// NeedsWarning 报告该类别是否属于「并非有意关闭」：缺失、空串与非法取值一律关闭并
+// 告警（RFC v2 §3），显式 true/false 是运维选定的姿态。
+func (s WischoicerLegacyOrderRoutesState) NeedsWarning() bool {
+	switch s {
+	case LegacyOrderRoutesUnset, LegacyOrderRoutesEmpty, LegacyOrderRoutesInvalid:
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseWischoicerLegacyOrderRoutesEnabled 解析 K（WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED，
-// #244）：仅原始字符串 "true" 开、其余一律关（含缺失、空串、"false"、"1"/"TRUE"/"T"/"yes"/
+// #244）：仅原始字符串 "true" 开、其余一律关（含空串、"false"、"1"/"TRUE"/"T"/"yes"/
 // " true"/"true "）。不 trim、不使用 strconv.ParseBool——拼错或写宽永远开不了。
-// invalid 报告「设置了但既不是 true 也不是 false」，由调用方 Warn；原值不回显。
-// 导出供配置测试与路由挂载测试共用同一解析口径。
+// invalid 报告「设置了但既不是 true 也不是 false」。导出供配置测试与路由挂载测试共用
+// 同一解析口径；需要区分缺失与空串时用 ParseWischoicerLegacyOrderRoutesState。
 func ParseWischoicerLegacyOrderRoutesEnabled(raw string) (enabled, invalid bool) {
+	enabled, state := ParseWischoicerLegacyOrderRoutesState(raw, true)
+	return enabled, state == LegacyOrderRoutesInvalid
+}
+
+// ParseWischoicerLegacyOrderRoutesState 是 K 的完整解析：set 报告变量是否存在
+// （os.LookupEnv 的 ok），据此区分「未配置」与「配置了但为空」。关停口径与
+// ParseWischoicerLegacyOrderRoutesEnabled 完全一致——除原始 "true" 外没有任何输入能开。
+func ParseWischoicerLegacyOrderRoutesState(raw string, set bool) (enabled bool, state WischoicerLegacyOrderRoutesState) {
+	if !set {
+		return false, LegacyOrderRoutesUnset
+	}
 	switch raw {
 	case "":
-		return false, false
+		return false, LegacyOrderRoutesEmpty
 	case "true":
-		return true, false
+		return true, LegacyOrderRoutesExplicitTrue
 	case "false":
-		return false, false
+		return false, LegacyOrderRoutesExplicitFalse
 	default:
-		return false, true
+		return false, LegacyOrderRoutesInvalid
 	}
 }
 
