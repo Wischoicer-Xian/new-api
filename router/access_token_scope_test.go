@@ -61,6 +61,7 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/auth/logout",
 
 	// 仅独立服务令牌可访问，拒绝个人令牌和控制台会话。
+	"POST /api/internal/wischoicer/identity/lookup",
 	"POST /api/internal/wischoicer/identity",
 	"POST /api/internal/wischoicer/identity/recover",
 	"POST /api/internal/wischoicer/identity/revoke",
