@@ -405,6 +405,75 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
     expect(readPendingRecharge(USER)?.orderNo).toBe('ORD-UNVERIFIED')
   })
 
+  it('never lets a NEW intent take over a record whose result is unknown, not even from its pre-POST write (#244 R3)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-unverified-first',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+    })
+    // Another tab of the same user read an EMPTY slot a moment ago and is
+    // about to place its own order. Its pre-POST write must not be the one
+    // that lands — or two orders would be in flight under two keys.
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-new-in-other-tab',
+        amountCents: 5000,
+        uid: USER,
+        unified: true,
+      })
+    ).toBe(false)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-unverified-first',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+    })
+  })
+
+  it('records that a request under a key was repeated — and a later write for the same order drops the marker (#244 R3)', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-repeated',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+    })
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-repeated',
+        amountCents: 10000,
+        uid: USER,
+        unified: true,
+        retried: true,
+      })
+    ).toBe(true)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-repeated',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+      retried: true,
+    })
+    // The record's own answer names the order — nothing is unknown any more,
+    // so the resolved record carries no marker.
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-repeated',
+        amountCents: 10000,
+        uid: USER,
+        unified: true,
+        orderNo: 'ORD-REPEATED',
+      })
+    ).toBe(true)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-repeated',
+      amountCents: 10000,
+      uid: USER,
+      unified: true,
+      orderNo: 'ORD-REPEATED',
+    })
+  })
+
   it('lets a newer intent take over from a RESOLVED record: a known order is a pointer, not an unknown result (#244 R3)', () => {
     writePendingRecharge({
       clientRequestId: 'rc-resolved',

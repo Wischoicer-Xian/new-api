@@ -206,6 +206,13 @@ export interface PersistedPendingRecharge {
    * amount) while the server reports unified available; a key-only LEGACY
    * intent is never re-POSTed and never re-routed. */
   orderNo?: string
+  /** #244 R3: an identical request under this key was SENT again after the
+   * first one (mount recovery, or the user's retry), and its result is not
+   * known yet. A refusal that arrives late for the FIRST request then says
+   * nothing about the record — the repeated request may have been served — so
+   * the record is kept and held for verification. Dropped once the record
+   * names its order. */
+  retried?: true
   /** Unix seconds — filled from the create-order response's expireTime. */
   expireTime?: number
   /** #125: true when the intent was placed on the unified-checkout façade
@@ -285,6 +292,9 @@ function readStoredIntent(
       }
       if (typeof parsed.orderNo === 'string' && parsed.orderNo.length > 0) {
         out.orderNo = parsed.orderNo
+      } else if (parsed.retried === true) {
+        // Only a record that does not name its order can be awaiting a repeat.
+        out.retried = true
       }
       if (typeof parsed.expireTime === 'number') {
         out.expireTime = parsed.expireTime
@@ -311,7 +321,9 @@ function readStoredIntent(
  * does the previous build's single slot count:
  *   - a record it attributed to this user moves into the user's slot;
  *   - a record without a subject is returned where it lies — nothing can prove
- *     whose it is, so it is neither moved nor replayed, only read;
+ *     whose it is, so it is neither moved nor replayed, only read. (The hook
+ *     moves it into the user's slot only once the server confirmed its order
+ *     under the current session: from then on it is that user's own record.)
  *   - another user's record is not this user's business: null, untouched.
  * Without a ready identity nothing is anyone's: null. */
 export function readPendingRecharge(
@@ -370,6 +382,9 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
   }
   if (order.orderNo) {
     payload.orderNo = order.orderNo
+  }
+  if (order.retried === true && !order.orderNo) {
+    payload.retried = true
   }
   if (typeof order.expireTime === 'number') {
     payload.expireTime = order.expireTime

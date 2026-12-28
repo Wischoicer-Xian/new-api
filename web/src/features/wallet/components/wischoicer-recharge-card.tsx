@@ -72,12 +72,15 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
   // forbids ordering outright; mount recovery in flight blocks it until the
   // intent is either resolved or held. #244 R3: a held intent that cannot be
   // shown to be the current user's is never re-POSTed, not even as the
-  // identical request — offering that retry would only ever fail.
+  // identical request — offering that retry would only ever fail. Nor while
+  // the unified chain is off: the hook refuses the re-POST and never re-routes
+  // a unified intent to the legacy chain.
   const held = recharge.heldIntent
   const unifiedRetryOnly =
     held?.reason === 'unknown-result' &&
     held.channel === 'unified' &&
-    !held.unattributed
+    !held.unattributed &&
+    caps?.unifiedAvailable === true
       ? held
       : null
   // Pre-fill the amount so the visible "Recharge" sends exactly the kept

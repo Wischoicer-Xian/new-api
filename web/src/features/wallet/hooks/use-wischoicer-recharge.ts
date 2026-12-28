@@ -343,6 +343,11 @@ export function useWischoicerRecharge(
     setHeldIntent(null)
   }, [])
 
+  // #244 R3: every intent of this mount whose credit was already reported —
+  // by the ordinary success path or by a late answer. An answer that arrives
+  // late for one of them never repeats the balance refresh.
+  const staleCreditedRef = useRef<Set<number> | null>(null)
+
   // Shared terminal handling: SUCCESS clears the intent and refreshes the
   // balance exactly once (whether reached by poll or by mount recovery); other
   // terminal phases just clear the intent. #244 R3: only the record of the
@@ -358,6 +363,8 @@ export function useWischoicerRecharge(
       clearPendingRecharge(intent, getCurrentWischoicerUserId())
       if (success && !successFiredRef.current) {
         successFiredRef.current = true
+        const creditedIntents = (staleCreditedRef.current ??= new Set<number>())
+        creditedIntents.add(intentVersionRef.current)
         onRechargeSuccess?.()
         toast.success(i18next.t('Recharge successful'))
       }
@@ -369,10 +376,7 @@ export function useWischoicerRecharge(
   // still be true for the user on screen — an earlier order of THIS user was
   // credited — and then the balance is really there: it refreshes, silently,
   // once per earlier intent however many of its reads answer late. An order
-  // that is only paid (still crediting) is not a credit yet. Every earlier
-  // intent is remembered, so its late reads cannot repeat the refresh however
-  // they interleave with those of another earlier intent.
-  const staleCreditedRef = useRef<Set<number> | null>(null)
+  // that is only paid (still crediting) is not a credit yet.
   const settleStaleAnswer = useCallback(
     (stamp: IntentStamp, credited: boolean) => {
       if (!credited) return
@@ -495,6 +499,35 @@ export function useWischoicerRecharge(
   // #125: fetch (or re-fetch) the QR code for the active unified order. The
   // first code and every re-code share one server entry; retries are explicit
   // (user action) so a lost response can never blindly advance a switch.
+  // #244 R3: the live code the slot holds for an order of this very request
+  // key — null when there is none. A create answer and a unified detail never
+  // carry codeUrl; a code that is already live is shown again instead of
+  // switching a new one (every switch closes the previous code).
+  const liveCodeFor = useCallback(
+    (
+      clientRequestId: string,
+      orderNo: string
+    ): { codeUrl: string; attemptSeq?: number } | null => {
+      const subject = getCurrentWischoicerUserId()
+      const record = subject ? readPendingRecharge(subject) : null
+      if (
+        !record ||
+        record.clientRequestId !== clientRequestId ||
+        record.orderNo !== orderNo ||
+        !record.codeUrl
+      ) {
+        return null
+      }
+      return {
+        codeUrl: record.codeUrl,
+        ...(typeof record.attemptSeq === 'number'
+          ? { attemptSeq: record.attemptSeq }
+          : {}),
+      }
+    },
+    []
+  )
+
   const fetchPaymentAttempt = useCallback(
     async (orderNo: string): Promise<WischoicerPaymentAttemptResult> => {
       // #244: the switch entry is a WRITE on the unified chain — read-only
@@ -534,38 +567,58 @@ export function useWischoicerRecharge(
 
       const current = orderRef.current
       if (result.kind === 'code') {
+        // #244 R3: two switches of one order can answer out of order (two
+        // tabs, or two requests in flight). The server numbers them: a code
+        // OLDER than the one the slot already holds was closed by that newer
+        // switch — the newer one is shown and kept, the late answer is
+        // written nowhere.
+        const held = liveCodeFor(clientRequestId, orderNo)
+        const older =
+          !!held &&
+          typeof result.attemptSeq === 'number' &&
+          typeof held.attemptSeq === 'number' &&
+          held.attemptSeq > result.attemptSeq
+        const shown =
+          older && held
+            ? { ...result, codeUrl: held.codeUrl, attemptSeq: held.attemptSeq }
+            : result
+        if (older) setAttemptResult(shown)
         if (current && current.orderNo === orderNo) {
+          const expireUpdate =
+            !older && result.expireTime !== undefined
+              ? { expireTime: result.expireTime }
+              : {}
           const merged = toSafeRechargeView({
             ...current,
-            codeUrl: result.codeUrl,
-            ...(result.expireTime !== undefined
-              ? { expireTime: result.expireTime }
-              : {}),
+            codeUrl: shown.codeUrl,
+            ...expireUpdate,
           })
           orderRef.current = merged
           setOrder(merged)
           // #125 R1 (B-1): persist the live code so a page refresh recovers it
           // instead of issuing a new one (every call may close the old code).
-          attemptSeqRef.current = result.attemptSeq
+          attemptSeqRef.current = shown.attemptSeq
           // #244 R3: only the record of this very intent is upgraded.
-          const pending = readPendingRecharge(stamp.subject)
-          if (
-            pending &&
-            pending.clientRequestId === clientRequestId &&
-            pending.orderNo === orderNo
-          ) {
-            writePendingRecharge({
-              ...pending,
-              uid: stamp.subject,
-              codeUrl: result.codeUrl,
-              attemptSeq: result.attemptSeq,
-            })
+          if (!older) {
+            const pending = readPendingRecharge(stamp.subject)
+            if (
+              pending &&
+              pending.clientRequestId === clientRequestId &&
+              pending.orderNo === orderNo
+            ) {
+              writePendingRecharge({
+                ...pending,
+                uid: stamp.subject,
+                codeUrl: result.codeUrl,
+                attemptSeq: result.attemptSeq,
+              })
+            }
           }
           // #125 R2 (S2): a code now renders in the dialog — clear the stale
           // "QR fetch failed" copy from an earlier failed attempt.
           setError(null)
         }
-        return result
+        return shown
       }
       if (result.kind === 'alreadyPaid') {
         // Authoritative paid discovery during the switch: push the order into
@@ -594,6 +647,7 @@ export function useWischoicerRecharge(
       attemptErrorMessage,
       handleTerminalPhase,
       isStaleAnswer,
+      liveCodeFor,
       settleStaleAnswer,
       stampIntent,
       tickCountdown,
@@ -749,6 +803,27 @@ export function useWischoicerRecharge(
           // amount — idempotent on the server) for an order whose create
           // response dropped; allowed only while the server reports unified
           // available (checked by resolveRecoveryAction above).
+          // #244 R3: the repeat is on record BEFORE it is sent — a refusal that
+          // arrives late for the FIRST request under this key must then leave
+          // the record alone (see createOrder): this request may have been
+          // served. Not on record, not sent.
+          const slotNow = readPendingRecharge(subject)
+          if (slotNow?.clientRequestId !== own.clientRequestId) {
+            // Another tab finished this intent while the probes ran — nothing
+            // is left to repeat.
+            return
+          }
+          // The CURRENT record is rewritten, not the snapshot taken at mount:
+          // another tab may have upgraded it (and hold the code it fetched).
+          if (
+            !slotNow.orderNo &&
+            !writePendingRecharge({ ...slotNow, uid: subject, retried: true })
+          ) {
+            if (holdsUser) {
+              holdIntent(own, 'unknown-result')
+            }
+            return
+          }
           const res = await createWischoicerUnifiedRecharge({
             clientRequestId: own.clientRequestId,
             amountCents: own.amountCents,
@@ -797,19 +872,29 @@ export function useWischoicerRecharge(
         // code the user may already be scanning over there).
         if (isUnified && data && !data.codeUrl) {
           const recovered = data
-          const withCode = [readPendingRecharge(subject), own].find(
-            (record) =>
-              !!record &&
-              record.clientRequestId === own.clientRequestId &&
-              record.orderNo === recovered.orderNo &&
-              !!record.codeUrl
-          )
-          if (withCode?.codeUrl) {
-            data = toSafeRechargeView({ ...data, codeUrl: withCode.codeUrl })
-            attemptSeqRef.current = withCode.attemptSeq
+          const kept =
+            liveCodeFor(own.clientRequestId, recovered.orderNo) ??
+            (own.orderNo === recovered.orderNo && own.codeUrl ? own : null)
+          if (kept?.codeUrl) {
+            data = toSafeRechargeView({ ...data, codeUrl: kept.codeUrl })
+            attemptSeqRef.current = kept.attemptSeq
           }
         }
-        const { safe, nextPhase } = applyOrder(data)
+        const recoveredView = toSafeRechargeView(data)
+        // #244 R3: the slot decides which intent is the current one — in every
+        // tab of this user. Another tab may have moved it on to another intent
+        // while this read was in flight: this answer then belongs to an intent
+        // that is no longer the current one and is not applied. Only a credit
+        // of that earlier order still refreshes the balance, silently.
+        const slotNow = readPendingRecharge(subject)
+        if (slotNow && slotNow.clientRequestId !== own.clientRequestId) {
+          settleStaleAnswer(
+            stamp,
+            getWischoicerRechargePhase(recoveredView.status) === 'success'
+          )
+          return
+        }
+        const { safe, nextPhase } = applyOrder(recoveredView)
         unifiedRef.current = isUnified
         setIsUnified(isUnified)
         releaseHold()
@@ -829,9 +914,16 @@ export function useWischoicerRecharge(
             ? { codeUrl: safe.codeUrl, attemptSeq: attemptSeqRef.current }
             : {}),
         })
-        // Only a recovered unified order with NO reusable code needs its QR
-        // fetched; with a code this mount does not touch the switch entry.
-        if (isUnified && safe.orderNo && !safe.codeUrl) {
+        // Only a recovered unified order that is still payable and has NO
+        // reusable code needs its QR fetched; with a code this mount does not
+        // touch the switch entry — nor for an order that is already terminal
+        // (nothing can be paid with a code for it).
+        if (
+          isUnified &&
+          safe.orderNo &&
+          !safe.codeUrl &&
+          !isWischoicerRechargeTerminal(nextPhase)
+        ) {
           const attempt = await fetchPaymentAttempt(safe.orderNo)
           if (cancelled || isStaleAnswer(stamp)) return
           if (attempt.kind !== 'code' && attempt.kind !== 'alreadyPaid') {
@@ -866,7 +958,9 @@ export function useWischoicerRecharge(
     handleTerminalPhase,
     holdIntent,
     isStaleAnswer,
+    liveCodeFor,
     releaseHold,
+    settleStaleAnswer,
     tickCountdown,
   ])
 
@@ -1030,6 +1124,21 @@ export function useWischoicerRecharge(
         // A fresh key is a new intent: whatever this session issued for an
         // earlier intent is stale against its answers from here on.
         intentVersionRef.current += 1
+      } else if (ownIntent && !ownIntent.orderNo) {
+        // #244 R3: the identical request goes out a second time. That is put
+        // on record first, so a refusal arriving late for the FIRST request
+        // leaves the record alone (see below): this request may have been
+        // served. Not on record, not sent.
+        if (
+          !writePendingRecharge({ ...ownIntent, uid: subject, retried: true })
+        ) {
+          const msg = i18next.t(
+            'Recharge is temporarily unavailable, please try again later'
+          )
+          setError(msg)
+          toast.error(msg)
+          return false
+        }
       }
       const stamp: IntentStamp = {
         subject,
@@ -1038,9 +1147,17 @@ export function useWischoicerRecharge(
       clientRequestIdRef.current = clientRequestId
 
       // A resolved intent is only ever re-fetched for its KNOWN order; remember
-      // that order so a failed re-fetch can keep it on screen.
+      // that order so a failed re-fetch can keep it on screen. #244 R3: only
+      // when it is the order this tab actually has on screen — the slot may
+      // meanwhile name another tab's order (same amount, other key), and that
+      // order must never be shown, polled or cleared under another one's
+      // number.
+      const knownRecord =
+        decision.reused && ownIntent?.orderNo ? ownIntent : null
       const knownOrder =
-        decision.reused && ownIntent?.orderNo ? orderRef.current : null
+        knownRecord && orderRef.current?.orderNo === knownRecord.orderNo
+          ? orderRef.current
+          : null
 
       orderRef.current = null
       setOrder(null)
@@ -1110,9 +1227,25 @@ export function useWischoicerRecharge(
             // unknown result and is dropped. (A repeated request is never
             // `rejected`; a known order is never dropped by a re-fetch.)
             if (!knownOrderKept) {
-              clearPendingRecharge({ clientRequestId }, subject)
-              // A hold without its persisted record is already orphaned.
-              releaseHold()
+              // #244 R3: a refusal speaks for THIS request only. The slot is
+              // read again: once an identical request under the same key went
+              // out again (another tab, or a retry while this one was in
+              // flight), its result is unknown — the record stays and is held.
+              const current = readPendingRecharge(subject)
+              const onRecord =
+                current?.clientRequestId === clientRequestId ? current : null
+              if (onRecord && !onRecord.orderNo && onRecord.retried !== true) {
+                clearPendingRecharge({ clientRequestId }, subject)
+                // A hold without its persisted record is already orphaned.
+                releaseHold()
+              } else if (onRecord) {
+                holdIntent(
+                  onRecord,
+                  onRecord.orderNo ? 'unresolved-order' : 'unknown-result'
+                )
+              } else {
+                releaseHold()
+              }
             }
           } else if (!knownOrderKept) {
             // #244: UNKNOWN result — the server may already hold an order under
@@ -1120,14 +1253,17 @@ export function useWischoicerRecharge(
             // original key and channel; hold the intent on them so no ordinary
             // retry, refresh or channel switch can overwrite it or place a
             // second order.
+            // #244 R3: a record that names an order this tab does NOT have on
+            // screen is no unknown result — that order is still known: it is
+            // held as unreadable, and the record is left exactly as it is.
             holdIntent(
-              {
+              knownRecord ?? {
                 clientRequestId,
                 amountCents,
                 uid: subject,
                 ...(isUnified ? { unified: true } : {}),
               },
-              'unknown-result'
+              knownRecord ? 'unresolved-order' : 'unknown-result'
             )
           }
           if (knownOrder) {
@@ -1161,7 +1297,18 @@ export function useWischoicerRecharge(
         // dismissed it while the request was in flight — so it is the current
         // one again for the code fetch and the terminal handling below.
         clientRequestIdRef.current = clientRequestId
-        const { safe, nextPhase } = applyOrder(outcome.order)
+        // #244 R3: a code the slot already holds for this very order is still
+        // the live one — the same rule as mount recovery (a switch closes the
+        // code the user may already be scanning).
+        const live = isUnified
+          ? liveCodeFor(clientRequestId, outcome.order.orderNo)
+          : null
+        const { safe, nextPhase } = applyOrder(
+          live
+            ? toSafeRechargeView({ ...outcome.order, codeUrl: live.codeUrl })
+            : outcome.order
+        )
+        attemptSeqRef.current = live?.attemptSeq
         unifiedRef.current = isUnified
         setIsUnified(isUnified)
         releaseHold()
@@ -1175,12 +1322,21 @@ export function useWischoicerRecharge(
             orderNo: safe.orderNo,
             expireTime: safe.expireTime,
             ...(isUnified ? { unified: true } : {}),
+            ...(isUnified && safe.codeUrl
+              ? { codeUrl: safe.codeUrl, attemptSeq: attemptSeqRef.current }
+              : {}),
           })
         }
         // A unified order carries no QR code: fetch it right away so the
-        // dialog can render. Failure keeps the order (polling continues) and
+        // dialog can render — unless the live code the slot already held was
+        // kept above. Failure keeps the order (polling continues) and
         // surfaces a safe retryable message.
-        if (isUnified && !isWischoicerRechargeTerminal(nextPhase) && safe.orderNo) {
+        if (
+          isUnified &&
+          !isWischoicerRechargeTerminal(nextPhase) &&
+          safe.orderNo &&
+          !safe.codeUrl
+        ) {
           const attempt = await fetchPaymentAttempt(safe.orderNo)
           if (isStaleAnswer(stamp)) return false
           if (attempt.kind !== 'code' && attempt.kind !== 'alreadyPaid') {
@@ -1216,6 +1372,7 @@ export function useWischoicerRecharge(
       handleTerminalPhase,
       holdIntent,
       isStaleAnswer,
+      liveCodeFor,
       promotionLoading,
       promotionUnavailable,
       releaseHold,
@@ -1224,6 +1381,23 @@ export function useWischoicerRecharge(
       unresolvedIntentMessage,
     ]
   )
+
+  // Forget the order on screen — and nothing else: no persisted record is
+  // touched here.
+  const forgetOrder = useCallback(() => {
+    clientRequestIdRef.current = null
+    unifiedRef.current = false
+    attemptSeqRef.current = undefined
+    setAttemptResult(null)
+    successFiredRef.current = false
+    orderRef.current = null
+    setOrder(null)
+    setIsUnified(false)
+    setPhase('pending_payment')
+    setRemainingSeconds(0)
+    setExpired(false)
+    setError(null)
+  }, [])
 
   const reset = useCallback(() => {
     // #244: a held intent (unknown create result / unreadable order) is never
@@ -1244,19 +1418,24 @@ export function useWischoicerRecharge(
         clearPendingRecharge({ clientRequestId }, subject)
       }
     }
-    clientRequestIdRef.current = null
-    unifiedRef.current = false
-    attemptSeqRef.current = undefined
-    setAttemptResult(null)
-    successFiredRef.current = false
-    orderRef.current = null
-    setOrder(null)
-    setIsUnified(false)
-    setPhase('pending_payment')
-    setRemainingSeconds(0)
-    setExpired(false)
-    setError(null)
-  }, [])
+    forgetOrder()
+  }, [forgetOrder])
+
+  // #244 R3: the login state changed while this hook stayed mounted (the app
+  // normally unmounts or reloads on a switch — this is the backstop). It is
+  // handled the moment the store changes, before anything of the new subject
+  // happens: nothing of the previous subject stays on screen, no record is
+  // touched, and every answer still in flight for the previous login state is
+  // fenced out — also when the same user signs back in before it arrives.
+  // (Only a changed user counts: a token renewal of the same user does not.)
+  useEffect(() => {
+    return useAuthStore.subscribe((state, previous) => {
+      if (state.auth.user?.id === previous.auth.user?.id) return
+      intentVersionRef.current += 1
+      releaseHold()
+      forgetOrder()
+    })
+  }, [forgetOrder, releaseHold])
 
   const clearError = useCallback(() => setError(null), [])
 

@@ -2432,6 +2432,7 @@ describe('useWischoicerRecharge — stop-order & unknown-result recovery (#244)'
         amountCents: 10000,
         uid: String(USER_A),
         unified: true,
+        retried: true,
       })
       unmount()
     }
@@ -2466,6 +2467,7 @@ describe('useWischoicerRecharge — stop-order & unknown-result recovery (#244)'
       amountCents: 10000,
       uid: String(USER_A),
       unified: true,
+      retried: true,
     })
 
     // The same amount: the identical request under the original key. A
@@ -2490,6 +2492,7 @@ describe('useWischoicerRecharge — stop-order & unknown-result recovery (#244)'
       amountCents: 10000,
       uid: String(USER_A),
       unified: true,
+      retried: true,
     })
 
     // Same amount again, and this time the server's answer is the order of
@@ -2547,6 +2550,7 @@ describe('useWischoicerRecharge — stop-order & unknown-result recovery (#244)'
       amountCents: 10000,
       uid: String(USER_A),
       unified: true,
+      retried: true,
     })
 
     // Only the identical request may follow; another amount is refused.
@@ -2781,12 +2785,14 @@ describe('useWischoicerRecharge — subject = login state, late answers (#244 R3
       distinctKeys: new Set(keys).size,
     }).toEqual({ posts: 2, distinctKeys: 1 })
     // Still the very same record: never cleared, never rebuilt, and it names
-    // the logged-in user as its subject.
+    // the logged-in user as its subject. (It also records — #244 R3 — that the
+    // request under this key went out a second time.)
     expect(readPending()).toEqual({
       clientRequestId: originalKey,
       amountCents: 5000,
       uid: String(USER_A),
       unified: true,
+      retried: true,
     })
     expect(result.current.heldIntent?.clientRequestId).toBe(originalKey)
     unmount()
@@ -3024,7 +3030,8 @@ describe('useWischoicerRecharge — subject = login state, late answers (#244 R3
     expect(postedKeys().slice(2)).toEqual([keyA])
     expect(backA.result.current.heldIntent?.clientRequestId).toBe(keyA)
     expect(backA.result.current.pendingVerification).toBe(true)
-    expect(readSlot(String(USER_A))).toEqual(recordA)
+    // A's recovery repeated the request under the original key — on record.
+    expect(readSlot(String(USER_A))).toEqual({ ...recordA, retried: true })
     backA.unmount()
   })
 
@@ -3195,6 +3202,58 @@ describe('useWischoicerRecharge — subject = login state, late answers (#244 R3
       order: result.current.order?.orderNo ?? null,
       persisted: readPending()?.clientRequestId ?? null,
     }).toEqual({ order: null, persisted: null })
+    unmount()
+  }, 20000)
+
+  it('an order dismissed while its CREATE is in flight keeps its intent on record: a lost answer is still held on the original key (#244 R3)', async () => {
+    let answerCreate!: (value: unknown) => void
+    api.unifiedCreate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answerCreate = resolve
+        })
+    )
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle()
+    let creating: Promise<boolean> = Promise.resolve(true)
+    act(() => {
+      creating = result.current.createOrder(5000)
+    })
+    await waitUntil(() => api.unifiedCreate.mock.calls.length === 1)
+    const originalKey = readPending()?.clientRequestId
+
+    // The user dismisses the order while the request is still suspended. The
+    // record is all there is: the server may already hold an order under it.
+    await act(async () => {
+      result.current.reset()
+    })
+    const recordAfterDismiss = readPending()?.clientRequestId ?? null
+
+    // Only now the answer arrives — and it is lost.
+    let ok = true
+    await act(async () => {
+      answerCreate(UNAVAILABLE)
+      ok = await creating
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect({
+      recordAfterDismiss,
+      ok,
+      held: result.current.heldIntent?.clientRequestId ?? null,
+      pendingVerification: result.current.pendingVerification,
+      record: readPending()?.clientRequestId ?? null,
+    }).toEqual({
+      recordAfterDismiss: originalKey,
+      ok: false,
+      held: originalKey,
+      pendingVerification: true,
+      record: originalKey,
+    })
+    // The identical retry repeats the original key and no other.
+    await act(async () => {
+      await result.current.createOrder(5000)
+    })
+    expect(postedKeys()).toEqual([originalKey, originalKey])
     unmount()
   }, 20000)
 
@@ -3996,6 +4055,570 @@ describe('useWischoicerRecharge — subject = login state, late answers (#244 R3
       unmount()
     }
   )
+
+  it.each([
+    ['mount recovery', 'mount'],
+    ['the retry button', 'retry'],
+  ])(
+    'a refusal arriving late for the FIRST request never clears a key whose request was repeated in another tab — the retry keeps the original key (%s) (#244 R3)',
+    async (_label, repeatedVia) => {
+      let answerFirst!: (value: unknown) => void
+      api.unifiedCreate
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answerFirst = resolve
+            })
+        )
+        // Tab B's identical re-POST and its retry: both answers lost.
+        .mockResolvedValue(UNAVAILABLE)
+
+      const tabA = renderHook(() => useWischoicerRecharge())
+      // For the retry-button variant tab B is open BEFORE the first request;
+      // for the other it opens on the unverified intent.
+      const tabB =
+        repeatedVia === 'retry'
+          ? renderHook(() => useWischoicerRecharge())
+          : null
+      await settle()
+      let first: Promise<boolean> = Promise.resolve(true)
+      act(() => {
+        first = tabA.result.current.createOrder(5000)
+      })
+      await waitUntil(() => api.unifiedCreate.mock.calls.length === 1)
+      const originalKey = postedKeys()[0]
+
+      // Tab B repeats the identical request — and that answer is lost too.
+      const other = tabB ?? renderHook(() => useWischoicerRecharge())
+      if (tabB) {
+        await act(async () => {
+          await tabB.result.current.createOrder(5000)
+        })
+      }
+      await waitUntil(() => other.result.current.pendingVerification)
+      expect(postedKeys()).toEqual([originalKey, originalKey])
+
+      // Only now the FIRST request is refused (a gate before persistence) —
+      // which says nothing about the request that was repeated meanwhile.
+      let firstOk = true
+      await act(async () => {
+        answerFirst({
+          status: 429,
+          body: { code: 'RATE_LIMITED', message: '请求过于频繁，请稍后再试' },
+        })
+        firstOk = await first
+      })
+      const recordAfterLateRefusal = readPending()?.clientRequestId ?? null
+
+      // Tab B retries the same amount.
+      await act(async () => {
+        await other.result.current.createOrder(5000)
+      })
+      const keys = postedKeys()
+      expect({
+        firstOk,
+        recordAfterLateRefusal,
+        heldInA: tabA.result.current.heldIntent?.clientRequestId ?? null,
+        posts: keys.length,
+        distinctKeys: new Set(keys).size,
+        recordNow: readPending()?.clientRequestId ?? null,
+      }).toEqual({
+        firstOk: false,
+        recordAfterLateRefusal: originalKey,
+        heldInA: originalKey,
+        posts: 3,
+        distinctKeys: 1,
+        recordNow: originalKey,
+      })
+      tabA.unmount()
+      other.unmount()
+    },
+    20000
+  )
+
+  it('a token renewal of the SAME user while a create is in flight is no login switch: the answer is applied (#244 R3)', async () => {
+    let answerCreate!: (value: unknown) => void
+    api.unifiedCreate
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerCreate = resolve
+          })
+      )
+      .mockResolvedValue({ status: 503, body: undefined })
+    api.unifiedAttempt.mockImplementation((orderNo: string) =>
+      Promise.resolve(qrCode(orderNo))
+    )
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle()
+    let creating: Promise<boolean> = Promise.resolve(false)
+    act(() => {
+      creating = result.current.createOrder(5000)
+    })
+    await waitUntil(() => api.unifiedCreate.mock.calls.length === 1)
+    const keyA = postedKeys()[0]
+
+    // The session bundle is issued again for the very same user.
+    await act(async () => {
+      loginAs(USER_A)
+    })
+    let ok = false
+    await act(async () => {
+      answerCreate(unifiedOrder(201, 'ORD-A-RENEWED', 5000, 'PENDING_PAY'))
+      ok = await creating
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect({
+      ok,
+      orderOnScreen: result.current.order?.orderNo ?? null,
+      record: readSlot(String(USER_A))?.orderNo ?? null,
+    }).toEqual({
+      ok: true,
+      orderOnScreen: 'ORD-A-RENEWED',
+      record: 'ORD-A-RENEWED',
+    })
+    expect(postedKeys()).toEqual([keyA])
+    unmount()
+  })
+
+  it("a re-fetch of a record another tab wrote never puts the order on screen under that record's key — and clears nothing of it (#244 R3)", async () => {
+    seedPending({
+      clientRequestId: 'rc-x-shared-screen',
+      amountCents: 5000,
+      uid: String(USER_A),
+      unified: true,
+      orderNo: 'ORD-X-SHARED-SCREEN',
+    })
+    let xStatus = 'PENDING_PAY'
+    api.unifiedGet.mockImplementation((orderNo: string) =>
+      Promise.resolve(
+        orderNo === 'ORD-X-SHARED-SCREEN'
+          ? unifiedOrder(200, 'ORD-X-SHARED-SCREEN', 5000, xStatus)
+          : unifiedOrder(200, 'ORD-Y-OTHER-TAB', 2000, 'PENDING_PAY')
+      )
+    )
+    api.unifiedAttempt.mockImplementation((orderNo: string) =>
+      Promise.resolve(qrCode(orderNo))
+    )
+    // Tab B's new order, then tab A's failed re-fetch of it.
+    api.unifiedCreate
+      .mockResolvedValueOnce(
+        unifiedOrder(201, 'ORD-Y-OTHER-TAB', 2000, 'PENDING_PAY')
+      )
+      .mockResolvedValueOnce(UNAVAILABLE)
+    const onSuccess = mock()
+
+    const tabA = renderHook(() => useWischoicerRecharge(onSuccess))
+    const tabB = renderHook(() => useWischoicerRecharge(onSuccess))
+    await waitUntil(
+      () => tabA.result.current.order?.orderNo === 'ORD-X-SHARED-SCREEN'
+    )
+    await waitUntil(
+      () => tabB.result.current.order?.orderNo === 'ORD-X-SHARED-SCREEN'
+    )
+    // Tab B orders another amount: the slot now names that order.
+    let ok = false
+    await act(async () => {
+      ok = await tabB.result.current.createOrder(2000)
+    })
+    expect(ok).toBe(true)
+    const recordOfY = readPending()
+    expect(recordOfY).toMatchObject({
+      amountCents: 2000,
+      orderNo: 'ORD-Y-OTHER-TAB',
+    })
+
+    // Tab A still shows X, but clicking Y's amount re-fetches Y's record —
+    // and that read does not answer.
+    await act(async () => {
+      ok = await tabA.result.current.createOrder(2000)
+    })
+    expect(ok).toBe(false)
+    const afterFailedRefetch = {
+      orderOnScreen: tabA.result.current.order?.orderNo ?? null,
+      heldOrder: tabA.result.current.heldIntent?.orderNo ?? null,
+      record: readPending()?.orderNo ?? null,
+    }
+    // X is paid meanwhile. Nothing in tab A may settle or clear Y's record.
+    xStatus = 'COMPLETED'
+    await settle(3400)
+    expect({
+      afterFailedRefetch,
+      recordAfterXPaid: readPending()?.orderNo ?? null,
+      createPosts: api.unifiedCreate.mock.calls.length,
+    }).toEqual({
+      afterFailedRefetch: {
+        orderOnScreen: null,
+        heldOrder: 'ORD-Y-OTHER-TAB',
+        record: 'ORD-Y-OTHER-TAB',
+      },
+      recordAfterXPaid: 'ORD-Y-OTHER-TAB',
+      createPosts: 2,
+    })
+    tabA.unmount()
+    tabB.unmount()
+  }, 20000)
+
+  it.each([
+    ['PENDING_PAY', 0],
+    ['COMPLETED', 1],
+  ])(
+    'two tabs: a recovery that arrives after the other tab moved the slot to another intent is not applied — order status %s (#244 R3)',
+    async (lateStatus, expectedRefreshes) => {
+      seedPending({
+        clientRequestId: 'rc-x-displaced',
+        amountCents: 5000,
+        uid: String(USER_A),
+        unified: true,
+        orderNo: 'ORD-X-DISPLACED',
+      })
+      // Tab 1 mounts first; its read of the order stays suspended.
+      let answerTab1!: (value: unknown) => void
+      api.unifiedGet
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answerTab1 = resolve
+            })
+        )
+        .mockImplementation((orderNo: string) =>
+          Promise.resolve(
+            unifiedOrder(
+              200,
+              orderNo,
+              orderNo === 'ORD-Y-DISPLACED' ? 2000 : 5000,
+              'PENDING_PAY'
+            )
+          )
+        )
+      api.unifiedCreate.mockResolvedValue(
+        unifiedOrder(201, 'ORD-Y-DISPLACED', 2000, 'PENDING_PAY')
+      )
+      api.unifiedAttempt.mockImplementation((orderNo: string) =>
+        Promise.resolve(qrCode(orderNo))
+      )
+      const onSuccess = mock()
+
+      const tab1 = renderHook(() => useWischoicerRecharge(onSuccess))
+      await waitUntil(() => api.unifiedGet.mock.calls.length === 1)
+      // Tab 2 recovers the order; the user dismisses it there and orders
+      // another amount.
+      const tab2 = renderHook(() => useWischoicerRecharge(onSuccess))
+      await waitUntil(
+        () => tab2.result.current.order?.orderNo === 'ORD-X-DISPLACED'
+      )
+      act(() => {
+        tab2.result.current.reset()
+      })
+      await act(async () => {
+        await tab2.result.current.createOrder(2000)
+      })
+      const switchedBefore = api.unifiedAttempt.mock.calls.map(
+        ([orderNo]) => orderNo
+      )
+      // Tab 2 fetched the code of the order it recovered, then Y's.
+      expect(switchedBefore).toEqual(['ORD-X-DISPLACED', 'ORD-Y-DISPLACED'])
+
+      // Only now tab 1's read answers.
+      await act(async () => {
+        answerTab1(
+          unifiedOrder(200, 'ORD-X-DISPLACED', 5000, lateStatus as string)
+        )
+        await new Promise((r) => setTimeout(r, 20))
+      })
+      expect({
+        orderInTab1: tab1.result.current.order?.orderNo ?? null,
+        switched: api.unifiedAttempt.mock.calls.map(([orderNo]) => orderNo),
+        record: readPending()?.orderNo ?? null,
+        refreshes: onSuccess.mock.calls.length,
+      }).toEqual({
+        orderInTab1: null,
+        switched: ['ORD-X-DISPLACED', 'ORD-Y-DISPLACED'],
+        record: 'ORD-Y-DISPLACED',
+        refreshes: expectedRefreshes,
+      })
+      tab1.unmount()
+      tab2.unmount()
+    },
+    20000
+  )
+
+  it('clicking the same amount again re-fetches the known order but keeps the code that is already live — no second switch (#244 R3)', async () => {
+    const liveCode = 'weixin://wxpay/bizpayurl?pr=already-live'
+    seedPending({
+      clientRequestId: 'rc-same-again',
+      amountCents: 5000,
+      uid: String(USER_A),
+      unified: true,
+      orderNo: 'ORD-SAME-AGAIN',
+      codeUrl: liveCode,
+      attemptSeq: 1,
+    })
+    api.unifiedGet.mockResolvedValue(
+      unifiedOrder(200, 'ORD-SAME-AGAIN', 5000, 'PENDING_PAY')
+    )
+    api.unifiedCreate.mockResolvedValue(
+      unifiedOrder(201, 'ORD-SAME-AGAIN', 5000, 'PENDING_PAY')
+    )
+    let switches = 0
+    api.unifiedAttempt.mockImplementation((orderNo: string) => {
+      switches += 1
+      return Promise.resolve({
+        status: 201,
+        body: {
+          orderNo,
+          attemptSeq: switches + 1,
+          codeUrl: `weixin://wxpay/bizpayurl?pr=switched-${switches}`,
+          expireTime: expireIn(),
+        },
+      })
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await waitUntil(() => result.current.order?.orderNo === 'ORD-SAME-AGAIN')
+    expect({ switches, code: result.current.order?.codeUrl }).toEqual({
+      switches: 0,
+      code: liveCode,
+    })
+
+    await act(async () => {
+      await result.current.createOrder(5000)
+    })
+    expect({
+      switches,
+      codeOnScreen: result.current.order?.codeUrl,
+      codeInSlot: readPending()?.codeUrl,
+      seqInSlot: readPending()?.attemptSeq,
+    }).toEqual({
+      switches: 0,
+      codeOnScreen: liveCode,
+      codeInSlot: liveCode,
+      seqInSlot: 1,
+    })
+    unmount()
+  })
+
+  it('two code switches of one order answering out of order: the OLDER code never replaces the newer one — not on screen, not in the slot (#244 R3)', async () => {
+    seedPending({
+      clientRequestId: 'rc-seq-race',
+      amountCents: 5000,
+      uid: String(USER_A),
+      unified: true,
+      orderNo: 'ORD-SEQ-RACE',
+    })
+    api.unifiedGet.mockResolvedValue(
+      unifiedOrder(200, 'ORD-SEQ-RACE', 5000, 'PENDING_PAY')
+    )
+    // Two tabs recover the codeless order at once: two switches in flight.
+    const answerSwitches: Array<(value: unknown) => void> = []
+    api.unifiedAttempt.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answerSwitches.push(resolve)
+        })
+    )
+    const codeOf = (attemptSeq: number) => ({
+      status: 201,
+      body: {
+        orderNo: 'ORD-SEQ-RACE',
+        attemptSeq,
+        codeUrl: `weixin://wxpay/bizpayurl?pr=seq-${attemptSeq}`,
+        expireTime: expireIn(),
+      },
+    })
+
+    const tabA = renderHook(() => useWischoicerRecharge())
+    const tabB = renderHook(() => useWischoicerRecharge())
+    await waitUntil(() => answerSwitches.length >= 2)
+    // The SECOND switch answers first; the FIRST one — closed by the second —
+    // answers last.
+    await act(async () => {
+      answerSwitches[1](codeOf(2))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    const afterNewer = {
+      seqInSlot: readPending()?.attemptSeq,
+      tabB: tabB.result.current.order?.codeUrl,
+    }
+    await act(async () => {
+      answerSwitches[0](codeOf(1))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect({
+      afterNewer,
+      seqInSlot: readPending()?.attemptSeq,
+      codeInSlot: readPending()?.codeUrl,
+      tabA: tabA.result.current.order?.codeUrl,
+      tabB: tabB.result.current.order?.codeUrl,
+    }).toEqual({
+      afterNewer: {
+        seqInSlot: 2,
+        tabB: 'weixin://wxpay/bizpayurl?pr=seq-2',
+      },
+      seqInSlot: 2,
+      codeInSlot: 'weixin://wxpay/bizpayurl?pr=seq-2',
+      tabA: 'weixin://wxpay/bizpayurl?pr=seq-2',
+      tabB: 'weixin://wxpay/bizpayurl?pr=seq-2',
+    })
+    tabA.unmount()
+    tabB.unmount()
+  })
+
+  it('a normal success and a late answer of the SAME intent refresh the balance once in total (#244 R3)', async () => {
+    api.unifiedCreate.mockResolvedValue(
+      unifiedOrder(201, 'ORD-CREDIT-TWICE', 5000, 'PENDING_PAY')
+    )
+    api.unifiedAttempt.mockImplementation((orderNo: string) =>
+      Promise.resolve(qrCode(orderNo))
+    )
+    const answerPolls: Array<(value: unknown) => void> = []
+    api.unifiedGet.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answerPolls.push(resolve)
+        })
+    )
+    const onSuccess = mock()
+    const { result, unmount } = renderHook(() =>
+      useWischoicerRecharge(onSuccess)
+    )
+    await settle()
+    await act(async () => {
+      await result.current.createOrder(5000)
+    })
+    // Two reads of the order are in flight at once (a slow network).
+    await waitUntil(() => answerPolls.length >= 2)
+
+    // The first answers: credited — the ordinary path refreshes once.
+    await act(async () => {
+      answerPolls[0](unifiedOrder(200, 'ORD-CREDIT-TWICE', 5000, 'COMPLETED'))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(result.current.phase).toBe('success')
+    await act(async () => {
+      result.current.reset()
+    })
+    // The older read answers afterwards: the same credit, reported again.
+    await act(async () => {
+      answerPolls[1](unifiedOrder(200, 'ORD-CREDIT-TWICE', 5000, 'COMPLETED'))
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(onSuccess.mock.calls.length).toBe(1)
+    unmount()
+  }, 20000)
+
+  it('a recovered order that is already terminal fetches no code — its credit still refreshes the balance', async () => {
+    seedPending({
+      clientRequestId: 'rc-already-done',
+      amountCents: 5000,
+      uid: String(USER_A),
+      unified: true,
+      orderNo: 'ORD-ALREADY-DONE',
+    })
+    api.unifiedGet.mockResolvedValue(
+      unifiedOrder(200, 'ORD-ALREADY-DONE', 5000, 'COMPLETED')
+    )
+    const onSuccess = mock()
+    const { result, unmount } = renderHook(() =>
+      useWischoicerRecharge(onSuccess)
+    )
+    await waitUntil(() => result.current.phase === 'success')
+    expect({
+      switches: api.unifiedAttempt.mock.calls.length,
+      refreshes: onSuccess.mock.calls.length,
+      record: readPending(),
+    }).toEqual({ switches: 0, refreshes: 1, record: null })
+    unmount()
+  })
+
+  it("the login state changing while a hold is on screen: nothing of the previous user's hold stays visible (#244 R3)", async () => {
+    api.unifiedCreate.mockResolvedValue(UNAVAILABLE)
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle()
+    await act(async () => {
+      await result.current.createOrder(5000)
+    })
+    expect(result.current.pendingVerification).toBe(true)
+    const recordA = readSlot(String(USER_A))
+
+    // Another user signs in on the card that is still mounted.
+    await act(async () => {
+      loginAs(USER_B)
+    })
+    expect({
+      held: result.current.heldIntent,
+      pendingVerification: result.current.pendingVerification,
+      recordOfA: readSlot(String(USER_A)),
+      recordOfB: readSlot(String(USER_B)),
+    }).toEqual({
+      held: null,
+      pendingVerification: false,
+      recordOfA: recordA,
+      recordOfB: null,
+    })
+    unmount()
+  })
+
+  it("A→B→A while a create is in flight: the answer of A's earlier login state is not written back (#244 R3)", async () => {
+    let answerOfA!: (value: unknown) => void
+    api.unifiedCreate
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answerOfA = resolve
+          })
+      )
+      .mockResolvedValue({ status: 503, body: undefined })
+    let switches = 0
+    api.unifiedAttempt.mockImplementation(() => {
+      switches += 1
+      return Promise.resolve(qrCode('ORD-A-OLD-SESSION'))
+    })
+
+    const { result, unmount } = renderHook(() => useWischoicerRecharge())
+    await settle()
+    let creating: Promise<boolean> = Promise.resolve(true)
+    act(() => {
+      creating = result.current.createOrder(5000)
+    })
+    await waitUntil(() => api.unifiedCreate.mock.calls.length === 1)
+    const keyA = postedKeys()[0]
+
+    // A signs out, B signs in, B signs out, A signs back in — all while the
+    // request of A's earlier login state is still in flight.
+    await act(async () => {
+      loginAs(USER_B)
+    })
+    await act(async () => {
+      loginAs(USER_A)
+    })
+    let ok = true
+    await act(async () => {
+      answerOfA(unifiedOrder(201, 'ORD-A-OLD-SESSION', 5000, 'PENDING_PAY'))
+      ok = await creating
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect({
+      ok,
+      orderOnScreen: result.current.order?.orderNo ?? null,
+      switches,
+      recordOfA: readSlot(String(USER_A)),
+      recordOfB: readSlot(String(USER_B)),
+    }).toEqual({
+      ok: false,
+      orderOnScreen: null,
+      switches: 0,
+      recordOfA: {
+        clientRequestId: keyA,
+        amountCents: 5000,
+        uid: String(USER_A),
+        unified: true,
+      },
+      recordOfB: null,
+    })
+    unmount()
+  })
 
   it('reset clears only the intent this session adopted: a record it never adopted stays (#244 R3)', async () => {
     const expireTime = expireIn()

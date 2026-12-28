@@ -962,6 +962,43 @@ it('a key-only intent of the previous build that names no user is held for verif
   expect(localStorage.getItem(SLOT_KEY)).toBeNull()
 })
 
+it('compat mode (unified off): a held key-only UNIFIED intent offers no retry — the identical re-POST has nowhere to go (#244 R3)', async () => {
+  mockReads()
+  const post = vi.spyOn(api, 'post')
+  capabilitiesResponse = {
+    success: true,
+    data: { unifiedAvailable: false, legacyAvailable: true },
+  }
+  localStorage.setItem(
+    SLOT_KEY,
+    JSON.stringify({
+      clientRequestId: 'rc-held-unified',
+      amountCents: 5000,
+      uid: USER_UID,
+      unified: true,
+    })
+  )
+
+  await renderCard()
+  await screen.findByText('您有一笔充值正在核实中，请查看充值记录或联系客服。')
+  expect(screen.getByText('rc-held-unified')).toBeVisible()
+  // The hook refuses the identical unified re-POST while the unified chain is
+  // off, and never re-routes the intent to the legacy chain: the card must
+  // not offer a retry that can only fail. In compat mode the six tiers ARE
+  // the ordering controls (there is no custom amount input).
+  expect(screen.queryByLabelText('自定义金额（¥1 - ¥100000）')).toBeNull()
+  for (const name of ['¥10', '¥20', '¥50', '¥100', '¥200', '¥500']) {
+    expect(screen.getByRole('button', { name })).toBeDisabled()
+  }
+  expect(post).not.toHaveBeenCalled()
+  expect(JSON.parse(localStorage.getItem(SLOT_KEY) ?? 'null')).toEqual({
+    clientRequestId: 'rc-held-unified',
+    amountCents: 5000,
+    uid: USER_UID,
+    unified: true,
+  })
+})
+
 it('renders nothing while the capabilities endpoint is unreachable (fail-closed hide)', async () => {
   mockReads()
   capabilitiesStatus = 503
