@@ -34,6 +34,7 @@ type featureUsageRow struct {
 	BizTaskTitle  string
 	SubTaskID     string
 	AccountID     string
+	AppUserID     string
 	BillingStage  string
 	// ProviderTaskID 取 other.provider_task_id（上游真实任务 ID，仅异步任务日志有；request 阶段为空）。
 	ProviderTaskID string
@@ -111,6 +112,7 @@ func loadSelfAttributedLogs(userId int, startTimestamp, endTimestamp int64, incl
 			BizTaskTitle:   attr.BizTaskTitle,
 			SubTaskID:      attr.SubTaskID,
 			AccountID:      attr.AccountID,
+			AppUserID:      attr.AppUserID,
 			BillingStage:   common.WischoicerMapString(w, "billing_stage"),
 			ProviderTaskID: common.WischoicerMapString(otherMap, "provider_task_id"),
 			SnapRequestID:  common.WischoicerMapString(w, "request_id"),
@@ -272,6 +274,7 @@ type FeatureUsageTaskAgg struct {
 	FeatureCode  string  `json:"feature_code"`
 	FeatureName  string  `json:"feature_name"`
 	TokenID      int     `json:"token_id"`
+	AppUserID    string  `json:"app_user_id"`
 	LogID        int64   `json:"log_id"`
 	RequestCount int     `json:"request_count"`
 	Quota        int     `json:"quota"`
@@ -297,6 +300,7 @@ type FeatureUsageTasksFilter struct {
 	OperationCode       string
 	TokenID             int
 	IncludeUnattributed bool
+	SplitByToken        bool
 }
 
 // GetFeatureUsageTasks 按业务任务聚合（RFC §4.2）。聚合键 feature_code + biz_task_id，不支持 uncategorized。
@@ -312,6 +316,7 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 		featureCode  string
 		featureName  string
 		tokenID      int
+		appUserID    string
 		title        string
 		requestCount int
 		quota        int
@@ -340,6 +345,9 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 			continue
 		}
 		key := r.FeatureCode + "\x00" + r.BizTaskID
+		if filter.SplitByToken {
+			key += "\x00" + strconv.Itoa(r.Log.TokenId)
+		}
 		if r.FeatureCode == "" && r.BizTaskID == "" {
 			key = "unattributed\x00" + strconv.Itoa(r.Log.TokenId) + "\x00" + strconv.Itoa(r.Log.Id)
 		}
@@ -350,12 +358,16 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 				featureCode: r.FeatureCode,
 				featureName: common.WischoicerFeatureDisplayName(r.FeatureCode),
 				tokenID:     r.Log.TokenId,
+				appUserID:   r.AppUserID,
 				logID:       int64(r.Log.Id),
 			}
 			tasks[key] = acc
 		}
 		if acc.featureName == "" {
 			acc.featureName = r.FeatureName
+		}
+		if acc.appUserID == "" {
+			acc.appUserID = r.AppUserID
 		}
 		if acc.title == "" {
 			acc.title = r.BizTaskTitle
@@ -380,6 +392,7 @@ func GetFeatureUsageTasks(userId int, startTimestamp, endTimestamp int64, filter
 			FeatureCode:  acc.featureCode,
 			FeatureName:  acc.featureName,
 			TokenID:      acc.tokenID,
+			AppUserID:    acc.appUserID,
 			LogID:        acc.logID,
 			RequestCount: acc.requestCount,
 			Quota:        acc.quota,
@@ -426,6 +439,7 @@ type FeatureUsageDetailItem struct {
 	ModelName         string  `json:"-"`
 	TokenName         string  `json:"token_name"`
 	TokenID           int     `json:"token_id"`
+	AppUserID         string  `json:"app_user_id"`
 	Quota             int     `json:"quota"`
 	CostRMB           float64 `json:"cost_rmb"`
 	PromptTokens      int     `json:"prompt_tokens"`
@@ -536,6 +550,7 @@ func GetFeatureUsageDetails(userId int, startTimestamp, endTimestamp int64, filt
 			ModelName:         r.Log.ModelName,
 			TokenName:         r.Log.TokenName,
 			TokenID:           r.Log.TokenId,
+			AppUserID:         r.AppUserID,
 			Quota:             signed,
 			CostRMB:           featureUsageCostRMB(signed),
 			PromptTokens:      r.Log.PromptTokens,
