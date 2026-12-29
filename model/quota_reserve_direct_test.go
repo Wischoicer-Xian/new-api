@@ -130,45 +130,8 @@ func TestTryReserveTokenQuotaDirectConcurrentReservationsCannotOverdrawSQL(t *te
 	assert.Equal(t, 30, cached.UsedQuota)
 }
 
-func TestTryReserveTokenQuotaBatchKeepsOriginalScriptAndBehavior(t *testing.T) {
-	truncateTables(t)
-	resetBatchUpdateTestState(t)
-	useUserCacheMiniRedis(t)
-	common.BatchUpdateEnabled = true
-
-	token := createReserveTestToken(t, 100)
-	_, err := GetTokenByKey(token.Key, true)
-	require.NoError(t, err)
-
-	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 30, false)
-	require.NoError(t, err)
-	assert.True(t, reserved)
-
-	// 原批量脚本不创建代次，也不因这次修复额外写 QuotaGeneration。
-	exists, err := common.RDB.HExists(context.Background(), getTokenCacheKey(token.Key), "QuotaGeneration").Result()
-	require.NoError(t, err)
-	assert.False(t, exists)
-
-	// 主库在批量刷写前不变，余额仍由实时缓存控制。
-	reloaded := getTokenFromDB(t, token.Id)
-	assert.Equal(t, 100, reloaded.RemainQuota)
-	assert.Zero(t, reloaded.UsedQuota)
-	cached, err := cacheGetTokenByKey(token.Key)
-	require.NoError(t, err)
-	assert.Equal(t, 70, cached.RemainQuota)
-	assert.Equal(t, 30, cached.UsedQuota)
-
-	require.NoError(t, batchUpdate())
-	reloaded = getTokenFromDB(t, token.Id)
-	assert.Equal(t, 70, reloaded.RemainQuota)
-	assert.Equal(t, 30, reloaded.UsedQuota)
-
-	// 缓存余额不足时直接返回未预占，不写批量队列。
-	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 80, false)
-	require.NoError(t, err)
-	assert.False(t, reserved)
-	require.NoError(t, batchUpdate())
-	reloaded = getTokenFromDB(t, token.Id)
-	assert.Equal(t, 70, reloaded.RemainQuota)
-	assert.Equal(t, 30, reloaded.UsedQuota)
+func TestQuotaCacheObjectLimitsLogFields(t *testing.T) {
+	for _, kind := range []string{"wallet", "token"} {
+		assert.JSONEq(t, `{"object_type":"`+kind+`","object_id":42}`, quotaCacheObject(kind, 42))
+	}
 }

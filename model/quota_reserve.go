@@ -164,9 +164,12 @@ func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResu
 	return quotaResultFromLua(result, err)
 }
 
-// cacheTryReserveTokenQuotaWithGeneration 与 cacheTryReserveTokenQuota 相同，
-// 但成功时额外返回这次预占所属的缓存代次，供主库写账失败后的精确补偿使用。
-func cacheTryReserveTokenQuotaWithGeneration(id int, key string, amount int64) (cacheQuotaResult, string, error) {
+// 批量模式原样入队。即时写账成功预占后，保留同一代次用于主库拒绝时的补偿。
+func cacheReserveTokenForWrite(id int, key string, amount int64, batch bool) (cacheQuotaResult, string, error) {
+	if batch {
+		result, err := cacheTryReserveTokenQuota(id, key, amount)
+		return result, "", err
+	}
 	reply, err := common.RDB.Eval(context.Background(), tokenQuotaReserveWithGenerationScript,
 		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp(), common.GetUUID()).Result()
 	if err != nil {
@@ -361,28 +364,16 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		return reserveTokenQuotaDB(id, quota)
 	}
 
-	// 批量模式保持原有脚本与行为；只有即时写账才创建并返回缓存代次。
 	batch := common.BatchUpdateEnabled
-	var result cacheQuotaResult
-	var generation string
-	var err error
-	if batch {
-		result, err = cacheTryReserveTokenQuota(id, key, int64(quota))
-	} else {
-		result, generation, err = cacheTryReserveTokenQuotaWithGeneration(id, key, int64(quota))
-	}
+	result, generation, err := cacheReserveTokenForWrite(id, key, int64(quota), batch)
 	if err == nil && result == cacheQuotaMiss {
 		if _, hydrateErr := GetTokenByKey(key, true); hydrateErr == nil {
-			if batch {
-				result, err = cacheTryReserveTokenQuota(id, key, int64(quota))
-			} else {
-				result, generation, err = cacheTryReserveTokenQuotaWithGeneration(id, key, int64(quota))
-			}
+			result, generation, err = cacheReserveTokenForWrite(id, key, int64(quota), batch)
 		}
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
-			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", err.Error()))
+			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", quotaCacheObject("token", id)))
 		}
 		return reserveTokenQuotaDB(id, quota)
 	}
@@ -410,10 +401,19 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	compensated, cacheErr := common.RDB.Eval(context.Background(), matchQuotaGeneration+tokenQuotaDeltaScript,
 		[]string{getTokenCacheKey(key)}, quota, id, common.GetTimestamp(), generation).Int()
 	if cacheErr != nil {
-		common.SysError(common.LogText("failed to compensate reserved token quota: %s", cacheErr))
+		common.SysError(common.LogText("failed to compensate reserved token quota: %s", quotaCacheObject("token", id)))
 	} else if compensated != 1 {
 		// 代次已轮换或哈希已被淘汰：新快照来自主库，无需也不应再退回旧预占。
-		common.SysLog(common.LogText("token quota cache reservation compensation skipped: token_id=%d result=%d", id, compensated))
+		common.SysLog(common.LogText("token quota cache reservation compensation skipped: %s", quotaCacheObject("token", id)))
 	}
 	return false, err
+}
+
+// 缓存键可能包含凭证。日志只传内部编号和对象类型，避免带出原始键或错误正文。
+func quotaCacheObject(kind string, id int) string {
+	fields, err := common.Marshal(map[string]any{"object_type": kind, "object_id": id})
+	if err != nil {
+		return "{}"
+	}
+	return string(fields)
 }

@@ -123,7 +123,7 @@ const (
 	MsgChannelUpstreamUpdateMoreOmitted     = "channel.upstream_update_more_omitted"
 )
 
-// Realtime ASR
+// 实时转写
 const (
 	MsgASRUnavailable        = "asr.unavailable"
 	MsgASRInvalidRequest     = "asr.invalid_request"

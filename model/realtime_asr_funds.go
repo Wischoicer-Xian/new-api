@@ -213,15 +213,15 @@ func (a *asrAccount) invalidateCache() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	invalidate := func(key, generation string) {
+	invalidate := func(key, generation, kind string, id int) {
 		if err := common.RDB.Eval(ctx, asrInvalidateGeneration, []string{key}, generation).Err(); err != nil {
-			common.SysError(common.LogText("ASR quota cache invalidation failed for user %d", a.user.Id))
+			common.SysError(common.LogText("ASR quota cache invalidation failed: %s", quotaCacheObject(kind, id)))
 		}
 	}
 	if a.userGen != nil {
-		invalidate(getUserCacheKey(a.user.Id), *a.userGen)
+		invalidate(getUserCacheKey(a.user.Id), *a.userGen, "wallet", a.user.Id)
 	}
-	invalidate(getTokenCacheKey(a.token.Key), a.tokenGen)
+	invalidate(getTokenCacheKey(a.token.Key), a.tokenGen, "token", a.token.Id)
 }
 
 func (a *asrAccount) syncCache() error {
@@ -230,17 +230,21 @@ func (a *asrAccount) syncCache() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	var cacheErr error
+	failed := false
 	if a.userGen != nil {
-		cacheErr = common.RDB.Eval(ctx, settleWalletCacheScript, []string{getUserCacheKey(a.user.Id)}, -a.walletDelta, a.user.Id, userCacheSchemaVersion, *a.userGen).Err()
+		if err := common.RDB.Eval(ctx, settleWalletCacheScript, []string{getUserCacheKey(a.user.Id)}, -a.walletDelta, a.user.Id, userCacheSchemaVersion, *a.userGen).Err(); err != nil {
+			common.SysError(common.LogText("ASR quota cache synchronization failed: %s", quotaCacheObject("wallet", a.user.Id)))
+			failed = true
+		}
 	}
 	if a.tokenGen != "" {
-		e := common.RDB.Eval(ctx, matchQuotaGeneration+tokenQuotaDeltaScript, []string{getTokenCacheKey(a.token.Key)}, -a.tokenDelta, a.token.Id, common.GetTimestamp(), a.tokenGen).Err()
-		cacheErr = errors.Join(cacheErr, e)
+		if err := common.RDB.Eval(ctx, matchQuotaGeneration+tokenQuotaDeltaScript, []string{getTokenCacheKey(a.token.Key)}, -a.tokenDelta, a.token.Id, common.GetTimestamp(), a.tokenGen).Err(); err != nil {
+			common.SysError(common.LogText("ASR quota cache synchronization failed: %s", quotaCacheObject("token", a.token.Id)))
+			failed = true
+		}
 	}
-	if cacheErr != nil {
+	if failed {
 		a.invalidateCache()
-		common.SysError(common.LogText("ASR quota cache synchronization failed for user %d", a.user.Id))
 		return ErrASRUnavailable
 	}
 	return nil
