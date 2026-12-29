@@ -40,10 +40,14 @@ func TestRealtimeASRPrivateListener(t *testing.T) {
 		req.RemoteAddr = "127.0.0.1:8899"
 		h.ServeHTTP(w, req)
 		want := http.StatusNotFound
+		code := "NOT_FOUND"
 		if strings.HasSuffix(path, "/test") {
-			want = http.StatusForbidden
+			want, code = http.StatusUnauthorized, "UNAUTHORIZED"
 			require.NotEmpty(t, w.Header().Get(common.RequestIdKey))
 		}
 		require.Equal(t, want, w.Code, path)
+		var body map[string]string
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+		require.Equal(t, code, body["code"], path)
 	}
 }

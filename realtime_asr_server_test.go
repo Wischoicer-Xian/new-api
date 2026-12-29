@@ -32,12 +32,17 @@ func TestInternalASRListenerDoesNotSharePublicMux(t *testing.T) {
 	stop := startInternalASR(primary, &shutdown)
 	t.Cleanup(stop)
 	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 2 * time.Second}
-	for path, expected := range map[string]int{"/api/status": 404, "/v1/realtime": 404, "/internal/realtime-asr/receipts/test": 403, "/internal/realtime-asr/sessions": 404} {
+	for path, expected := range map[string]int{"/api/status": 404, "/v1/realtime": 404, "/internal/realtime-asr/receipts/test": 401, "/internal/realtime-asr/sessions": 404} {
 		resp, e := client.Get("http://" + addr + path)
 		require.NoError(t, e)
-		resp.Body.Close()
+		defer resp.Body.Close()
 		require.NotEmpty(t, resp.Header.Get(common.RequestIdKey))
 		require.Equal(t, expected, resp.StatusCode)
+		if expected == http.StatusUnauthorized {
+			var body map[string]string
+			require.NoError(t, common.DecodeJson(resp.Body, &body))
+			require.Equal(t, "UNAUTHORIZED", body["code"])
+		}
 	}
 	stop()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

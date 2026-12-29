@@ -218,7 +218,9 @@ func TestRealtimeASRExhaustionDoesNotRevokeReceiptOrExistingGrant(t *testing.T) 
 		require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", p.TokenID).Updates(map[string]any{"remain_quota": 0, "status": status}).Error)
 		rec, _ := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
 		require.Equal(t, http.StatusForbidden, rec.Code)
-		assert.Contains(t, rec.Body.String(), "TOKEN_LIMIT")
+		var body map[string]string
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+		assert.Equal(t, "TOKEN_LIMIT", body["code"])
 		_, err := ASRRoute(c.Request.Context(), p)
 		require.NoError(t, err)
 	}
@@ -248,9 +250,9 @@ func TestRealtimeASRRejectsAmbiguousCredentialsAndHandshake(t *testing.T) {
 		edit   func(r *http.Request)
 		status int
 	}{
-		{"missing service", func(r *http.Request) { r.Header.Del(asrTestServiceHeader) }, 403},
-		{"wrong service", func(r *http.Request) { r.Header.Set(asrTestServiceHeader, strings.Repeat("x", 32)) }, 403},
-		{"repeated service", func(r *http.Request) { r.Header.Add(asrTestServiceHeader, p.ServiceToken) }, 403},
+		{"missing service", func(r *http.Request) { r.Header.Del(asrTestServiceHeader) }, 401},
+		{"wrong service", func(r *http.Request) { r.Header.Set(asrTestServiceHeader, strings.Repeat("x", 32)) }, 401},
+		{"repeated service", func(r *http.Request) { r.Header.Add(asrTestServiceHeader, p.ServiceToken) }, 401},
 		{"wrong bearer", func(r *http.Request) { r.Header.Set("Authorization", "Bearer other") }, 401},
 		{"unprefixed", func(r *http.Request) { r.Header.Set("Authorization", asrTestToken) }, 401},
 		{"missing bearer", func(r *http.Request) { r.Header.Del("Authorization") }, 401},
@@ -328,7 +330,16 @@ func TestRealtimeASRManagedAccountChangesBlockOpenReadAndRenew(t *testing.T) {
 			require.NoError(t, model.DB.Model(tc.row).Where("1=1").Updates(tc.change).Error)
 			for _, readOnly := range []bool{false, true} {
 				rec, _ := runRealtimeASR(t, p, readOnly, realtimeASRRequest(p, readOnly))
-				assert.Equal(t, tc.status, rec.Code, "readOnly=%t", readOnly)
+				require.Equal(t, tc.status, rec.Code, "readOnly=%t", readOnly)
+				want := "ACCESS_REVOKED"
+				if tc.status == http.StatusUnauthorized {
+					want = "UNAUTHORIZED"
+				} else if tc.name == "disallowed peer" || tc.name == "bad IP rule" {
+					want = "FORBIDDEN"
+				}
+				var body map[string]string
+				require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+				assert.Equal(t, want, body["code"], "readOnly=%t", readOnly)
 			}
 			a, err := ASRRoute(c.Request.Context(), p)
 			require.ErrorIs(t, err, model.ErrASRRevoked)
@@ -810,10 +821,11 @@ func TestRealtimeASRConcurrentWeightedSuccessAdmission(t *testing.T) {
 				if fail && c.GetHeader(asrLanesHeader) == "2" {
 					entered <- struct{}{}
 					<-release
-					c.Status(http.StatusServiceUnavailable)
+					c.Status(http.StatusSwitchingProtocols)
 					return
 				}
-				c.Status(http.StatusNoContent)
+				MarkASRGrantPublished(c)
+				c.Status(http.StatusSwitchingProtocols)
 			}
 			engine := func() *gin.Engine {
 				r := gin.New()
@@ -859,10 +871,10 @@ func TestRealtimeASRConcurrentWeightedSuccessAdmission(t *testing.T) {
 			assert.Equal(t, http.StatusTooManyRequests, request(second, "1"), "在途双路已预留两个成功名额")
 			releaseFailure()
 			workers.Wait()
-			assert.Equal(t, http.StatusServiceUnavailable, <-replies)
+			assert.Equal(t, http.StatusSwitchingProtocols, <-replies)
 
 			fail = false
-			assert.Equal(t, http.StatusNoContent, request(second, "2"), "失败后释放整组成功名额")
+			assert.Equal(t, http.StatusSwitchingProtocols, request(second, "2"), "升级后未发许可须释放整组成功名额")
 			assert.Equal(t, http.StatusTooManyRequests, request(first, "1"), "成功的双路占两个名额")
 		})
 	}
@@ -878,6 +890,7 @@ func TestRealtimeASRRedisAbandonedAdmissionsExpire(t *testing.T) {
 	engine := gin.New()
 	engine.GET("/internal/realtime-asr/sessions", RealtimeASRAuth(p, false), RealtimeASRSessionLimit(), func(c *gin.Context) {
 		// 模拟已准入后进程收尾时缓存失联。完成结果未知时不能立即放出名额。
+		MarkASRGrantPublished(c)
 		cache.SetError("ERR simulated disconnect")
 		c.Status(http.StatusNoContent)
 	})
@@ -912,10 +925,11 @@ func TestRealtimeASRFailedDualCountsTwoAttemptsNoSuccess(t *testing.T) {
 			engine.GET("/internal/realtime-asr/sessions", RealtimeASRAuth(p, false), RealtimeASRSessionLimit(), func(c *gin.Context) {
 				calls++
 				if calls == 1 {
-					c.AbortWithStatus(http.StatusBadGateway)
+					c.Status(http.StatusSwitchingProtocols)
 					return
 				}
-				c.Status(http.StatusOK)
+				MarkASRGrantPublished(c)
+				c.Status(http.StatusSwitchingProtocols)
 			})
 			get := func(lanes string) int {
 				w := httptest.NewRecorder()
@@ -924,14 +938,14 @@ func TestRealtimeASRFailedDualCountsTwoAttemptsNoSuccess(t *testing.T) {
 				engine.ServeHTTP(w, r)
 				return w.Code
 			}
-			require.Equal(t, http.StatusBadGateway, get("2"), "使用当前账户分组限额")
+			require.Equal(t, http.StatusSwitchingProtocols, get("2"), "使用当前账户分组限额")
 			assert.Equal(t, http.StatusTooManyRequests, get("2"), "失败双路仍计入总次数")
-			assert.Equal(t, http.StatusOK, get("1"), "被拒双路不能占掉最后一次，失败不能占成功名额")
+			assert.Equal(t, http.StatusSwitchingProtocols, get("1"), "被拒双路不能占掉最后一次，失败不能占成功名额")
 			assert.Equal(t, http.StatusTooManyRequests, get("1"))
 			assert.Equal(t, 2, calls)
 			if advanceWindow != nil {
 				advanceWindow()
-				assert.Equal(t, http.StatusOK, get("2"), "总量已补足且成功窗口已过")
+				assert.Equal(t, http.StatusSwitchingProtocols, get("2"), "总量已补足且成功窗口已过")
 			}
 		})
 	}

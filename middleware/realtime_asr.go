@@ -188,7 +188,7 @@ func (p ASRPolicy) authenticateRequest(r *http.Request, readOnly bool) (netip.Ad
 		return peer, "", errASRForbidden
 	}
 	if len(services) != 1 || services[0] == "" || !wischoicerTokenMatchesAnySlot(services[0], p.ServiceToken, "") {
-		return peer, "", errASRForbidden
+		return peer, "", errASRUnauthorized
 	}
 	if len(auth) != 1 {
 		return peer, "", errASRUnauthorized
