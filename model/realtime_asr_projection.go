@@ -74,7 +74,7 @@ func ProjectASRLogs(ctx context.Context, limit int) error {
 
 func projectASRStream(db, logDB *gorm.DB, separate bool, stream ASRStream) error {
 	var group ASRGroup
-	if err := db.Select("owner_id", "token_id", "group_request_id").Take(&group, stream.GroupID).Error; err != nil {
+	if err := db.Select("owner_id", "token_id", "group_request_id", "quota_saturation").Take(&group, stream.GroupID).Error; err != nil {
 		return fmt.Errorf("read ASR group: %w", err)
 	}
 	// 原单实扣已定，日志无法精确表达时保留原单供核查，不写饱和后的金额。
@@ -224,6 +224,13 @@ func buildASRProjectionLog(tx *gorm.DB, group ASRGroup, stream ASRStream, userna
 		"asr_source":            stream.Source,
 		"asr_confirmed_samples": stream.DurableEnd,
 	})
+	if group.QuotaSaturation != "" {
+		var clamp common.QuotaClamp
+		if err := common.UnmarshalJsonStr(group.QuotaSaturation, &clamp); err != nil {
+			return nil, fmt.Errorf("decode ASR quota saturation: %w", err)
+		}
+		other.SetAdmin("quota_saturation", clamp.AuditMap())
+	}
 	if stream.UpstreamModel != "" && stream.UpstreamModel != stream.Model {
 		setLogOtherMappingIfAbsent(other, "is_model_mapped", true)
 		setLogOtherMappingIfAbsent(other, "upstream_model_name", stream.UpstreamModel)

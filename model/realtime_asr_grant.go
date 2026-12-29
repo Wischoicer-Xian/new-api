@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/asrlive"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -61,17 +62,35 @@ func (s *ASRStore) update(ctx context.Context, funds bool, fn func(*gorm.DB, *as
 		return nil
 	})
 	if err != nil && commit {
+		l.account.invalidateCache()
 		return ErrSettlementCommitUnknown
 	}
 	var clamp *common.QuotaClamp
 	if errors.As(err, &clamp) {
-		common.SysError(common.LogText("ASR quota saturation request_id=%s op=%s kind=%s", s.cfg.GroupRequestID, clamp.Op, clamp.Kind))
+		logger.LogWarn(ctx, common.LogText("ASR quota saturation request_id=%s op=%s kind=%s", s.cfg.GroupRequestID, clamp.Op, clamp.Kind))
+		s.recordSaturation(ctx, &l.g, clamp)
 		return fmt.Errorf("%w: %w", ErrASRUnavailable, clamp)
 	}
 	if err != nil {
 		return err
 	}
 	return l.account.syncCache()
+}
+
+// 新增占用已回滚。只记录同一代联合授权的核查标记，关单仍按已确认的用量投递原单。
+func (s *ASRStore) recordSaturation(ctx context.Context, g *ASRGroup, clamp *common.QuotaClamp) {
+	data, err := common.Marshal(clamp.AuditMap())
+	if err == nil {
+		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+		defer cancel()
+		result := DB.WithContext(audit).Model(&ASRGroup{}).
+			Where("id=? AND group_request_id=? AND fence=? AND revision=? AND state IN ?", g.ID, s.cfg.GroupRequestID, s.fence, g.Revision, []string{"open", "preparing", "active"}).
+			UpdateColumns(map[string]any{"quota_saturation": string(data), "revision": gorm.Expr("revision + 1")})
+		if result.Error == nil && result.RowsAffected == 1 {
+			return
+		}
+	}
+	logger.LogError(ctx, common.LogText("ASR quota saturation marker pending review request_id=%s", s.cfg.GroupRequestID))
 }
 
 // 同场同音源同价连续计算，资金来源只决定每个区间由谁支付。
@@ -352,6 +371,9 @@ func (l *asrLedger) activate(tx *gorm.DB, c ASRConfig) (int64, error) {
 	for i, r := range l.lines {
 		if r.UpstreamID == "" || r.DurableEnd != 0 || r.AuthorizedEnd <= 0 || r.AuthorizedEnd > asrWindow || len(l.parts[i]) != 1 {
 			return 0, ErrASRRevoked
+		}
+		if err := l.rollHour(tx, l.parts[i]); err != nil {
+			return 0, err
 		}
 		deadline = min(deadline, l.now+(r.AuthorizedEnd+15)/16, l.parts[i][0].FundingUntil)
 	}

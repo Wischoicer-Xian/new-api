@@ -540,6 +540,152 @@ func TestASRQuotaSaturationFailsBeforeDebiting(t *testing.T) {
 	require.Equal(t, held, getUserQuotaFromDB(t, cfg.OwnerID))
 	require.NoError(t, st.Close(ctx, sent, "STOPPED"))
 	require.EqualValues(t, 9_000_000_000-cfg.QuotaPerSecond, getUserQuotaFromDB(t, cfg.OwnerID))
+	oldLogDB, enabled, export := LOG_DB, common.LogConsumeEnabled, common.DataExportEnabled
+	t.Cleanup(func() {
+		LOG_DB, common.LogConsumeEnabled, common.DataExportEnabled = oldLogDB, enabled, export
+	})
+	LOG_DB, common.LogConsumeEnabled, common.DataExportEnabled = DB, true, false
+	require.NoError(t, DB.AutoMigrate(&Log{}))
+	require.NoError(t, ProjectASRLogs(ctx, 2))
+	var row Log
+	var stream ASRStream
+	require.NoError(t, DB.First(&stream).Error)
+	require.NoError(t, DB.Where("request_id=?", stream.RequestID).Take(&row).Error)
+	require.EqualValues(t, cfg.QuotaPerSecond, row.Quota)
+	var meta struct {
+		Admin struct {
+			Clamp *common.QuotaClamp `json:"quota_saturation"`
+		} `json:"admin_info"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(row.Other, &meta))
+	require.Equal(t, clamp, meta.Admin.Clamp)
+	formatUserLogs([]*Log{&row}, 0)
+	assert.NotContains(t, row.Other, "quota_saturation")
+}
+
+func TestASRFirstGrantStartsUsageHour(t *testing.T) {
+	cfg, in := asrFixture(t, 2000, 2000)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	refs, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	require.NoError(t, st.Prepare(ctx))
+	for _, r := range refs {
+		require.NoError(t, st.BindSession(ctx, r.RequestID, "fixture-"+r.RequestID))
+	}
+	// 模拟准备跨过整点，首份发送许可才是用量的起点。
+	require.NoError(t, DB.Model(&ASRSegment{}).Where("state=?", "open").Update("hour_start", gorm.Expr("hour_start - ?", asrHour)).Error)
+	_, err = st.Grant(ctx, 0, nil)
+	require.NoError(t, err)
+	var group ASRGroup
+	require.NoError(t, DB.Where("group_request_id=?", cfg.GroupRequestID).Take(&group).Error)
+	require.NoError(t, st.Close(ctx, map[string]int64{"host": 1600, "guest": 1600}, "STOPPED"))
+	var parts []ASRSegment
+	require.NoError(t, DB.Where("charged>0").Find(&parts).Error)
+	require.Len(t, parts, 2)
+	for _, part := range parts {
+		assert.Equal(t, group.UpdatedAt/asrHour*asrHour, part.HourStart)
+	}
+}
+
+func TestASRPrepareCommitUnknownDoesNotDoubleRefundCache(t *testing.T) {
+	cfg, in := asrFixture(t, 22, 22)
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	ctx := t.Context()
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	var owner User
+	require.NoError(t, DB.First(&owner, cfg.OwnerID).Error)
+	require.NoError(t, populateUserCache(owner))
+	tk := getTokenFromDB(t, cfg.TokenID)
+	_, err = cacheInitToken(tk)
+	require.NoError(t, err)
+	db := DB
+	pool, err := db.DB()
+	require.NoError(t, err)
+	plain := db.WithContext(ctx)
+	plain.Statement.ConnPool = pool
+	DB, _ = loseASRTestCommitReply(t, plain)
+	err = st.Prepare(ctx)
+	DB = db
+	require.ErrorIs(t, err, ErrSettlementCommitUnknown)
+	require.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+	require.Equal(t, 22, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.Equal(t, 22, getTokenFromDB(t, cfg.TokenID).RemainQuota)
+	u, err := GetUserCache(cfg.OwnerID)
+	require.NoError(t, err)
+	assert.Equal(t, 22, u.Quota)
+	token, err := GetTokenByKey(tk.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 22, token.RemainQuota)
+}
+
+func TestASRInvalidationLeavesNewCountersAlone(t *testing.T) {
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	ctx := t.Context()
+	old := "old"
+	a := asrAccount{
+		user: User{Id: 42}, token: Token{Id: 11, Key: "test-token"},
+		userGen: &old, tokenGen: old, walletDelta: 22, tokenDelta: 22,
+	}
+	wallet, token := getUserCacheKey(a.user.Id), getTokenCacheKey(a.token.Key)
+	for _, key := range []string{wallet, token} {
+		require.NoError(t, common.RDB.HSet(ctx, key, "QuotaGeneration", "fresh").Err())
+	}
+	a.invalidateCache()
+	for _, key := range []string{wallet, token} {
+		assert.Equal(t, "fresh", common.RDB.HGet(ctx, key, "QuotaGeneration").Val())
+	}
+	require.NoError(t, common.RDB.HSet(ctx, wallet, "QuotaGeneration", old, "BatchQuota", "1").Err())
+	a.invalidateCache()
+	assert.Equal(t, old, common.RDB.HGet(ctx, wallet, "QuotaGeneration").Val())
+}
+
+func TestASRAndOrdinaryReservationCannotSpendSameTokenQuota(t *testing.T) {
+	cfg, in := asrFixture(t, 1100, 22)
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	tk := getTokenFromDB(t, cfg.TokenID)
+	_, err = cacheInitToken(tk)
+	require.NoError(t, err)
+
+	// 普通请求已在 Redis 预占。让转写在普通请求进入 SQL 事务之前完成准备。
+	const callback = "test:asr_prepares_before_direct_token_reservation"
+	updates := DB.Callback().Update()
+	prepared := false
+	require.NoError(t, updates.Before("gorm:begin_transaction").Register(callback, func(tx *gorm.DB) {
+		if !prepared {
+			prepared = true
+			tx.AddError(st.Prepare(ctx))
+		}
+	}))
+	defer func() { require.NoError(t, updates.Remove(callback)) }()
+	reserved, err := TryReserveTokenQuota(tk.Id, tk.Key, 22, false)
+	require.NoError(t, err)
+	require.True(t, prepared)
+	require.False(t, reserved)
+	check := func(balance int) {
+		t.Helper()
+		assert.Equal(t, balance, getTokenFromDB(t, cfg.TokenID).RemainQuota)
+		cached, err := cacheGetTokenByKey(tk.Key)
+		require.NoError(t, err)
+		assert.Equal(t, balance, cached.RemainQuota)
+		assert.Equal(t, 22-balance, cached.UsedQuota)
+	}
+	check(0)
+	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+	check(22)
 }
 
 func TestASRPrepareDoesNotExtendExpiredSubscription(t *testing.T) {

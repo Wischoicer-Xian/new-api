@@ -37,6 +37,7 @@ type ASRGroup struct {
 	GrantUntil       int64
 	GrantDigest      string `gorm:"size:64"`
 	StopReason       string `gorm:"size:48"`
+	QuotaSaturation  string `gorm:"type:text" json:"-"`
 	Revision         int64
 	CreatedAt        int64 `gorm:"autoCreateTime:false"`
 	UpdatedAt        int64 `gorm:"autoUpdateTime:false"`

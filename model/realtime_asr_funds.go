@@ -198,6 +198,32 @@ func (a *asrAccount) apply(tx *gorm.DB, amounts map[int]int64, periods map[int]i
 	return nil
 }
 
+// 提交回执缺失时不能重放增量。只使发生变动的旧代计数或无代次的初始快照失效，
+// 其他请求已从主库重新装载并使用的新代计数须保留。
+const asrInvalidateGeneration = `
+if redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 1 then return 0 end
+local current = redis.call('HGET', KEYS[1], 'QuotaGeneration')
+if current and current ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+`
+
+func (a *asrAccount) invalidateCache() {
+	if !common.RedisEnabled || a.tokenDelta == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	invalidate := func(key, generation string) {
+		if err := common.RDB.Eval(ctx, asrInvalidateGeneration, []string{key}, generation).Err(); err != nil {
+			common.SysError(common.LogText("ASR quota cache invalidation failed for user %d", a.user.Id))
+		}
+	}
+	if a.userGen != nil {
+		invalidate(getUserCacheKey(a.user.Id), *a.userGen)
+	}
+	invalidate(getTokenCacheKey(a.token.Key), a.tokenGen)
+}
+
 func (a *asrAccount) syncCache() error {
 	if !common.RedisEnabled || a.tokenDelta == 0 {
 		return nil
@@ -213,6 +239,7 @@ func (a *asrAccount) syncCache() error {
 		cacheErr = errors.Join(cacheErr, e)
 	}
 	if cacheErr != nil {
+		a.invalidateCache()
 		common.SysError(common.LogText("ASR quota cache synchronization failed for user %d", a.user.Id))
 		return ErrASRUnavailable
 	}
