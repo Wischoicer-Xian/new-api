@@ -32,22 +32,35 @@ func ResolveAutoTaskPluginKey() gin.HandlerFunc {
 			return
 		}
 		generation := pluginruntime.DefaultRegistry.Generation()
-		owner, ok := generation.GetByModel(modelName)
-		if !ok {
-			if declared, found := generation.CanonicalModel(modelName); found {
-				owner, ok = generation.GetByModel(declared)
+		declared := modelName
+		if canonical, found := generation.CanonicalModel(modelName); found {
+			declared = canonical
+		}
+		var candidates []*pluginruntime.LoadedPlugin
+		for _, plugin := range generation.PluginsByModel(declared) {
+			if plugin != nil && plugin.Meta.HasTaskPart() {
+				candidates = append(candidates, plugin)
 			}
 		}
-		if !ok {
+		if len(candidates) == 0 {
 			if target, found := model.ResolveTaskModelAlias(generation, modelName); found {
-				owner, ok = generation.Get(target.PluginKey)
+				if owner, ok := generation.Get(target.PluginKey); ok && owner.Meta.HasTaskPart() {
+					candidates = append(candidates, owner)
+				}
 			}
 		}
-		if !ok || !owner.Meta.HasTaskPart() {
+		if len(candidates) == 0 {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "task plugin not found", "type": "invalid_request_error"}})
 			return
 		}
-		c.Params = append(c.Params, gin.Param{Key: "key", Value: owner.Meta.Key})
+		c.Params = append(c.Params, gin.Param{Key: "key", Value: candidates[0].Meta.Key})
+		if len(candidates) > 1 {
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{
+				Generation: generation,
+				Plugin:     candidates[0],
+				Candidates: candidates,
+			})
+		}
 		c.Next()
 	}
 }
