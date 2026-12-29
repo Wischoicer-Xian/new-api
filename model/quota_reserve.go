@@ -59,7 +59,7 @@ if redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
 end
 ` + userQuotaDeltaScript
 
-const tokenQuotaReserveScript = `
+const tokenQuotaReserveScriptBody = `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
   or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
@@ -72,7 +72,16 @@ end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', -tonumber(ARGV[1]))
 redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
-return 1`
+`
+
+// 批量写账继续使用原有脚本：不创建缓存代次，也不改变既有返回值。
+const tokenQuotaReserveScript = tokenQuotaReserveScriptBody + `return 1`
+
+// 即时写账的预占需要把缓存代次一并返回：主库条件 UPDATE 拒绝时，
+// 只能把这一次预占退回同一个代次，不能给刷新后的新哈希加钱。
+const tokenQuotaReserveWithGenerationScript = tokenQuotaReserveScriptBody + `
+redis.call('HSETNX', KEYS[1], 'QuotaGeneration', ARGV[4])
+return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
 
 const tokenQuotaDecreaseScript = `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
@@ -155,6 +164,31 @@ func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResu
 	return quotaResultFromLua(result, err)
 }
 
+// 批量模式原样入队。即时写账成功预占后，保留同一代次用于主库拒绝时的补偿。
+func cacheReserveTokenForWrite(id int, key string, amount int64, batch bool) (cacheQuotaResult, string, error) {
+	if batch {
+		result, err := cacheTryReserveTokenQuota(id, key, amount)
+		return result, "", err
+	}
+	reply, err := common.RDB.Eval(context.Background(), tokenQuotaReserveWithGenerationScript,
+		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp(), common.GetUUID()).Result()
+	if err != nil {
+		return cacheQuotaMiss, "", err
+	}
+	switch value := reply.(type) {
+	case int64:
+		switch value {
+		case -1:
+			return cacheQuotaMiss, "", nil
+		case 0:
+			return cacheQuotaInsufficient, "", nil
+		}
+	case string:
+		return cacheQuotaOK, value, nil
+	}
+	return cacheQuotaMiss, "", fmt.Errorf("unexpected token quota reserve script result")
+}
+
 // cacheApplyTokenQuotaDecrease atomically takes at most `amount` from the cached
 // balance. It returns the amount actually taken and the balance afterwards; the
 // script refuses to act on an incomplete hash or while a mutation fence is up,
@@ -223,14 +257,6 @@ func applyUserQuotaDelta(tx *gorm.DB, id, delta int) error {
 		return gorm.ErrRecordNotFound
 	}
 	return nil
-}
-
-func persistTokenQuotaDelta(id int, delta int) error {
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, delta)
-		return nil
-	}
-	return applyTokenQuotaDelta(DB, id, delta)
 }
 
 func applyTokenQuotaDelta(tx *gorm.DB, id, delta int) error {
@@ -338,27 +364,56 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		return reserveTokenQuotaDB(id, quota)
 	}
 
-	result, err := cacheTryReserveTokenQuota(id, key, int64(quota))
+	batch := common.BatchUpdateEnabled
+	result, generation, err := cacheReserveTokenForWrite(id, key, int64(quota), batch)
 	if err == nil && result == cacheQuotaMiss {
 		if _, hydrateErr := GetTokenByKey(key, true); hydrateErr == nil {
-			result, err = cacheTryReserveTokenQuota(id, key, int64(quota))
+			result, generation, err = cacheReserveTokenForWrite(id, key, int64(quota), batch)
 		}
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
-			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", err.Error()))
+			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", quotaCacheObject("token", id)))
 		}
 		return reserveTokenQuotaDB(id, quota)
 	}
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
-	if err = persistTokenQuotaDelta(id, -quota); err != nil {
-		compensated, compensateErr := cacheApplyTokenQuotaDelta(id, key, int64(quota))
-		if compensateErr != nil || compensated != cacheQuotaOK {
-			common.SysError(common.LogText("failed to compensate reserved token quota: result=%d error=%v", compensated, compensateErr))
-		}
-		return false, err
+	if batch {
+		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
+		return true, nil
 	}
-	return true, nil
+
+	// 即时写账也必须带余额条件：Redis 已接受预占，但并发写入可能已经
+	// 让主库余额不足；此时不能把余额扣成负数。
+	reserved, err := reserveTokenQuotaDB(id, quota)
+	if reserved && err == nil {
+		return true, nil
+	}
+	if err == nil {
+		// 条件 UPDATE 未命中时，区分令牌已删除和余额不足；
+		// 只有确实存在的令牌才按“未预占”返回。
+		err = DB.Select("id").Take(&Token{}, "id = ?", id).Error
+	}
+	// 只把这次缓存预占退回它原先的代次；缓存已经刷新时，
+	// 代次不匹配，补偿不会污染新哈希。
+	compensated, cacheErr := common.RDB.Eval(context.Background(), matchQuotaGeneration+tokenQuotaDeltaScript,
+		[]string{getTokenCacheKey(key)}, quota, id, common.GetTimestamp(), generation).Int()
+	if cacheErr != nil {
+		common.SysError(common.LogText("failed to compensate reserved token quota: %s", quotaCacheObject("token", id)))
+	} else if compensated != 1 {
+		// 代次已轮换或哈希已被淘汰：新快照来自主库，无需也不应再退回旧预占。
+		common.SysLog(common.LogText("token quota cache reservation compensation skipped: %s", quotaCacheObject("token", id)))
+	}
+	return false, err
+}
+
+// 缓存键可能包含凭证。日志只传内部编号和对象类型，避免带出原始键或错误正文。
+func quotaCacheObject(kind string, id int) string {
+	fields, err := common.Marshal(map[string]any{"object_type": kind, "object_id": id})
+	if err != nil {
+		return "{}"
+	}
+	return string(fields)
 }

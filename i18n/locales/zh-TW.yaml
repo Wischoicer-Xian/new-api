@@ -100,3 +100,12 @@ channel.upstream_update_failed_channels: "失敗管道 ID（顯示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其餘 {{.Count}} 個已省略）"
 
 channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
+
+asr.unavailable: "暫時無法使用，請稍後重試"
+asr.invalid_request: "請求無效"
+asr.receipt_unavailable: "找不到這筆記錄"
+asr.changed: "請求已變更"
+asr.denied: "無權存取"
+asr.insufficient: "點數不足"
+asr.unconfirmed: "結算尚未確認"
+asr.busy: "請求過於頻繁"

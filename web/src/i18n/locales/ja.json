@@ -2397,6 +2397,7 @@
     "End": "終了",
     "End Error": "終了エラー",
     "End Reason": "終了理由",
+    "End the live transcription and retry after the reserved quota is released.": "リアルタイム文字起こしを終了し、確保されていた利用枠が解放されてから再試行してください。",
     "End Time": "終了時間",
     "End time must be after start time": "終了時刻は開始時刻より後にしてください",
     "End weekday": "終了曜日",

@@ -2397,6 +2397,7 @@
     "End": "End",
     "End Error": "End Error",
     "End Reason": "End Reason",
+    "End the live transcription and retry after the reserved quota is released.": "End the live transcription and retry after the reserved quota is released.",
     "End Time": "End Time",
     "End time must be after start time": "End time must be after start time",
     "End weekday": "End weekday",

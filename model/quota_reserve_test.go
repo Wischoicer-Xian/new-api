@@ -126,20 +126,49 @@ func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, cachedUser.Quota)
 
-	token := createReserveTestToken(t, 9)
-	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 7, false)
-	require.NoError(t, err)
-	assert.True(t, reserved)
-	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 3, false)
-	require.NoError(t, err)
-	assert.False(t, reserved)
-	assert.Equal(t, 9, getTokenFromDB(t, token.Id).RemainQuota)
+	// 同时覆盖冷缓存与已预热缓存。批量预占不增加即时结算的代次标记。
+	for _, tc := range []struct {
+		total, spend, rejected int
+		warm                   bool
+	}{
+		{9, 7, 3, false},
+		{100, 30, 80, true},
+	} {
+		token := createReserveTestToken(t, tc.total)
+		if tc.warm {
+			_, err = GetTokenByKey(token.Key, true)
+			require.NoError(t, err)
+		}
+		reserved, err = TryReserveTokenQuota(token.Id, token.Key, tc.spend, false)
+		require.NoError(t, err)
+		require.True(t, reserved)
+		reserved, err = TryReserveTokenQuota(token.Id, token.Key, tc.rejected, false)
+		require.NoError(t, err)
+		assert.False(t, reserved)
+		exists, err := common.RDB.HExists(t.Context(), getTokenCacheKey(token.Key), "QuotaGeneration").Result()
+		require.NoError(t, err)
+		assert.False(t, exists)
+		before := getTokenFromDB(t, token.Id)
+		assert.Equal(t, tc.total, before.RemainQuota)
+		assert.Zero(t, before.UsedQuota)
+		cached, err := cacheGetTokenByKey(token.Key)
+		require.NoError(t, err)
+		assert.Equal(t, tc.total-tc.spend, cached.RemainQuota)
+		assert.Equal(t, tc.spend, cached.UsedQuota)
 
-	require.NoError(t, batchUpdate())
-	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
-	reloadedToken := getTokenFromDB(t, token.Id)
-	assert.Equal(t, 2, reloadedToken.RemainQuota)
-	assert.Equal(t, 7, reloadedToken.UsedQuota)
+		require.NoError(t, batchUpdate())
+		assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
+		after := getTokenFromDB(t, token.Id)
+		assert.Equal(t, tc.total-tc.spend, after.RemainQuota)
+		assert.Equal(t, tc.spend, after.UsedQuota)
+		reserved, err = TryReserveTokenQuota(token.Id, token.Key, tc.rejected, false)
+		require.NoError(t, err)
+		assert.False(t, reserved)
+		require.NoError(t, batchUpdate())
+		again := getTokenFromDB(t, token.Id)
+		assert.Equal(t, after.RemainQuota, again.RemainQuota)
+		assert.Equal(t, after.UsedQuota, again.UsedQuota)
+	}
 }
 
 func TestWalletSettlementPreservesRedisReservations(t *testing.T) {

@@ -2397,6 +2397,7 @@
     "End": "End",
     "End Error": "Ошибка завершения",
     "End Reason": "Причина завершения",
+    "End the live transcription and retry after the reserved quota is released.": "Завершите расшифровку в реальном времени и повторите попытку после освобождения зарезервированной квоты.",
     "End Time": "Время окончания",
     "End time must be after start time": "Время окончания должно быть позже начала",
     "End weekday": "Конечный день недели",

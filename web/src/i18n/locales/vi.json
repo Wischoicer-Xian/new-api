@@ -2397,6 +2397,7 @@
     "End": "End",
     "End Error": "Lỗi kết thúc",
     "End Reason": "Lý do kết thúc",
+    "End the live transcription and retry after the reserved quota is released.": "Hãy kết thúc phiên chuyển giọng nói thành văn bản theo thời gian thực rồi thử lại sau khi hạn mức đã giữ được giải phóng.",
     "End Time": "Thời gian kết thúc",
     "End time must be after start time": "Thời gian kết thúc phải sau thời gian bắt đầu",
     "End weekday": "Ngày kết thúc",

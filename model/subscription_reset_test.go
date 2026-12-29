@@ -23,6 +23,7 @@ import (
 
 func seedSubscriptionResetPlan(t *testing.T, plan *SubscriptionPlan) {
 	t.Helper()
+	require.NoError(t, DB.AutoMigrate(&ASRSegment{}))
 	require.NoError(t, DB.Create(plan).Error)
 }
 

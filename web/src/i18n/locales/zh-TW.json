@@ -2397,6 +2397,7 @@
     "End": "結束",
     "End Error": "結束錯誤",
     "End Reason": "結束原因",
+    "End the live transcription and retry after the reserved quota is released.": "請先結束即時轉寫，待占用的額度釋放後再重試。",
     "End Time": "結束時間",
     "End time must be after start time": "結束時間必須晚於開始時間",
     "End weekday": "結束星期",
