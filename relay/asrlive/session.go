@@ -58,16 +58,23 @@ func Serve(ctx context.Context, ws *websocket.Conn, groupID string, store Store,
 
 // ServeWithErrorMessage 用已过滤的公开错误码查询本地化文案。空文案使用默认值。
 func ServeWithErrorMessage(ctx context.Context, ws *websocket.Conn, groupID string, store Store, dial Dial, message func(code string) string) error {
+	_, err := ServeWithGrantStatus(ctx, ws, groupID, store, dial, message)
+	return err
+}
+
+// ServeWithGrantStatus 报告是否成功写出过发送许可，后续会话错误不改变该结果。
+// message 可按公开错误码提供本地化文案。
+func ServeWithGrantStatus(ctx context.Context, ws *websocket.Conn, groupID string, store Store, dial Dial, message func(code string) string) (published bool, err error) {
 	return serve(ctx, ws, groupID, store, dial, time.Now, message)
 }
 
-func serve(ctx context.Context, ws *websocket.Conn, groupID string, store Store, dial Dial, now func() time.Time, message func(code string) string) error {
+func serve(ctx context.Context, ws *websocket.Conn, groupID string, store Store, dial Dial, now func() time.Time, message func(code string) string) (bool, error) {
 	if ws == nil {
-		return errors.New(invalid)
+		return false, errors.New(invalid)
 	}
 	if !opaqueID.MatchString(groupID) || ws.Subprotocol() != "wischoicer.asr.v1" || store == nil || dial == nil {
 		_ = ws.Close()
-		return errors.New(invalid)
+		return false, errors.New(invalid)
 	}
 	flow, halt := context.WithCancelCause(ctx)
 	defer halt(nil)
@@ -81,7 +88,7 @@ func serve(ctx context.Context, ws *websocket.Conn, groupID string, store Store,
 		err = s.run()
 	}
 	halt(err)
-	return s.shutdown(context.Cause(flow))
+	return s.published != nil, s.shutdown(context.Cause(flow))
 }
 
 // 读端在排队前处理停发与断线。写端独占存储进度、许可和下游数据帧。

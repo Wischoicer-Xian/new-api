@@ -100,6 +100,13 @@ type asrMemoryLimit struct {
 	buckets map[string]*asrMemoryBucket
 }
 
+type asrGrantPublishedKey struct{}
+
+// MarkASRGrantPublished 记录会话至少成功写出过一份发送许可。
+func MarkASRGrantPublished(c *gin.Context) {
+	c.Set(asrGrantPublishedKey{}, true)
+}
+
 // RealtimeASRSessionLimit 按已鉴权账户和分组一次准入整组，计数按实际路数。
 // 同一专用监听器复用内存桶。启用 Redis 时由共享缓存负责跨实例准入。
 func RealtimeASRSessionLimit() gin.HandlerFunc {
@@ -163,10 +170,9 @@ func RealtimeASRSessionLimit() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		succeeded := false
-		defer func() { complete(succeeded) }()
+		// 请求结束前保留在途名额。只有成功写出许可的会话才转入成功计数。
+		defer func() { complete(c.GetBool(asrGrantPublishedKey{})) }()
 		c.Next()
-		succeeded = modelRequestSucceeded(c)
 	}
 }
 

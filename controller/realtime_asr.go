@@ -177,7 +177,11 @@ func (a ASRGateway) Session(c *gin.Context) {
 			},
 		}, source, requestID)
 	}
-	if err := asrlive.ServeWithErrorMessage(ctx, ws, id, store, dial, func(code string) string { return i18n.ASRMessage(c, code) }); err != nil {
+	published, err := asrlive.ServeWithGrantStatus(ctx, ws, id, store, dial, func(code string) string { return i18n.ASRMessage(c, code) })
+	if published {
+		middleware.MarkASRGrantPublished(c)
+	}
+	if err != nil {
 		common.SysLog(common.LogText("ASR session stopped before normal completion request=%s", id))
 	}
 }

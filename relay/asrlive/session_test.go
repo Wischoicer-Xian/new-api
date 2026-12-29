@@ -160,6 +160,7 @@ type probe struct {
 	serverConn chan *websocket.Conn
 	cancel     context.CancelFunc
 	err        error
+	published  bool
 	dial       Dial
 	now        func() time.Time
 	message    func(string) string
@@ -198,12 +199,10 @@ func (p *probe) connect() {
 			}
 			return p.lanes[src], nil
 		}
-		if p.message != nil {
-			p.err = ServeWithErrorMessage(ctx, ws, "group", p.fakeStore, dial, p.message)
-		} else if p.now == nil {
-			p.err = Serve(ctx, ws, "group", p.fakeStore, dial)
+		if p.now == nil {
+			p.published, p.err = ServeWithGrantStatus(ctx, ws, "group", p.fakeStore, dial, p.message)
 		} else {
-			p.err = serve(ctx, ws, "group", p.fakeStore, dial, p.now, nil)
+			p.published, p.err = serve(ctx, ws, "group", p.fakeStore, dial, p.now, p.message)
 		}
 	}))
 	t.Cleanup(func() {
@@ -319,12 +318,28 @@ func TestServeFirstGrantAfterBothLanesReady(t *testing.T) {
 	p.read("stopped")
 	p.read("closed")
 	p.wait()
+	assert.True(t, p.published)
 	assert.Equal(t, 1, p.prepares)
 	assert.False(t, dialBeforePrepare.Load())
 	assert.Equal(t, int32(2), readyAtGrant)
 	assert.Equal(t, []int64{0}, p.grants)
 	require.Len(t, p.calls, 1)
 	assert.Equal(t, map[string]int64{"host": 0, "guest": 0}, p.calls[0])
+}
+
+func TestServeDoesNotReportFailedGrantWrite(t *testing.T) {
+	p := newProbe(t)
+	// 许可在协议时钟上有效，写入套接字时的绝对截止点已经过去。
+	now := time.Unix(1, 0)
+	p.now = func() time.Time { return now }
+	p.grant = func(_ context.Context, _ int64, _ map[string]int64) (Grant, error) {
+		return twoStreams(1, 1600, now.Add(time.Second)), nil
+	}
+	p.write(p.open())
+	p.wait()
+	require.EqualError(t, p.err, "UNAVAILABLE")
+	assert.Equal(t, []int64{0}, p.grants)
+	assert.False(t, p.published)
 }
 
 func TestServePreservesRequestedSourceOrder(t *testing.T) {

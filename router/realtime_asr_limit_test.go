@@ -112,6 +112,104 @@ func TestRealtimeASRDualDenialDoesNotConsumeOneLane(t *testing.T) {
 	assert.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 }
 
+func TestRealtimeASRSuccessLimitRequiresPublishedGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lanes   string
+		sources []string
+	}{
+		{"双路", "2", []string{"host", "guest"}},
+		{"单路", "1", []string{"host"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, i18n.Init())
+			oldEnabled, oldWindow, oldGroups := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes, setting.ModelRequestRateLimitGroup
+			setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
+			setting.ModelRequestRateLimitGroup = map[string][2]int{"default": {0, len(tc.sources)}}
+			t.Cleanup(func() {
+				setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = oldEnabled, oldWindow
+				setting.ModelRequestRateLimitGroup = oldGroups
+			})
+			a := asrMockService(t, 1100)
+			wallet := model.DB.Model(&model.User{}).Where("id = ?", a.owner)
+			require.NoError(t, wallet.Update("quota", 0).Error)
+			finished := make(chan struct{}, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() { finished <- struct{}{} }()
+				a.server.Config.Handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			dialer := websocket.Dialer{Subprotocols: []string{"wischoicer.asr.v1"}, HandshakeTimeout: 3 * time.Second}
+			target := "ws" + strings.TrimPrefix(server.URL, "http") + "/internal/realtime-asr/sessions?model=" + qaASRModel
+			headers := a.hdr.Clone()
+			headers.Set("X-Wischoicer-Asr-Lanes", tc.lanes)
+			wait := func(ws *websocket.Conn, resp *http.Response) {
+				if ws != nil {
+					assert.NoError(t, ws.Close())
+				}
+				if resp == nil {
+					return
+				}
+				defer resp.Body.Close()
+				select {
+				case <-finished:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "未等到会话处理器退出")
+				}
+			}
+			session := func(op string, epoch int, code string, grant bool) {
+				t.Helper()
+				ws, resp, err := dialer.DialContext(t.Context(), target, headers)
+				defer wait(ws, resp)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+				require.NoError(t, ws.SetReadDeadline(time.Now().Add(5*time.Second)))
+				send := func(v map[string]any) {
+					data, err := common.Marshal(v)
+					require.NoError(t, err)
+					require.NoError(t, ws.WriteMessage(websocket.TextMessage, data))
+				}
+				read := func(kind string) map[string]any {
+					_, data, err := ws.ReadMessage()
+					require.NoError(t, err)
+					var v map[string]any
+					require.NoError(t, common.Unmarshal(data, &v))
+					require.Equal(t, kind, v["type"], "%v", v)
+					return v
+				}
+				open := map[string]any{"type": "open", "operationId": op, "runId": "sample-run", "epoch": epoch, "sources": tc.sources, "model": qaASRModel, "format": "pcm", "sampleRate": 16000, "channels": 1}
+				if len(tc.sources) == 1 {
+					open["singleReason"] = "deviceFault"
+				}
+				send(open)
+				opened := read("opened")
+				send(map[string]any{"type": "acknowledge", "groupRequestId": opened["groupRequestId"], "epoch": epoch, "streams": opened["streams"]})
+				if grant {
+					assert.Len(t, read("grant")["streams"], len(tc.sources))
+					send(map[string]any{"type": "invalid", "epoch": epoch})
+				}
+				assert.Equal(t, code, read("error")["code"])
+			}
+
+			session("sample-denied", 1, "CREDITS_EXHAUSTED", false)
+			assert.Zero(t, a.services.Load())
+			require.NoError(t, wallet.Update("quota", 1100).Error)
+			session("sample-granted", 2, "INVALID_ARGUMENT", true)
+
+			// 路数已用尽。用单路重试，确认双路许可占用了两个名额。
+			headers.Set("X-Wischoicer-Asr-Lanes", "1")
+			ws, resp, err := dialer.DialContext(t.Context(), target, headers)
+			defer wait(ws, resp)
+			require.Error(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
+			var body map[string]string
+			require.NoError(t, common.DecodeJson(resp.Body, &body))
+			assert.Equal(t, "RATE_LIMITED", body["code"])
+		})
+	}
+}
+
 func TestRealtimeASRClosedRoutesUsePrivateErrorContract(t *testing.T) {
 	oldBatch, oldLanguage := common.BatchUpdateEnabled, common.DefaultLanguage
 	common.BatchUpdateEnabled, common.DefaultLanguage = false, i18n.LangEn
