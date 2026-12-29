@@ -47,6 +47,8 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
 	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))
 	ssoRouter.POST("/internal/wischoicer/identity/recover", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.RecoverWischoicer)
+	// WIS-1085 U1 只读身份对账：按 cloud_id 查身份行与撤销状态，供孤儿户采纳与注销三值判定。
+	ssoRouter.POST("/internal/wischoicer/identity/lookup", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.LookupWischoicer)
 	ssoRouter.POST("/internal/wischoicer/identity", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
 	// #115 存量企业主拆分迁移：停用自建普通 Key 并清理个人认证渠道，仅内部身份令牌可调用。
 	ssoRouter.POST("/internal/wischoicer/identity/enterprise-detach", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.DetachEnterprisePersonalCredentials)
