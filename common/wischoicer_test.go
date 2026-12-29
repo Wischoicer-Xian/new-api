@@ -254,4 +254,21 @@ func TestWischoicerAttribution_ToOtherMap_Contract(t *testing.T) {
 	m2 := a.ToOtherMap("bogus")
 	_, has := m2["billing_stage"]
 	assert.False(t, has)
+
+	// WIS-1080：product_code 只由服务端派生后写入——没有请求头来源，上游自报一律忽略。
+	h.Set("X-Wischoicer-Product-Code", "ws")
+	assert.Empty(t, ParseWischoicerAttribution(h).ProductCode,
+		"product_code is server-derived only; no header ever provides it")
+
+	// 企业归因省略 product_code；个人 ws 归因写入，并与 FromMap 互逆。
+	a.ProductCode = ""
+	m3 := a.ToOtherMap(WischoicerStageRequest)
+	_, hasProduct := m3["product_code"]
+	assert.False(t, hasProduct, "enterprise attribution omits product_code for schema v1 compatibility")
+	a.ProductCode = "ws"
+	m4 := a.ToOtherMap(WischoicerStageRequest)
+	assert.Equal(t, "ws", m4["product_code"])
+	back := WischoicerAttributionFromMap(m4)
+	require.NotNil(t, back)
+	assert.Equal(t, "ws", back.ProductCode)
 }
