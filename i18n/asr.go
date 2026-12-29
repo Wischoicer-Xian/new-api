@@ -7,22 +7,22 @@ func ASRMessage(c *gin.Context, code string) string {
 	if err := Init(); err != nil {
 		return "UNAVAILABLE"
 	}
-	key := "asr.unavailable"
+	key := MsgASRUnavailable
 	switch code {
 	case "INVALID_ARGUMENT":
-		key = "asr.invalid_request"
+		key = MsgASRInvalidRequest
 	case "NOT_FOUND":
-		key = "asr.receipt_unavailable"
+		key = MsgASRReceiptUnavailable
 	case "CONFLICT":
-		key = "asr.changed"
+		key = MsgASRChanged
 	case "UNAUTHORIZED", "ACCESS_REVOKED", "FORBIDDEN":
-		key = "asr.denied"
+		key = MsgASRDenied
 	case "CREDITS_EXHAUSTED":
-		key = "asr.insufficient"
+		key = MsgASRInsufficient
 	case "SETTLEMENT_PENDING":
-		key = "asr.unconfirmed"
+		key = MsgASRUnconfirmed
 	case "RATE_LIMITED":
-		key = "asr.busy"
+		key = MsgASRBusy
 	}
 	return T(c, key)
 }
