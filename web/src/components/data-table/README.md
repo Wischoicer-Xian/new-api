@@ -1,6 +1,6 @@
 # Data Table Components
 
-This package keeps a stable public API through `index.ts`; feature code should
+This package keeps a stable public API through `index.ts`, so feature code should
 continue importing from `@/components/data-table`.
 
 - `core/`: TanStack table rendering primitives, headers, rows, pagination,
