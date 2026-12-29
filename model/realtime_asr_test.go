@@ -1,0 +1,607 @@
+package model
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relay/asrlive"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func asrFixture(t *testing.T, wallet, tokenQuota int) (ASRConfig, asrlive.Open) {
+	t.Helper()
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&WischoicerIdentity{}, &ASRGroup{}, &ASRStream{}, &ASRSegment{}))
+	t.Cleanup(func() {
+		for _, v := range []any{&ASRSegment{}, &ASRStream{}, &ASRGroup{}, &WischoicerIdentity{}} {
+			DB.Where("1=1").Delete(v)
+		}
+	})
+	user := createReserveTestUser(t, wallet)
+	require.NoError(t, DB.Model(&user).Update("group", "asr").Error)
+	token := createHoldTestToken(t, user.Id, common.GetRandomString(40), tokenQuota)
+	require.NoError(t, DB.Create(&WischoicerIdentity{CloudID: "p:lcqa:0123456789abcdef", UserID: user.Id, TokenID: token.Id, UserGroup: "asr"}).Error)
+	channel := Channel{Name: "test-asr", Status: common.ChannelStatusEnabled}
+	require.NoError(t, DB.Create(&channel).Error)
+	cfg := ASRConfig{OwnerID: user.Id, TokenID: token.Id, ChannelID: channel.Id, ProductCode: "lcqa", Group: "asr", GroupRequestID: common.NewRequestId(), Model: "qwen3-asr-flash-realtime", PriceVersion: "qa", Quote: asrTestQuote(110), QuotaPerSecond: 110, UnitSamples: 1600}
+	return cfg, asrlive.Open{OperationID: "begin-a", RunID: "show-a", Epoch: 1, Model: cfg.Model, Format: "pcm", SampleRate: 16000, Channels: 1, Sources: []string{"host", "guest"}}
+}
+
+func TestASRJointReserveAndClose(t *testing.T) {
+	cfg, in := asrFixture(t, 1100, 2000)
+	store := NewASRStore(cfg)
+	ctx := context.Background()
+	require.NoError(t, store.Begin(ctx))
+	streams, err := store.Open(ctx, in)
+	require.NoError(t, err)
+	require.Len(t, streams, 2)
+	require.NotEqual(t, streams[0].RequestID, streams[1].RequestID)
+	g, err := asrActivateFixture(ctx, store)
+	require.NoError(t, err)
+	assert.Equal(t, int64(80000), g.Streams[0].ThroughSample)
+	assert.True(t, g.ExpiresAt.After(time.Now()))
+	repeated, err := store.Grant(ctx, 0, nil)
+	require.NoError(t, err)
+	assert.Equal(t, g, repeated)
+	assert.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.ErrorIs(t, store.Checkpoint(ctx, map[string]int64{"host": 80001, "guest": 100}), ErrASRInvalid)
+	sent := map[string]int64{"host": 16000, "guest": 8000}
+	require.NoError(t, store.Checkpoint(ctx, sent))
+	require.NoError(t, store.Close(ctx, sent, "STOPPED"))
+	require.NoError(t, store.Close(ctx, nil, "STOPPED"))
+	assert.Equal(t, 935, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 1835, reloadToken(t, cfg.TokenID).RemainQuota)
+	receipt, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+	require.NoError(t, err)
+	require.True(t, receipt.Final)
+	assert.Equal(t, int64(165), receipt.Streams[0].Charged+receipt.Streams[1].Charged)
+	_, err = GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID+1, cfg.ProductCode, streams[0].RequestID)
+	require.ErrorIs(t, err, ErrASRNotFound)
+}
+
+func TestASRSubscriptionBoundary(t *testing.T) {
+	cfg, in := asrFixture(t, 2200, 5000)
+	ctx := t.Context()
+	now := time.Now().Unix()
+	sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: 440, StartTime: now - 20, EndTime: now + 3600, Status: "active", AllowWalletOverflow: true}
+	require.NoError(t, DB.Create(&sub).Error)
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	g, err := asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	assert.EqualValues(t, 32000, g.Streams[0].ThroughSample)
+	assert.Equal(t, 2200, getUserQuotaFromDB(t, cfg.OwnerID))
+	advanced := map[string]int64{"host": 16000, "guest": 16000}
+	next, err := st.Grant(ctx, g.GrantSeq, advanced)
+	require.NoError(t, err)
+	assert.EqualValues(t, 96000, next.Streams[1].ThroughSample)
+	assert.Equal(t, 1320, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.NoError(t, st.Checkpoint(ctx, map[string]int64{"host": 32000, "guest": 32000}))
+	require.NoError(t, st.Close(ctx, map[string]int64{"host": 40000, "guest": 40000}, "STOPPED"))
+	r, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+	require.NoError(t, err)
+	assert.Len(t, r.Segments, 4)
+	assert.Equal(t, 2090, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 4450, reloadToken(t, cfg.TokenID).RemainQuota)
+	require.NoError(t, DB.First(&sub, sub.Id).Error)
+	assert.EqualValues(t, 440, sub.AmountUsed)
+}
+
+func TestASRRevocationAndRecovery(t *testing.T) {
+	cfg, in := asrFixture(t, 0, 2000)
+	ctx := t.Context()
+	now := time.Now().Unix()
+	sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: 2200, StartTime: now - 10, EndTime: now + 3600, Status: "active", AllowWalletOverflow: true}
+	require.NoError(t, DB.Create(&sub).Error)
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	_, err = asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	sent := map[string]int64{"host": 16000, "guest": 16000}
+	require.NoError(t, st.Checkpoint(ctx, sent))
+	require.NoError(t, DB.Model(&sub).Update("status", "cancelled").Error)
+	_, err = st.Grant(ctx, 1, sent)
+	require.ErrorIs(t, err, ErrASRRevoked)
+	require.NoError(t, DB.Model(&ASRGroup{}).Where("group_request_id=?", cfg.GroupRequestID).Update("lease_until", 1).Error)
+	require.NoError(t, ReapASR(ctx, 10))
+	require.NoError(t, ReapASR(ctx, 10))
+	r, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+	require.NoError(t, err)
+	assert.True(t, r.Final)
+	assert.EqualValues(t, 110, r.Streams[0].Charged)
+	assert.Equal(t, 1780, reloadToken(t, cfg.TokenID).RemainQuota)
+	require.NoError(t, DB.First(&sub, sub.Id).Error)
+	assert.EqualValues(t, 220, sub.AmountUsed)
+	assert.Equal(t, "cancelled", sub.Status)
+}
+
+func TestASRCutAndRounding(t *testing.T) {
+	cfg, in := asrFixture(t, 10000, 10000)
+	ctx := t.Context()
+	for i, n := range []int64{640, 960} {
+		cfg.GroupRequestID = common.NewRequestId()
+		in.Epoch = int64(i + 1)
+		in.OperationID = common.NewRequestId()
+		st := NewASRStore(cfg)
+		require.NoError(t, st.Begin(ctx))
+		_, err := st.Open(ctx, in)
+		require.NoError(t, err)
+		_, err = asrActivateFixture(ctx, st)
+		require.NoError(t, err)
+		require.NoError(t, st.Close(ctx, map[string]int64{"host": n, "guest": n}, "CUT"))
+	}
+	assert.Equal(t, 9978, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 9978, reloadToken(t, cfg.TokenID).RemainQuota)
+}
+
+func TestASRDoesNotSpendForAnotherWorkload(t *testing.T) {
+	cfg, in := asrFixture(t, 1540, 5000)
+	ctx := t.Context()
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	g, err := asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	accepted, err := TryReserveUserQuota(cfg.OwnerID, 440)
+	require.NoError(t, err)
+	require.True(t, accepted)
+	progress := map[string]int64{"host": 16000, "guest": 16000}
+	require.NoError(t, st.Checkpoint(ctx, progress))
+	_, err = st.Grant(ctx, g.GrantSeq, progress)
+	require.ErrorIs(t, err, ErrASRCredits)
+	// 已预留时段内仍可用。余额归零后续用失败不会预扣下一份。
+	for i := int64(2); i <= 5; i++ {
+		progress["host"], progress["guest"] = i*16000, i*16000
+		require.NoError(t, st.Checkpoint(ctx, progress))
+	}
+	require.ErrorIs(t, st.Checkpoint(ctx, map[string]int64{"guest": 80001}), ErrASRInvalid)
+	require.NoError(t, st.Close(ctx, progress, "CREDITS_EXHAUSTED"))
+	assert.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 3900, reloadToken(t, cfg.TokenID).RemainQuota)
+	require.NoError(t, IncreaseUserQuota(cfg.OwnerID, 440, true))
+	_, err = st.Grant(ctx, g.GrantSeq, progress)
+	require.ErrorIs(t, err, ErrASRRevoked)
+	assert.Equal(t, 440, getUserQuotaFromDB(t, cfg.OwnerID))
+}
+
+func TestASRShortPeriodAndTokenGuard(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		period, wallet int
+		allow          bool
+		want           error
+	}{
+		{"one-leg-each", 11, 11, true, nil},
+		{"no-split", 10, 12, true, ErrASRCredits},
+		{"forbid-wallet", 11, 500, false, ErrASRCredits},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, in := asrFixture(t, tt.wallet, 22)
+			ctx := t.Context()
+			now := time.Now().Unix()
+			sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: int64(tt.period), StartTime: now - 10, EndTime: now + 3600, Status: "active", AllowWalletOverflow: tt.allow}
+			require.NoError(t, DB.Create(&sub).Error)
+			st := NewASRStore(cfg)
+			require.NoError(t, st.Begin(ctx))
+			lines, err := st.Open(ctx, in)
+			require.NoError(t, err)
+			g, err := asrActivateFixture(ctx, st)
+			require.ErrorIs(t, err, tt.want)
+			if tt.want == nil {
+				assert.EqualValues(t, 1600, g.Streams[0].ThroughSample)
+				assert.EqualValues(t, 1600, g.Streams[1].ThroughSample)
+				assert.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+				receipt, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, lines[0].RequestID)
+				require.NoError(t, err)
+				assert.Len(t, receipt.Streams, 1)
+				assert.False(t, receipt.Final)
+			}
+			require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+			assert.Equal(t, tt.wallet, getUserQuotaFromDB(t, cfg.OwnerID))
+			assert.Equal(t, 22, reloadToken(t, cfg.TokenID).RemainQuota)
+			require.NoError(t, DB.First(&sub, sub.Id).Error)
+			assert.Zero(t, sub.AmountUsed)
+		})
+	}
+}
+
+func TestASRDeniesOverlappingGrantsAndBatchMode(t *testing.T) {
+	cfg, in := asrFixture(t, 1100, 2000)
+	ctx := t.Context()
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	cfg.GroupRequestID = common.NewRequestId()
+	in.Epoch++
+	in.OperationID = "second"
+	other := NewASRStore(cfg)
+	require.NoError(t, other.Begin(ctx))
+	_, err = other.Open(ctx, in)
+	require.ErrorIs(t, err, ErrASRConflict)
+	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+	_, err = other.Open(ctx, in)
+	require.NoError(t, err)
+	prev := common.BatchUpdateEnabled
+	t.Cleanup(func() { common.BatchUpdateEnabled = prev })
+	common.BatchUpdateEnabled = true
+	_, err = asrActivateFixture(ctx, other)
+	require.ErrorIs(t, err, ErrASRUnavailable)
+	common.BatchUpdateEnabled = prev
+	require.NoError(t, other.Close(ctx, nil, "STOPPED"))
+	assert.Equal(t, 1100, getUserQuotaFromDB(t, cfg.OwnerID))
+}
+
+func TestASRDrainingSessionCannotSendOrHoldNextPair(t *testing.T) {
+	cfg, in := asrFixture(t, 1100, 2000)
+	ctx := t.Context()
+	start := func(op string, epoch int64) (*ASRStore, error) {
+		cfg.GroupRequestID = common.NewRequestId()
+		st := NewASRStore(cfg)
+		require.NoError(t, st.Begin(ctx))
+		in.OperationID, in.Epoch = op, epoch
+		_, err := st.Open(ctx, in)
+		return st, err
+	}
+	first, err := start("first", 1)
+	require.NoError(t, err)
+	grant, err := asrActivateFixture(ctx, first)
+	require.NoError(t, err)
+	pos := map[string]int64{"host": 1600, "guest": 1600}
+	require.NoError(t, first.Seal(ctx, pos, "STOPPED"))
+	require.Equal(t, 1078, getUserQuotaFromDB(t, cfg.OwnerID))
+	_, err = first.Grant(ctx, grant.GrantSeq, pos)
+	require.ErrorIs(t, err, ErrASRRevoked)
+	require.ErrorIs(t, first.Checkpoint(ctx, pos), ErrASRRevoked)
+	second, err := start("second", 2)
+	require.NoError(t, err)
+	_, err = asrActivateFixture(ctx, second)
+	require.NoError(t, err)
+	require.NoError(t, second.Seal(ctx, pos, "STOPPED"))
+	third, err := start("third", 3)
+	require.ErrorIs(t, err, ErrASRConflict)
+	require.NoError(t, first.Close(ctx, pos, "STOPPED"))
+	_, err = third.Open(ctx, in)
+	require.NoError(t, err)
+	require.NoError(t, third.Close(ctx, nil, "STOPPED"))
+	require.NoError(t, DB.Model(&ASRGroup{}).Where("group_request_id=?", second.cfg.GroupRequestID).Update("lease_until", 1).Error)
+	require.NoError(t, ReapASR(ctx, 5))
+	require.NoError(t, second.Close(ctx, pos, "STOPPED"))
+	require.Equal(t, 1056, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.Equal(t, 1956, reloadToken(t, cfg.TokenID).RemainQuota)
+}
+
+func TestASRHourBoundaryCarriesFractionsAndDoesNotRebill(t *testing.T) {
+	cfg, in := asrFixture(t, 1100, 1100)
+	ctx := t.Context()
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	refs, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	_, err = asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	now, err := asrNow(DB)
+	require.NoError(t, err)
+	old := now/asrHour*asrHour - asrHour
+	require.NoError(t, DB.Model(&ASRSegment{}).Where("hour_start>?", old).Update("hour_start", old).Error)
+	// 旧时段 40 毫秒，另一条来源在整点后才发送。重复处理边界不能改总额或多计一份。
+	end := map[string]int64{"host": 640, "guest": 0}
+	require.NoError(t, st.BeginHour(ctx, end))
+	require.NoError(t, st.BeginHour(ctx, end))
+	require.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.NoError(t, st.Close(ctx, map[string]int64{"host": 1600, "guest": 1600}, "STOPPED"))
+	rec, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+	require.NoError(t, err)
+	require.Len(t, rec.Segments, 3)
+	var byHour = map[string]int64{}
+	for _, p := range rec.Segments {
+		byHour[p.HourStart] += p.Charged
+		require.Equal(t, p.Reserved, p.Released+p.Charged)
+	}
+	require.Equal(t, int64(4), byHour[asrUTCFromMillis(old).Format("2006-01-02T15:04:05Z")])
+	require.Equal(t, int64(18), byHour[asrUTCFromMillis(old+asrHour).Format("2006-01-02T15:04:05Z")])
+	one, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, refs[0].RequestID)
+	require.NoError(t, err)
+	require.Len(t, one.Segments, 2)
+	require.EqualValues(t, 11, one.Streams[0].Charged)
+	require.Equal(t, 1078, getUserQuotaFromDB(t, cfg.OwnerID))
+}
+
+func TestASRRefundDoesNotReEnableDeletedCredentialOrOverflowWallet(t *testing.T) {
+	for _, mode := range []string{"deleted-token", "wallet-full"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, in := asrFixture(t, 1100, 1100)
+			ctx := t.Context()
+			st := NewASRStore(cfg)
+			require.NoError(t, st.Begin(ctx))
+			_, err := st.Open(ctx, in)
+			require.NoError(t, err)
+			_, err = asrActivateFixture(ctx, st)
+			require.NoError(t, err)
+			sent := map[string]int64{"host": 1600, "guest": 1600}
+			require.NoError(t, st.Checkpoint(ctx, sent))
+			if mode == "deleted-token" {
+				require.NoError(t, DB.Delete(&Token{}, cfg.TokenID).Error)
+			} else {
+				require.NoError(t, DB.Model(&User{}).Where("id=?", cfg.OwnerID).Update("quota", common.MaxWalletQuota).Error)
+				require.ErrorIs(t, st.Close(ctx, sent, "STOPPED"), ErrASRUnavailable)
+				rec, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+				require.NoError(t, err)
+				require.False(t, rec.Final)
+				require.EqualValues(t, common.MaxWalletQuota, getUserQuotaFromDB(t, cfg.OwnerID))
+				require.NoError(t, DB.Model(&User{}).Where("id=?", cfg.OwnerID).Update("quota", 0).Error)
+			}
+			require.NoError(t, st.Close(ctx, sent, "STOPPED"))
+			require.NoError(t, st.Close(ctx, sent, "STOPPED"))
+			require.Equal(t, 1078, getUserQuotaFromDB(t, cfg.OwnerID))
+			var token Token
+			require.NoError(t, DB.Unscoped().First(&token, cfg.TokenID).Error)
+			require.Equal(t, mode == "deleted-token", token.DeletedAt.Valid)
+			require.Equal(t, 1078, token.RemainQuota)
+		})
+	}
+}
+
+func TestASRSmallAdvanceIsNotExhaustion(t *testing.T) {
+	cfg, in := asrFixture(t, 5000, 5000)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	grant, err := asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	next, err := st.Grant(ctx, grant.GrantSeq, map[string]int64{"host": 800, "guest": 800})
+	require.NoError(t, err)
+	assert.Equal(t, grant.Streams, next.Streams)
+	assert.Equal(t, grant.ExpiresAt, next.ExpiresAt)
+	assert.Equal(t, 3900, getUserQuotaFromDB(t, cfg.OwnerID))
+	expanded, err := st.Grant(ctx, next.GrantSeq, map[string]int64{"host": 1600, "guest": 1600})
+	require.NoError(t, err)
+	assert.EqualValues(t, 81600, expanded.Streams[0].ThroughSample)
+}
+
+func TestASRFundingChangesPreserveStreamRounding(t *testing.T) {
+	cfg, in := asrFixture(t, 100, 1000)
+	cfg.QuotaPerSecond = 101
+	cfg.Quote = asrTestQuote(101)
+	cfg.UnitSamples = 8000
+	now := time.Now().Unix()
+	sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: 102, StartTime: now - 1, EndTime: now + 3600, Status: "active", AllowWalletOverflow: true}
+	require.NoError(t, DB.Create(&sub).Error)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	refs, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	initial, err := asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	require.EqualValues(t, 8000, initial.Streams[0].ThroughSample)
+	// 提前申请时只发送了前段的 0.4 秒，预留应按两个分段的相邻边界计算。
+	later, err := st.Grant(ctx, initial.GrantSeq, map[string]int64{"host": 6400, "guest": 6400})
+	require.NoError(t, err)
+	require.EqualValues(t, 16000, later.Streams[1].ThroughSample)
+	require.NoError(t, st.Close(ctx, map[string]int64{"host": 16000, "guest": 16000}, "STOPPED"))
+	for _, ref := range refs {
+		rec, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, ref.RequestID)
+		require.NoError(t, err)
+		require.Len(t, rec.Segments, 2)
+		assert.EqualValues(t, 51, rec.Segments[0].Charged)
+		assert.EqualValues(t, 50, rec.Segments[1].Charged)
+		assert.EqualValues(t, 101, rec.Streams[0].Charged)
+	}
+	assert.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 798, reloadToken(t, cfg.TokenID).RemainQuota)
+}
+
+func TestASRPrepareReservesWithoutStartingPermit(t *testing.T) {
+	cfg, in := asrFixture(t, 110, 200)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	refs, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	_, err = st.Grant(ctx, 0, nil)
+	require.ErrorIs(t, err, ErrASRRevoked)
+	require.NoError(t, st.Prepare(ctx))
+	require.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.ErrorIs(t, st.Checkpoint(ctx, map[string]int64{"host": 1}), ErrASRRevoked)
+	require.NoError(t, st.BindSession(ctx, refs[0].RequestID, "qa-a"))
+	_, err = st.Grant(ctx, 0, nil)
+	require.ErrorIs(t, err, ErrASRRevoked)
+	require.NoError(t, st.BindSession(ctx, refs[1].RequestID, "qa-b"))
+	// 模拟准备已经消耗 800ms 的租期。首个发送时段仍应从本次复核时刻计算。
+	require.NoError(t, DB.Model(&ASRGroup{}).Where("group_request_id=?", cfg.GroupRequestID).Update("created_at", time.Now().Add(-800*time.Millisecond).UnixMilli()).Error)
+	before := time.Now().UTC().Truncate(time.Millisecond)
+	g, err := st.Grant(ctx, 0, nil)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, g.ExpiresAt.Sub(before), 500*time.Millisecond)
+	assert.EqualValues(t, 8000, g.Streams[0].ThroughSample)
+	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+	assert.Equal(t, 110, getUserQuotaFromDB(t, cfg.OwnerID))
+}
+
+func asrActivateFixture(ctx context.Context, st *ASRStore) (asrlive.Grant, error) {
+	if err := st.Prepare(ctx); err != nil {
+		return asrlive.Grant{}, err
+	}
+	c := st.cfg
+	r, err := GetASRReceipt(ctx, c.OwnerID, c.TokenID, c.ProductCode, c.GroupRequestID)
+	if err != nil {
+		return asrlive.Grant{}, err
+	}
+	for _, ref := range r.Streams {
+		if err := st.BindSession(ctx, ref.RequestID, "fixture-"+ref.RequestID); err != nil {
+			return asrlive.Grant{}, err
+		}
+	}
+	return st.Grant(ctx, 0, nil)
+}
+
+func TestASRCheckpointRechecksHeldSubscriptionBeforeNextPacket(t *testing.T) {
+	cfg, in := asrFixture(t, 2500, 4000)
+	ctx := t.Context()
+	now := time.Now().Unix()
+	sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: 2200, StartTime: now - 10, EndTime: now + 600, Status: "active", AllowWalletOverflow: true}
+	require.NoError(t, DB.Create(&sub).Error)
+	st := NewASRStore(cfg)
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	_, err = asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&sub).Update("status", "cancelled").Error)
+	// 截止撤销确认前已写出的 100 ms 仍需入账。不能补扣永久钱包。
+	require.ErrorIs(t, st.Checkpoint(ctx, map[string]int64{"host": 1600, "guest": 1600}), ErrASRRevoked)
+	r, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+	require.NoError(t, err)
+	require.EqualValues(t, 11, r.Streams[0].Charged)
+	require.NoError(t, st.Close(ctx, nil, "ACCESS_REVOKED"))
+	require.Equal(t, 2500, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.NoError(t, DB.First(&sub, sub.Id).Error)
+	assert.EqualValues(t, 22, sub.AmountUsed)
+}
+
+func TestASRQuoteIsExplicitAndSelfConsistent(t *testing.T) {
+	cfg, _ := asrFixture(t, 1000, 1000)
+	require.True(t, cfg.Valid())
+	cfg.Quote.ProviderMicrosPerSecond = 123
+	require.False(t, cfg.Valid(), "价格和每秒额度不一致，不能开流")
+	cfg.Quote = ASRQuote{}
+	require.False(t, cfg.Valid(), "未核准计价口径时不能开流")
+	cfg.Quote = asrTestQuote(110)
+	cfg.Quote.Minimum = "per-connection"
+	require.False(t, cfg.Valid(), "未审核按连接收费，不得静默切换")
+}
+
+func asrTestQuote(rate int64) ASRQuote {
+	return ASRQuote{Region: "fixture", ProviderMicrosPerSecond: rate, MultiplierPPM: 1000000, QuotaNumerator: 1000000, QuotaDenominator: 1, Minimum: "none", Rounding: "cumulative-half-up", Unit: "audio-second"}
+}
+
+func TestASRIdentifiersStayDistinctOnCaseInsensitiveDatabase(t *testing.T) {
+	db := openASRProjectionTestDB(t, &ASRGroup{})
+	var in asrlive.Open
+	// 在隔离 SQLite 夹具中复现 MySQL 引擎的大小写不敏感比较，保留真实索引定义。
+	var ddl string
+	require.NoError(t, db.Raw("SELECT sql FROM sqlite_master WHERE type='table' AND name='realtime_asr_groups'").Row().Scan(&ddl))
+	ddl = strings.ReplaceAll(ddl, "text", "text COLLATE NOCASE")
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, tx.Migrator().DropTable(&ASRGroup{}))
+		require.NoError(t, tx.Exec(ddl).Error)
+		for _, idx := range []string{"uq_asr_op", "uq_asr_epoch"} {
+			require.NoError(t, tx.Migrator().CreateIndex(&ASRGroup{}, idx))
+		}
+		for i := range 2 {
+			in.OperationID = []string{"Call", "call"}[i]
+			in.RunID = []string{"Room", "room"}[i]
+			g := ASRGroup{OwnerID: 7, GroupRequestID: common.NewRequestId(), RunID: in.RunID, Epoch: 1, OperationID: in.OperationID, ProductCode: "lcqa"}
+			if err := tx.Create(&g).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+func TestASRQuotaSaturationFailsBeforeDebiting(t *testing.T) {
+	var clamp *common.QuotaClamp
+	_, err := asrCost(1<<61, 110, 0, true)
+	require.ErrorAs(t, err, &clamp)
+	require.Equal(t, common.QuotaClampOverflow, clamp.Kind)
+	cfg, in := asrFixture(t, 9_000_000_000, 9_000_000_000)
+	in.Sources = []string{"host"}
+	in.SingleReason = "deviceFault"
+	cfg.AllowSingle = true
+	cfg.QuotaPerSecond = common.MaxQuota/5 - 1
+	cfg.Quote = asrTestQuote(cfg.QuotaPerSecond)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	_, err = st.Open(ctx, in)
+	require.NoError(t, err)
+	g, err := asrActivateFixture(ctx, st)
+	require.NoError(t, err)
+	held := getUserQuotaFromDB(t, cfg.OwnerID)
+	sent := map[string]int64{"host": 16000}
+	_, err = st.Grant(ctx, g.GrantSeq, sent)
+	require.ErrorAs(t, err, &clamp)
+	require.ErrorIs(t, err, ErrASRUnavailable)
+	require.NotErrorIs(t, err, ErrASRCredits)
+	require.Equal(t, held, getUserQuotaFromDB(t, cfg.OwnerID))
+	require.NoError(t, st.Close(ctx, sent, "STOPPED"))
+	require.EqualValues(t, 9_000_000_000-cfg.QuotaPerSecond, getUserQuotaFromDB(t, cfg.OwnerID))
+}
+
+func TestASRPrepareDoesNotExtendExpiredSubscription(t *testing.T) {
+	cfg, in := asrFixture(t, 2000, 2500)
+	now := time.Now().Unix()
+	sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: 110, StartTime: now - 10, EndTime: now + 1800, Status: "active", AllowWalletOverflow: true}
+	require.NoError(t, DB.Create(&sub).Error)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	streams, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	require.NoError(t, st.Prepare(ctx))
+	for _, r := range streams {
+		require.NoError(t, st.BindSession(ctx, r.RequestID, "fixture-"+r.RequestID))
+	}
+	require.NoError(t, DB.Model(&sub).Update("end_time", now-1).Error)
+	_, err = st.Grant(ctx, 0, nil)
+	require.ErrorIs(t, err, ErrASRRevoked)
+	require.NoError(t, st.Close(ctx, nil, "ACCESS_REVOKED"))
+	require.NoError(t, DB.First(&sub, sub.Id).Error)
+	assert.Zero(t, sub.AmountUsed)
+	assert.Equal(t, 2000, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 2500, reloadToken(t, cfg.TokenID).RemainQuota)
+}
+func TestASRAdminResetProtectsOnlyOutstandingHolds(t *testing.T) {
+	cfg, in := asrFixture(t, 0, 1100)
+	require.NoError(t, DB.AutoMigrate(&SubscriptionPreConsumeRecord{}))
+	now := GetDBTimestamp()
+	plan := SubscriptionPlan{Id: 9321, Title: "fixture", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 110, QuotaResetPeriod: SubscriptionResetNever}
+	seedSubscriptionResetPlan(t, &plan)
+	sub := UserSubscription{UserId: cfg.OwnerID, PlanId: plan.Id, AmountTotal: 110, StartTime: now - 60, EndTime: now + 3600, Status: "active"}
+	other := sub
+	other.UserId, other.AmountUsed = cfg.OwnerID+1000, 45
+	seedSubscriptionResetSub(t, &other)
+	seedSubscriptionResetSub(t, &sub)
+	st := NewASRStore(cfg)
+	ctx := t.Context()
+	require.NoError(t, st.Begin(ctx))
+	_, err := st.Open(ctx, in)
+	require.NoError(t, err)
+	require.NoError(t, st.Prepare(ctx))
+	require.EqualValues(t, 110, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+	for _, advance := range []bool{false, true} {
+		got, err := AdminResetUserSubscriptionsByPlan(cfg.OwnerID, plan.Id, advance)
+		require.Nil(t, got)
+		require.ErrorContains(t, err, "End the live transcription")
+		all, err := AdminResetPlanSubscriptions(plan.Id, advance)
+		require.Nil(t, all)
+		require.ErrorContains(t, err, "End the live transcription")
+		require.EqualValues(t, 110, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+		assert.EqualValues(t, 45, getSubscriptionResetSub(t, other.Id).AmountUsed)
+	}
+	// 同一套餐下其他人的独立重置不应受影响。
+	_, err = AdminResetUserSubscriptionsByPlan(other.UserId, plan.Id, false)
+	require.NoError(t, err)
+	require.Zero(t, getSubscriptionResetSub(t, other.Id).AmountUsed)
+	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+	_, err = AdminResetUserSubscriptionsByPlan(cfg.OwnerID, plan.Id, false)
+	require.NoError(t, err)
+	_, err = PreConsumeUserSubscription(common.NewRequestId(), cfg.OwnerID, "example", 0, 110)
+	require.NoError(t, err)
+	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+	require.EqualValues(t, 110, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+}
