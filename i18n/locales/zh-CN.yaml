@@ -100,3 +100,12 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+
+asr.unavailable: "暂时无法使用，请稍后重试"
+asr.invalid_request: "请求无效"
+asr.receipt_unavailable: "找不到这笔记录"
+asr.changed: "请求已变化"
+asr.denied: "无权访问"
+asr.insufficient: "积分不足"
+asr.unconfirmed: "结算尚未确认"
+asr.busy: "请求过于频繁"

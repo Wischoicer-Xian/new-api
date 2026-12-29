@@ -99,3 +99,12 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
+
+asr.unavailable: "Temporarily unavailable. Please try again later."
+asr.invalid_request: "Invalid request"
+asr.receipt_unavailable: "Receipt unavailable"
+asr.changed: "Request changed"
+asr.denied: "Access denied"
+asr.insufficient: "Insufficient credits"
+asr.unconfirmed: "Settlement unconfirmed"
+asr.busy: "Too many requests"

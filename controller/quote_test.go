@@ -1048,7 +1048,36 @@ func TestQuotePreConsume_TextQuoteSubKeyColdCacheHydratesFromDatabase(t *testing
 	assert.Equal(t, 70, cached.RemainQuota, "真实鉴权读到的余额与报价用的一致")
 	reserved, err := model.TryReserveTokenQuota(quoteTextSubKeyID, quoteSubKey(quoteTextSubKeyID), res.Data.RequiredQuota, false)
 	require.NoError(t, err)
-	assert.True(t, reserved, "真实预占成功，与报价一致")
+	require.False(t, reserved, "报价不预留额度，即时写账时须重新核对主库")
+	current, err := model.GetTokenByKey(quoteSubKey(quoteTextSubKeyID), false)
+	require.NoError(t, err)
+	assert.Equal(t, cached.RemainQuota, current.RemainQuota, "退回本次缓存预占")
+	assert.Equal(t, cached.UsedQuota, current.UsedQuota)
+	var row model.Token
+	require.NoError(t, db.First(&row, quoteTextSubKeyID).Error)
+	assert.Equal(t, 1, row.RemainQuota, "主库不透支")
+	assert.Equal(t, cached.UsedQuota, row.UsedQuota)
+}
+
+func TestQuotePreConsume_TextQuoteSubKeyColdCacheStillAffordable(t *testing.T) {
+	db := useQuoteRatioPricing(t)
+	useQuoteRedis(t, false)
+	seedQuoteSubKey(t, db, quoteTextSubKeyID, quoteTextUserID, 70, false)
+	recorder := postQuote(t, `{"user_id":1001,"model":"`+quoteTextModel+`","text":{"prompt_tokens":80},"sub_key_token_id":2001}`)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	res := decodeQuoteResponse(t, recorder)
+	require.True(t, res.Data.CanStart)
+	require.Equal(t, 40, res.Data.RequiredQuota)
+	reserved, err := model.TryReserveTokenQuota(quoteTextSubKeyID, quoteSubKey(quoteTextSubKeyID), res.Data.RequiredQuota, false)
+	require.NoError(t, err)
+	require.True(t, reserved)
+	var row model.Token
+	require.NoError(t, db.First(&row, quoteTextSubKeyID).Error)
+	assert.Equal(t, 30, row.RemainQuota)
+	cached, err := model.GetTokenByKey(quoteSubKey(quoteTextSubKeyID), false)
+	require.NoError(t, err)
+	assert.Equal(t, row.RemainQuota, cached.RemainQuota)
+	assert.Equal(t, row.UsedQuota, cached.UsedQuota)
 }
 
 // 批量更新没落库、缓存又丢了：数据库余额是旧的，把已入队的增量补进快照再水合，不拿旧余额放行。

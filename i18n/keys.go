@@ -122,3 +122,15 @@ const (
 	MsgChannelUpstreamUpdateFailedChannels  = "channel.upstream_update_failed_channels"
 	MsgChannelUpstreamUpdateMoreOmitted     = "channel.upstream_update_more_omitted"
 )
+
+// 实时转写
+const (
+	MsgASRUnavailable        = "asr.unavailable"
+	MsgASRInvalidRequest     = "asr.invalid_request"
+	MsgASRReceiptUnavailable = "asr.receipt_unavailable"
+	MsgASRChanged            = "asr.changed"
+	MsgASRDenied             = "asr.denied"
+	MsgASRInsufficient       = "asr.insufficient"
+	MsgASRUnconfirmed        = "asr.unconfirmed"
+	MsgASRBusy               = "asr.busy"
+)
