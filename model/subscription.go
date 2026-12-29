@@ -1094,6 +1094,9 @@ func adminResetUserSubscriptionsByPlanTx(tx *gorm.DB, userId int, plan *Subscrip
 	if len(subs) == 0 {
 		return nil, common.NewMessage("This user has no active subscription to this plan")
 	}
+	if err := checkASRBeforeSubscriptionReset(tx, subs); err != nil {
+		return nil, err
+	}
 	for i := range subs {
 		if err := resetUserSubscriptionTx(tx, &subs[i], plan, now, advanceResetTime); err != nil {
 			return nil, err
@@ -1111,6 +1114,9 @@ func adminResetPlanSubscriptionsTx(tx *gorm.DB, plan *SubscriptionPlan, now int6
 		Where("plan_id = ? AND status = ? AND start_time <= ? AND end_time > ?", plan.Id, "active", now, now).
 		Order("user_id asc, end_time asc, id asc").
 		Find(&subs).Error; err != nil {
+		return nil, err
+	}
+	if err := checkASRBeforeSubscriptionReset(tx, subs); err != nil {
 		return nil, err
 	}
 	for i := range subs {
