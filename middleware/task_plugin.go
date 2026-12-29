@@ -1906,10 +1906,19 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "task plugin not found", "type": "invalid_request_error"}})
 			return
 		}
-		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{
+		pinned := pluginruntime.PinnedPlugin{
 			Generation: generation,
 			Plugin:     plugin,
-		})
+		}
+		if value, exists := c.Get(pluginruntime.ContextKeyPinnedPlugin); exists {
+			if existing, ok := value.(pluginruntime.PinnedPlugin); ok &&
+				existing.Generation == generation &&
+				existing.Plugin == plugin &&
+				len(existing.Candidates) > 1 {
+				pinned.Candidates = existing.Candidates
+			}
+		}
+		c.Set(pluginruntime.ContextKeyPinnedPlugin, pinned)
 		logger.LogDebug(
 			c,
 			"task_plugin subsystem=route event=legacy_entry_pinned generation=%d plugin=%q version=%q",

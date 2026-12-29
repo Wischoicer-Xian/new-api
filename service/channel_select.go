@@ -236,6 +236,11 @@ func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []strin
 				candidates = append(candidates, candidate.Plugin)
 			}
 		}
+	} else if value, exists := c.Get(jsplugin.ContextKeyPinnedPlugin); exists {
+		if pinned, ok := value.(jsplugin.PinnedPlugin); ok && len(pinned.Candidates) > 1 {
+			generation = pinned.Generation
+			candidates = append(candidates, pinned.Candidates...)
+		}
 	}
 	if generation != nil {
 		expectedFound := false
