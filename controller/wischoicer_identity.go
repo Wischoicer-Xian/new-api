@@ -5,6 +5,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	"net/http"
 	"strconv"
 )
@@ -62,6 +63,46 @@ func RecoverWischoicer(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"cloud_id": id.CloudID, "user_id": id.UserID, "token_id": id.TokenID, "key": token.GetFullKey(), "user_group": user.Group, "group": token.Group})
+}
+
+// LookupWischoicer 供 wischoicer-user 的 U1 只读身份对账查询（WIS-1085 §10.1）。
+// 200 平铺返回身份三元组、分组与撤销状态（已撤销身份 key 为空串、无法解析行不外发）；
+// 404 仅表示该键没有身份行；身份行存在但已撤销未生效可读、未撤销却 Resolve 不通过归 409；
+// 其余读库错误一律 503，绝不冒充 404。响应平铺无 success 信封，与 #106 开户/找回的形状一致。
+func LookupWischoicer(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	var req struct {
+		CloudID string `json:"cloud_id"`
+	}
+	if c.ShouldBindJSON(&req) != nil || !model.ValidCloudID(req.CloudID) {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	var id model.WischoicerIdentity
+	err := model.DB.WithContext(c.Request.Context()).Where("cloud_id = ?", req.CloudID).First(&id).Error
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		c.Status(http.StatusNotFound)
+		return
+	case err != nil:
+		common.SysError("wischoicer identity lookup read failed: " + err.Error())
+		c.Status(http.StatusServiceUnavailable)
+		return
+	}
+	if id.RevokedAt != 0 {
+		// 已撤销身份不解析行、不外发 Key；分组给期望分组供对账日志，撤销判定以 revoked 为准。
+		c.JSON(http.StatusOK, gin.H{"cloud_id": id.CloudID, "user_id": id.UserID, "token_id": id.TokenID,
+			"key": "", "user_group": id.ExpectedGroup(), "group": "", "revoked": true})
+		return
+	}
+	user, token, resolveErr := id.Resolve(model.DB.WithContext(c.Request.Context()))
+	if resolveErr != nil {
+		// 行存在且未撤销，但归属 / 用户状态 / 令牌状态任一不通过：调用方定性 REJECTED。
+		c.Status(http.StatusConflict)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"cloud_id": id.CloudID, "user_id": id.UserID, "token_id": id.TokenID,
+		"key": token.GetFullKey(), "user_group": user.Group, "group": token.Group, "revoked": false})
 }
 
 func ManagedFeeOwner(c *gin.Context) {
