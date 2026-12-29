@@ -128,7 +128,7 @@ func TestImageGenerateEditStateArtifactsAndBilling(t *testing.T) {
 		"prompt":          "a cinematic sunset",
 		"n":               int64(1),
 		"response_format": "url",
-		"out_task_id":     "task_public_001",
+		"out_task_id":     "wis_public_001",
 		"size":            "1536x864",
 	}, desc["body"])
 	assert.Equal(t, map[string]any{"image_count": int64(1), "operation": "generate"}, call(t, plugin, "extractUsage", ctx))
@@ -272,7 +272,7 @@ func TestVideoSubmitCompatProtocolAndArtifacts(t *testing.T) {
 	assert.Equal(t, "doubao-seedance-2-0-260128", body["model"])
 	assert.Equal(t, int64(5), body["duration"])
 	assert.Equal(t, true, body["return_last_frame"])
-	assert.Equal(t, "task_public_001", body["out_task_id"])
+	assert.Equal(t, "wis_public_001", body["out_task_id"])
 	assert.NotContains(t, body, "image")
 	assert.NotContains(t, body, "input")
 	assert.NotContains(t, body, "metadata")
