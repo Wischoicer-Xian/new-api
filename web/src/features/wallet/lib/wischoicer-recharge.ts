@@ -262,20 +262,29 @@ function safeLocalStorage(): Storage | null {
   return null
 }
 
-/** The record stored under `key`, or null if none / corrupt. Only
- * `clientRequestId` + `amountCents` are required; `orderNo` / `expireTime` are
- * absent until the create-order response arrives. */
-function readStoredIntent(
+/** #244 R3: what a read of the user's slot established. A read that FAILS is
+ * not an empty slot: whether a record is in it is then unknown, and nothing
+ * may be built on a guess — no new request key, no order. */
+export type PendingRechargeSlot =
+  | { state: 'record'; record: PersistedPendingRecharge }
+  | { state: 'empty' }
+  | { state: 'unavailable' }
+
+/** The record stored under `key`, told apart from "nothing there" and from
+ * "could not be read". Only `clientRequestId` + `amountCents` are required;
+ * `orderNo` / `expireTime` are absent until the create-order response arrives.
+ * Corrupt JSON counts as nothing there. */
+function readStoredIntentState(
   ls: Storage,
   key: string
-): PersistedPendingRecharge | null {
+): PendingRechargeSlot {
   let raw: string | null = null
   try {
     raw = ls.getItem(key)
   } catch {
-    return null
+    return { state: 'unavailable' }
   }
-  if (!raw) return null
+  if (!raw) return { state: 'empty' }
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
     if (
@@ -305,54 +314,93 @@ function readStoredIntent(
       if (typeof parsed.codeUrl === 'string' && parsed.codeUrl.length > 0) {
         out.codeUrl = parsed.codeUrl
       }
-      if (typeof parsed.attemptSeq === 'number' && Number.isFinite(parsed.attemptSeq)) {
+      if (
+        typeof parsed.attemptSeq === 'number' &&
+        Number.isFinite(parsed.attemptSeq)
+      ) {
         out.attemptSeq = parsed.attemptSeq
       }
-      return out
+      return { state: 'record', record: out }
     }
   } catch {
     /* corrupt JSON — treat as absent */
   }
-  return null
+  return { state: 'empty' }
 }
 
-/** Read the in-flight intent of the logged-in user `uid`, or null when the
- * user has none (#244 R3). The user's own slot decides; only when it is empty
- * does the previous build's single slot count:
+/** The record stored under `key`, or null if none / corrupt / unreadable. */
+function readStoredIntent(
+  ls: Storage,
+  key: string
+): PersistedPendingRecharge | null {
+  const slot = readStoredIntentState(ls, key)
+  return slot.state === 'record' ? slot.record : null
+}
+
+/** Read the in-flight intent of the logged-in user `uid`, told apart from "no
+ * intent" and from "could not be read" (#244 R3). The user's own slot decides;
+ * only when it is empty does the previous build's single slot count:
  *   - a record it attributed to this user moves into the user's slot;
  *   - a record without a subject is returned where it lies — nothing can prove
  *     whose it is, so it is neither moved nor replayed, only read. (The hook
  *     moves it into the user's slot only once the server confirmed its order
  *     under the current session: from then on it is that user's own record.)
- *   - another user's record is not this user's business: null, untouched.
- * Without a ready identity nothing is anyone's: null. */
+ *   - another user's record is not this user's business: no intent, untouched.
+ * Without a ready identity nothing is anyone's — and nothing can be read for
+ * them. */
+export function inspectPendingRecharge(
+  uid: string | null
+): PendingRechargeSlot {
+  const ls = safeLocalStorage()
+  if (!ls || !uid) return { state: 'unavailable' }
+  const own = readStoredIntentState(ls, pendingRechargeStorageKey(uid))
+  if (own.state !== 'empty') return own
+  const legacy = readStoredIntentState(ls, WISCHOICER_PENDING_RECHARGE_KEY)
+  if (legacy.state !== 'record') return legacy
+  const record = legacy.record
+  if (record.uid && record.uid !== uid) return { state: 'empty' }
+  if (record.uid) {
+    // Best effort: should the copy fail, the record stays readable where it is.
+    writePendingRecharge(record)
+  }
+  return { state: 'record', record }
+}
+
+/** The in-flight intent of the logged-in user `uid`, or null when the user has
+ * none — or when nothing can be read (#244 R3; `inspectPendingRecharge` tells
+ * the two apart). */
 export function readPendingRecharge(
   uid: string | null
 ): PersistedPendingRecharge | null {
-  const ls = safeLocalStorage()
-  if (!ls || !uid) return null
-  const own = readStoredIntent(ls, pendingRechargeStorageKey(uid))
-  if (own) return own
-  const legacy = readStoredIntent(ls, WISCHOICER_PENDING_RECHARGE_KEY)
-  if (!legacy) return null
-  if (legacy.uid && legacy.uid !== uid) return null
-  if (legacy.uid) {
-    // Best effort: should the copy fail, the record stays readable where it is.
-    writePendingRecharge(legacy)
-  }
-  return legacy
+  const slot = inspectPendingRecharge(uid)
+  return slot.state === 'record' ? slot.record : null
+}
+
+/** #244 R3: whether `next` is provably a LATER code than `held`. The server
+ * numbers every code it issues (from 1) and each switch closes the previous
+ * code, so a code that carries no number cannot be shown to be later than one
+ * that does — it is never put over it. */
+export function isLaterPaymentCode(
+  next: { attemptSeq?: number },
+  held: { attemptSeq?: number }
+): boolean {
+  if (typeof next.attemptSeq !== 'number') return false
+  return (
+    typeof held.attemptSeq !== 'number' || next.attemptSeq > held.attemptSeq
+  )
 }
 
 /** Persist the in-flight intent so refresh/retry can recover it. The intent is
  * written BEFORE the create POST (with just clientRequestId + amountCents) and
  * upgraded with orderNo / expireTime once the response arrives.
  *
- * Returns whether the record is RELIABLY stored: the write did not throw and
- * the slot reads back the same request key. #244 R3: an intent needs a subject
- * (it is stored in that user's slot), and `false` means "not stored" — the
- * caller must then not place the order, because a lost answer could never be
- * recovered. Once the user's slot holds the record, a leftover copy of the
- * same record in the previous build's single slot goes away.
+ * Returns whether the record is RELIABLY stored: the slot could be read, the
+ * write did not throw and the slot reads back the same request key. #244 R3:
+ * an intent needs a subject (it is stored in that user's slot), and `false`
+ * means "not stored" — the caller must then not place the order, because a
+ * lost answer could never be recovered. Once the user's slot holds the record,
+ * a leftover copy of the same record in the previous build's single slot goes
+ * away.
  *
  * A record whose result is unknown owns the slot until an answer for ITS
  * request key arrives: no other request key replaces it (#244 R3). Nor does
@@ -361,20 +409,38 @@ export function readPendingRecharge(
  * the same user can have written an intent since. Such a write is reported
  * as "not stored". The only write that replaces another intent's record is
  * the one a NEW intent makes before its POST, and only over a RESOLVED
- * record (it names its order and is a pointer). */
+ * record (it names its order and is a pointer).
+ *
+ * #244 R3: a record never goes backwards. One that names its order is not
+ * turned back into a key-only one, and a code on record stays unless the
+ * write provably carries a later one — the caller may hold a snapshot older
+ * than what another tab put on record since. */
 export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
   const uid = order.uid
   if (!uid) return false
   const ls = safeLocalStorage()
   if (!ls) return false
   const key = pendingRechargeStorageKey(uid)
-  const current = readStoredIntent(ls, key)
+  // A slot that cannot be READ is not an empty one: what it holds is unknown,
+  // so nothing is written over it.
+  const slot = readStoredIntentState(ls, key)
+  if (slot.state === 'unavailable') return false
+  const current = slot.state === 'record' ? slot.record : null
   if (current && current.clientRequestId !== order.clientRequestId) {
     // Another intent's record is never replaced here. The one exception is
     // the write a NEW intent makes before its own POST, taking over from a
-    // RESOLVED record (one that names its order and is only a pointer).
+    // RESOLVED record (it names its order and is only a pointer).
     if (order.orderNo || !current.orderNo) return false
   }
+  const same =
+    current && current.clientRequestId === order.clientRequestId
+      ? current
+      : null
+  if (same?.orderNo && !order.orderNo) return false
+  const keepsCode =
+    same?.codeUrl && same.orderNo === order.orderNo
+      ? isLaterPaymentCode(order, same)
+      : true
   const payload: Record<string, unknown> = {
     clientRequestId: order.clientRequestId,
     amountCents: order.amountCents,
@@ -383,7 +449,8 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
   if (order.orderNo) {
     payload.orderNo = order.orderNo
   }
-  if (order.retried === true && !order.orderNo) {
+  // A repeat once registered stays registered until the record names its order.
+  if (!order.orderNo && (order.retried === true || same?.retried === true)) {
     payload.retried = true
   }
   if (typeof order.expireTime === 'number') {
@@ -392,14 +459,13 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
   if (order.unified === true) {
     payload.unified = true
   }
-  if (order.codeUrl) {
-    payload.codeUrl = order.codeUrl
+  const codeUrl = keepsCode ? order.codeUrl : same?.codeUrl
+  const attemptSeq = keepsCode ? order.attemptSeq : same?.attemptSeq
+  if (codeUrl) {
+    payload.codeUrl = codeUrl
   }
-  if (
-    typeof order.attemptSeq === 'number' &&
-    Number.isFinite(order.attemptSeq)
-  ) {
-    payload.attemptSeq = order.attemptSeq
+  if (typeof attemptSeq === 'number' && Number.isFinite(attemptSeq)) {
+    payload.attemptSeq = attemptSeq
   }
   try {
     ls.setItem(key, JSON.stringify(payload))
@@ -407,8 +473,11 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
     /* quota / private mode */
     return false
   }
-  const stored = readStoredIntent(ls, key)
-  if (!stored || stored.clientRequestId !== order.clientRequestId) {
+  const stored = readStoredIntentState(ls, key)
+  if (
+    stored.state !== 'record' ||
+    stored.record.clientRequestId !== order.clientRequestId
+  ) {
     return false
   }
   const legacy = readStoredIntent(ls, WISCHOICER_PENDING_RECHARGE_KEY)
@@ -419,7 +488,40 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
       /* ignore */
     }
   }
+  notifyPendingRechargeChange(uid)
   return true
+}
+
+/** #244 R3: put it on record that the request under `clientRequestId` is sent
+ * AGAIN — mount recovery, or the user's identical retry — BEFORE it goes out.
+ * A refusal that then arrives late for the FIRST request says nothing about
+ * the record: the repeated request may have been served, so the record stays
+ * and is held for verification.
+ *
+ * The record is rewritten as the slot holds it NOW, never as some earlier read
+ * saw it, and never downwards: one that already names its order is resolved
+ * and needs no marker, and one that already carries it is left as it is.
+ * Returns the record as it is on record after the call, or null when the slot
+ * no longer names this key for this user or could not be written — then
+ * nothing is to be sent. Like every read-and-write of the slot, this belongs
+ * inside `withPendingRechargeSlot`. */
+export function markPendingRechargeRetried(
+  clientRequestId: string,
+  uid: string
+): PersistedPendingRecharge | null {
+  const slot = inspectPendingRecharge(uid)
+  const record = slot.state === 'record' ? slot.record : null
+  if (
+    !record ||
+    record.clientRequestId !== clientRequestId ||
+    !isIntentForUser(record, uid)
+  ) {
+    return null
+  }
+  if (record.orderNo || record.retried === true) return record
+  return writePendingRecharge({ ...record, uid, retried: true })
+    ? { ...record, retried: true }
+    : null
 }
 
 /** Clear a persisted in-flight intent — ONLY the record whose request key is
@@ -429,7 +531,9 @@ export function writePendingRecharge(order: PersistedPendingRecharge): boolean {
  * the latter, only a record that names this very user is removed: a record of
  * the previous build without a subject can never be shown to be the current
  * user's — its order may belong to whoever signs in next — so it is left for
- * good. Returns whether a record was removed. */
+ * good. A record that cannot be read is not removed either. Returns whether a
+ * record was removed. Like every conditional delete of the slot, this belongs
+ * inside `withPendingRechargeSlot`. */
 export function clearPendingRecharge(
   match: { clientRequestId: string },
   uid: string | null
@@ -451,7 +555,139 @@ export function clearPendingRecharge(
       /* ignore */
     }
   }
+  if (removed) notifyPendingRechargeChange(uid)
   return removed
+}
+
+// ---------------------------------------------------------------------------
+// Slot coordination (#244 R3): one lock per user, and change notifications
+// ---------------------------------------------------------------------------
+
+type LockManager = {
+  request: <R>(name: string, callback: () => R | PromiseLike<R>) => Promise<R>
+}
+
+const slotLockName = (uid: string) =>
+  `${WISCHOICER_PENDING_RECHARGE_KEY}:lock:${uid}`
+const codeLockName = (orderNo: string) =>
+  `${WISCHOICER_PENDING_RECHARGE_KEY}:code:${orderNo}`
+
+// Without the Web Locks API (insecure origins, test DOMs) sections of one
+// name are at least serialized within this tab.
+const tabQueues = new Map<string, Promise<void>>()
+
+function inTabQueue<T>(
+  name: string,
+  section: () => T | PromiseLike<T>
+): Promise<T> {
+  const run = (tabQueues.get(name) ?? Promise.resolve()).then(section)
+  const settled = run.then(
+    () => undefined,
+    () => undefined
+  )
+  tabQueues.set(name, settled)
+  void settled.then(() => {
+    if (tabQueues.get(name) === settled) tabQueues.delete(name)
+  })
+  return run
+}
+
+async function withRechargeLock<T>(
+  name: string,
+  section: () => T | PromiseLike<T>
+): Promise<T> {
+  const locks = (globalThis as { navigator?: { locks?: LockManager } })
+    .navigator?.locks
+  if (!locks) return inTabQueue(name, section)
+  let ran = false
+  try {
+    return await locks.request(name, () => {
+      ran = true
+      return section()
+    })
+  } catch (error) {
+    // A failure of the section is its caller's. Only a request the API itself
+    // did not grant falls back to the in-tab queue.
+    if (ran) throw error
+    return inTabQueue(name, section)
+  }
+}
+
+/** #244 R3: run `section` while this user's intent slot is reserved to the
+ * caller — across the user's tabs by the Web Locks API, and at least within
+ * this tab without it. Every read-decide-write and every conditional delete
+ * of the slot goes through here, so two tabs of one user never interleave
+ * (a retry registered between another tab's check and its removal, a first
+ * write landing between another tab's check and its write). The section is
+ * storage work only — nothing waits on the network inside it. */
+export function withPendingRechargeSlot<T>(
+  uid: string,
+  section: () => T
+): Promise<T> {
+  return withRechargeLock(slotLockName(uid), section)
+}
+
+/** #244 R3: run `section` while the codes of ONE order are reserved to the
+ * caller. A switch is a network request, so this lock is held across it: a
+ * second switch asked for meanwhile waits, and finds the code the first one
+ * obtained — every switch closes the previous code, so it adopts that one
+ * instead of switching again (see the hook). */
+export function withPaymentCodeSwitch<T>(
+  orderNo: string,
+  section: () => T | PromiseLike<T>
+): Promise<T> {
+  return withRechargeLock(codeLockName(orderNo), section)
+}
+
+type PendingRechargeListener = () => void
+const slotListeners = new Map<string, Set<PendingRechargeListener>>()
+
+/** Called by every write and removal of a user's slot made in this tab. A
+ * listener that stops listening while it is told is not told again. */
+function notifyPendingRechargeChange(uid: string): void {
+  const listeners = slotListeners.get(uid)
+  if (!listeners) return
+  for (const listener of listeners) listener()
+}
+
+/** #244 R3: be told when this user's slot may have changed — by a write of
+ * this module anywhere in the tab, or by another tab (the `storage` event).
+ * A tab still showing an order whose code another tab switched must not keep
+ * offering the closed code, so it re-reads the slot on every change. The
+ * listener is told nothing about the change: under the slot lock it reads
+ * whatever is on record now. Returns the function that stops the notice. */
+export function onPendingRechargeChange(
+  uid: string,
+  listener: PendingRechargeListener
+): () => void {
+  const listeners = slotListeners.get(uid) ?? new Set<PendingRechargeListener>()
+  slotListeners.set(uid, listeners)
+  listeners.add(listener)
+  const onStorage = (event: StorageEvent) => {
+    if (
+      event.key === null ||
+      event.key === pendingRechargeStorageKey(uid) ||
+      event.key === WISCHOICER_PENDING_RECHARGE_KEY
+    ) {
+      listener()
+    }
+  }
+  const target = globalThis as {
+    addEventListener?: (
+      type: string,
+      handler: (event: StorageEvent) => void
+    ) => void
+    removeEventListener?: (
+      type: string,
+      handler: (event: StorageEvent) => void
+    ) => void
+  }
+  target.addEventListener?.('storage', onStorage)
+  return () => {
+    listeners.delete(listener)
+    if (listeners.size === 0) slotListeners.delete(uid)
+    target.removeEventListener?.('storage', onStorage)
+  }
 }
 
 // ---------------------------------------------------------------------------

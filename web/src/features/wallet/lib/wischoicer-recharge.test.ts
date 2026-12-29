@@ -40,6 +40,9 @@ import {
   isWischoicerRechargeTerminal,
   isWischoicerUnifiedAmountCents,
   isIntentForUser,
+  inspectPendingRecharge,
+  isLaterPaymentCode,
+  markPendingRechargeRetried,
   newClientRequestId,
   parseWischoicerHistoryDetail,
   parseWischoicerHistoryPage,
@@ -53,12 +56,16 @@ import {
   SAFE_PROMOTION_KEYS,
   SAFE_RECHARGE_VIEW_KEYS,
   authoritativePayAmountCents,
+  onPendingRechargeChange,
   rechargeSavingsCents,
   toSafePromotion,
   toSafeRechargeCapabilities,
   toSafeRechargeList,
   toSafeRechargeView,
   writePendingRecharge,
+  withPaymentCodeSwitch,
+  withPendingRechargeSlot,
+  type PersistedPendingRecharge,
 } from './wischoicer-recharge'
 
 // Ensure a localStorage is present for the persistence helpers. If a real one
@@ -339,6 +346,21 @@ describe('wischoicer recharge — clientRequestId idempotency & recovery', () =>
       false
     )
     expect(readPendingRecharge(USER)?.clientRequestId).toBe('rc-of-one')
+  })
+
+  it('clears nothing without a ready identity — not a record of the previous build that names no user (#244 R3)', () => {
+    const ls = (globalThis as { localStorage: Storage }).localStorage
+    ls.setItem(
+      WISCHOICER_PENDING_RECHARGE_KEY,
+      JSON.stringify({ clientRequestId: 'rc-no-subject', amountCents: 5000 })
+    )
+    expect(
+      clearPendingRecharge({ clientRequestId: 'rc-no-subject' }, null)
+    ).toBe(false)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-no-subject',
+      amountCents: 5000,
+    })
   })
 
   it('clears ONLY the record whose request key matches — a newer intent in the slot stays (#244 R3)', () => {
@@ -1880,5 +1902,841 @@ describe('wischoicer recharge — create-order outcome (#244)', () => {
         codeUrl: 'weixin://wxpay/bizpayurl?pr=l1',
       },
     })
+  })
+})
+
+// #244 R3: the slot of one user — told apart, never downgraded, changed under
+// one lock.
+describe('wischoicer recharge — the slot of one user: told apart, never downgraded, changed under one lock (#244 R3)', () => {
+  const USER = '7'
+  const OTHER = '8'
+  const slot = pendingRechargeStorageKey(USER)
+  const CODE = 'weixin://wxpay/bizpayurl?pr='
+
+  type Section = () => unknown
+  type Manager = {
+    request: (name: string, section: Section) => Promise<unknown>
+  }
+  type Lib = Pick<
+    typeof import('./wischoicer-recharge'),
+    | 'inspectPendingRecharge'
+    | 'newClientRequestId'
+    | 'withPendingRechargeSlot'
+    | 'writePendingRecharge'
+  >
+
+  /** Replace `navigator` by one whose `locks` is `locks` (undefined: no such
+   * property; null: present but absent, as test DOMs have it). Returns the undo. */
+  function setLocks(locks: Manager | null | undefined): () => void {
+    const target = globalThis as { navigator?: unknown }
+    const before = Object.getOwnPropertyDescriptor(target, 'navigator')
+    Object.defineProperty(target, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { locks },
+    })
+    return () => {
+      if (before) {
+        Object.defineProperty(target, 'navigator', before)
+      } else {
+        delete target.navigator
+      }
+    }
+  }
+
+  /** An exclusive lock manager modelled on the Web Locks API: one holder per
+   * name, granted in the order asked for, held until the callback's promise
+   * settles. Every "tab" of these tests asks the same manager. */
+  function webLocks() {
+    const tails = new Map<string, Promise<unknown>>()
+    const asked: string[] = []
+    const manager: Manager = {
+      request: (name, section) => {
+        asked.push(name)
+        const run = (tails.get(name) ?? Promise.resolve()).then(() => section())
+        const settled = run.then(
+          () => undefined,
+          () => undefined
+        )
+        tails.set(name, settled)
+        return run
+      },
+    }
+    return { manager, asked }
+  }
+
+  /** Make storage operation `method` answer what `answer` returns — or throws
+   * — for every key containing `keyIncludes` (only that exact key when
+   * `exact`); other keys and operations go to the real storage. Counts the
+   * calls it answered. */
+  function intercept(
+    method: 'getItem' | 'setItem' | 'removeItem',
+    keyIncludes: string,
+    answer: () => unknown,
+    exact = false
+  ) {
+    const real = (globalThis as { localStorage: Storage }).localStorage
+    const descriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage'
+    )
+    let answered = 0
+    const proxy = new Proxy(real, {
+      get(target, property) {
+        if (property !== method) {
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        }
+        return (...args: unknown[]) => {
+          const carry = Reflect.get(target, method) as (
+            ...a: unknown[]
+          ) => unknown
+          const hit = exact
+            ? String(args[0]) === keyIncludes
+            : String(args[0]).includes(keyIncludes)
+          if (!hit) {
+            return Reflect.apply(carry, target, args)
+          }
+          answered += 1
+          return answer()
+        }
+      },
+    })
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: proxy,
+    })
+    return {
+      get answered() {
+        return answered
+      },
+      undo: () => {
+        if (descriptor) {
+          Object.defineProperty(globalThis, 'localStorage', descriptor)
+        }
+      },
+    }
+  }
+
+  /** `addEventListener` / `removeEventListener` for `storage` events only,
+   * whatever the runner put on the global. */
+  function eventTarget() {
+    const target = globalThis as unknown as Record<string, unknown>
+    const names = ['addEventListener', 'removeEventListener'] as const
+    const saved = names.map(
+      (name) => [name, Object.getOwnPropertyDescriptor(target, name)] as const
+    )
+    type Handler = (event: { key: string | null }) => void
+    const handlers = new Set<Handler>()
+    const define = (name: string, value: unknown) =>
+      Object.defineProperty(target, name, {
+        configurable: true,
+        writable: true,
+        value,
+      })
+    define('addEventListener', (type: string, handler: Handler) => {
+      if (type === 'storage') handlers.add(handler)
+    })
+    define('removeEventListener', (type: string, handler: Handler) => {
+      if (type === 'storage') handlers.delete(handler)
+    })
+    return {
+      emit: (key: string | null) => {
+        for (const handler of handlers) handler({ key })
+      },
+      restore: () => {
+        for (const [name, descriptor] of saved) {
+          if (descriptor) define(name, descriptor.value)
+          else delete target[name]
+        }
+      },
+    }
+  }
+
+  const resolved = (
+    extra: Partial<PersistedPendingRecharge> = {}
+  ): PersistedPendingRecharge => ({
+    clientRequestId: 'rc-resolved',
+    amountCents: 5000,
+    uid: USER,
+    unified: true,
+    orderNo: 'ORD-RESOLVED',
+    ...extra,
+  })
+
+  /** A gate the test opens by hand. */
+  function gate() {
+    let open = (): void => {}
+    const promise = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    return { promise, open: () => open() }
+  }
+
+  beforeEach(installFakeLocalStorage)
+
+  it('tells an empty slot, a record, and a slot that cannot be read apart', () => {
+    expect(inspectPendingRecharge(USER)).toEqual({ state: 'empty' })
+    writePendingRecharge({
+      clientRequestId: 'rc-read',
+      amountCents: 5000,
+      uid: USER,
+    })
+    expect(inspectPendingRecharge(USER)).toEqual({
+      state: 'record',
+      record: { clientRequestId: 'rc-read', amountCents: 5000, uid: USER },
+    })
+    // Corrupt JSON is nothing there — reading it did work.
+    globalThis.localStorage.setItem(slot, '{not json')
+    expect(inspectPendingRecharge(USER)).toEqual({ state: 'empty' })
+
+    // Reading it fails: whether an intent is in the slot is then unknown.
+    globalThis.localStorage.setItem(slot, JSON.stringify(resolved()))
+    const failing = intercept('getItem', slot, () => {
+      throw new Error('SecurityError: The operation is insecure.')
+    })
+    try {
+      expect(inspectPendingRecharge(USER)).toEqual({ state: 'unavailable' })
+    } finally {
+      failing.undo()
+    }
+    // Nothing to read with: no user.
+    expect(inspectPendingRecharge(null)).toEqual({ state: 'unavailable' })
+  })
+
+  it('a slot that cannot be read is not "empty" for the previous build’s slot either', () => {
+    const legacy = JSON.stringify(resolved())
+    // Only an EMPTY own slot falls back to the previous build's single slot.
+    globalThis.localStorage.setItem(WISCHOICER_PENDING_RECHARGE_KEY, legacy)
+    expect(inspectPendingRecharge(USER)).toEqual({
+      state: 'record',
+      record: resolved(),
+    })
+    globalThis.localStorage.setItem(WISCHOICER_PENDING_RECHARGE_KEY, legacy)
+    const failing = intercept('getItem', slot, () => {
+      throw new Error('SecurityError: The operation is insecure.')
+    })
+    try {
+      expect(inspectPendingRecharge(USER)).toEqual({ state: 'unavailable' })
+    } finally {
+      failing.undo()
+    }
+    // The same goes for the previous build's slot once it is consulted — with
+    // the user's own slot reading fine and empty (the single slot's key is the
+    // prefix of every user's slot key: only that one key is made to fail).
+    globalThis.localStorage.removeItem(slot)
+    globalThis.localStorage.removeItem(WISCHOICER_PENDING_RECHARGE_KEY)
+    const legacyFailing = intercept(
+      'getItem',
+      WISCHOICER_PENDING_RECHARGE_KEY,
+      () => {
+        throw new Error('SecurityError: The operation is insecure.')
+      },
+      true
+    )
+    try {
+      expect({
+        answered: legacyFailing.answered,
+        slot: inspectPendingRecharge(USER),
+      }).toEqual({
+        answered: 0,
+        slot: { state: 'unavailable' },
+      })
+      expect(legacyFailing.answered).toBe(1)
+    } finally {
+      legacyFailing.undo()
+    }
+  })
+
+  it('writes nothing over a slot that cannot be read — not even a brand-new intent', () => {
+    globalThis.localStorage.setItem(slot, JSON.stringify(resolved()))
+    const before = globalThis.localStorage.getItem(slot)
+    const failing = intercept('getItem', slot, () => {
+      throw new Error('SecurityError: The operation is insecure.')
+    })
+    try {
+      expect(
+        writePendingRecharge({
+          clientRequestId: 'rc-over-it',
+          amountCents: 10000,
+          uid: USER,
+        })
+      ).toBe(false)
+    } finally {
+      failing.undo()
+    }
+    // The record that could not be read is exactly as it was.
+    expect(globalThis.localStorage.getItem(slot)).toBe(before)
+
+    // A write that cannot be carried out stored nothing.
+    const unwritable = intercept('setItem', slot, () => {
+      throw new Error('QuotaExceededError')
+    })
+    try {
+      expect(
+        writePendingRecharge({
+          clientRequestId: 'rc-new',
+          amountCents: 5000,
+          uid: USER,
+        })
+      ).toBe(false)
+    } finally {
+      unwritable.undo()
+    }
+    expect(readPendingRecharge(USER)?.clientRequestId).toBe('rc-resolved')
+  })
+
+  it('a record never goes backwards: a stale key-only write does not turn a resolved record into an unknown result again', () => {
+    writePendingRecharge(resolved())
+    expect(
+      writePendingRecharge({
+        clientRequestId: 'rc-resolved',
+        amountCents: 5000,
+        uid: USER,
+      })
+    ).toBe(false)
+    expect(readPendingRecharge(USER)).toEqual(resolved())
+  })
+
+  it('a record never goes backwards: a stale key-only write does not drop the repeat marker another tab put on record', () => {
+    // Tab A read the key-only record; tab B then registered the repeat. Tab
+    // A's write of what IT read must not un-register it — a refusal arriving
+    // late for the first request would then clear a request still in flight.
+    writePendingRecharge({
+      clientRequestId: 'rc-repeated',
+      amountCents: 5000,
+      uid: USER,
+      unified: true,
+    })
+    const staleSnapshot = readPendingRecharge(USER) as PersistedPendingRecharge
+    markPendingRechargeRetried('rc-repeated', USER)
+    expect(writePendingRecharge({ ...staleSnapshot })).toBe(true)
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-repeated',
+      amountCents: 5000,
+      uid: USER,
+      unified: true,
+      retried: true,
+    })
+  })
+
+  it.each<{
+    name: string
+    written: Partial<PersistedPendingRecharge>
+    onRecord: Partial<PersistedPendingRecharge>
+  }>([
+    {
+      name: 'an older number',
+      written: { attemptSeq: 2, codeUrl: `${CODE}older` },
+      onRecord: { attemptSeq: 3, codeUrl: `${CODE}3` },
+    },
+    {
+      name: 'no number',
+      written: { codeUrl: `${CODE}unnumbered` },
+      onRecord: { attemptSeq: 3, codeUrl: `${CODE}3` },
+    },
+    {
+      name: 'the same number',
+      written: { attemptSeq: 3, codeUrl: `${CODE}rival` },
+      onRecord: { attemptSeq: 3, codeUrl: `${CODE}3` },
+    },
+    {
+      name: 'a later number',
+      written: { attemptSeq: 4, codeUrl: `${CODE}4` },
+      onRecord: { attemptSeq: 4, codeUrl: `${CODE}4` },
+    },
+  ])(
+    'a code on record is replaced only by one provably later — not by $name',
+    ({ written, onRecord }) => {
+      writePendingRecharge(
+        resolved({ codeUrl: `${CODE}3`, attemptSeq: 3, expireTime: 100 })
+      )
+      // The other fields of the write (a fresher expiry) always go on record.
+      expect(
+        writePendingRecharge(resolved({ ...written, expireTime: 200 }))
+      ).toBe(true)
+      expect(readPendingRecharge(USER)).toEqual(
+        resolved({ ...onRecord, expireTime: 200 })
+      )
+    }
+  )
+
+  it('a code on record is not dragged along to another order', () => {
+    writePendingRecharge(resolved({ codeUrl: `${CODE}3`, attemptSeq: 3 }))
+    expect(
+      writePendingRecharge(
+        resolved({ orderNo: 'ORD-OTHER', codeUrl: `${CODE}9`, attemptSeq: 9 })
+      )
+    ).toBe(true)
+    expect(readPendingRecharge(USER)).toEqual(
+      resolved({ orderNo: 'ORD-OTHER', codeUrl: `${CODE}9`, attemptSeq: 9 })
+    )
+  })
+
+  it.each([
+    {
+      name: 'numbered after numbered, later',
+      next: { attemptSeq: 4 },
+      held: { attemptSeq: 3 },
+      later: true,
+    },
+    {
+      name: 'numbered after unnumbered',
+      next: { attemptSeq: 1 },
+      held: {},
+      later: true,
+    },
+    {
+      name: 'numbered after numbered, equal',
+      next: { attemptSeq: 3 },
+      held: { attemptSeq: 3 },
+      later: false,
+    },
+    {
+      name: 'numbered after numbered, earlier',
+      next: { attemptSeq: 2 },
+      held: { attemptSeq: 3 },
+      later: false,
+    },
+    {
+      name: 'unnumbered after numbered',
+      next: {},
+      held: { attemptSeq: 3 },
+      later: false,
+    },
+    { name: 'unnumbered after unnumbered', next: {}, held: {}, later: false },
+  ])('isLaterPaymentCode: $name → $later', ({ next, held, later }) => {
+    expect(isLaterPaymentCode(next, held)).toBe(later)
+  })
+
+  it('markPendingRechargeRetried: the key-only record of this user is marked, its other fields stay, and a second ask writes nothing', () => {
+    const keyOnly: PersistedPendingRecharge = {
+      clientRequestId: 'rc-repeat-me',
+      amountCents: 5000,
+      uid: USER,
+      unified: true,
+    }
+    writePendingRecharge(keyOnly)
+    expect(markPendingRechargeRetried(keyOnly.clientRequestId, USER)).toEqual({
+      ...keyOnly,
+      retried: true,
+    })
+    // Already on record — asking again changes nothing, so nothing is written.
+    const written = intercept('setItem', slot, () => {
+      throw new Error('must not write')
+    })
+    try {
+      expect(markPendingRechargeRetried(keyOnly.clientRequestId, USER)).toEqual(
+        { ...keyOnly, retried: true }
+      )
+    } finally {
+      written.undo()
+    }
+  })
+
+  it('markPendingRechargeRetried: a record that names its order needs no marker — it is returned as it is and nothing is written', () => {
+    writePendingRecharge(resolved())
+    const written = intercept('setItem', slot, () => {
+      throw new Error('must not write')
+    })
+    try {
+      expect(markPendingRechargeRetried('rc-resolved', USER)).toEqual(
+        resolved()
+      )
+    } finally {
+      written.undo()
+    }
+  })
+
+  it.each([
+    {
+      name: 'a record that names another user',
+      put: () =>
+        globalThis.localStorage.setItem(
+          slot,
+          JSON.stringify({
+            clientRequestId: 'rc-asked',
+            amountCents: 5000,
+            uid: OTHER,
+          })
+        ),
+    },
+    {
+      name: 'a record of the previous build that names no user',
+      put: () =>
+        globalThis.localStorage.setItem(
+          WISCHOICER_PENDING_RECHARGE_KEY,
+          JSON.stringify({ clientRequestId: 'rc-asked', amountCents: 5000 })
+        ),
+    },
+    {
+      name: 'a record under another key',
+      put: () =>
+        writePendingRecharge({
+          clientRequestId: 'rc-someone-elses',
+          amountCents: 5000,
+          uid: USER,
+        }),
+    },
+    {
+      name: 'no record at all — the tab holding it moved on meanwhile',
+      put: () => {},
+    },
+  ])(
+    'markPendingRechargeRetried answers null, and leaves the slots as they are, for $name',
+    ({ put }) => {
+      put()
+      const snapshot = [
+        globalThis.localStorage.getItem(slot),
+        globalThis.localStorage.getItem(WISCHOICER_PENDING_RECHARGE_KEY),
+      ]
+      expect(markPendingRechargeRetried('rc-asked', USER)).toBeNull()
+      expect([
+        globalThis.localStorage.getItem(slot),
+        globalThis.localStorage.getItem(WISCHOICER_PENDING_RECHARGE_KEY),
+      ]).toEqual(snapshot)
+    }
+  )
+
+  it('markPendingRechargeRetried answers null while the slot cannot be read or written', () => {
+    writePendingRecharge({
+      clientRequestId: 'rc-repeat-me',
+      amountCents: 5000,
+      uid: USER,
+    })
+    const unreadable = intercept('getItem', slot, () => {
+      throw new Error('SecurityError: The operation is insecure.')
+    })
+    try {
+      expect(markPendingRechargeRetried('rc-repeat-me', USER)).toBeNull()
+    } finally {
+      unreadable.undo()
+    }
+    const unwritable = intercept('setItem', slot, () => {
+      throw new Error('QuotaExceededError')
+    })
+    try {
+      expect(markPendingRechargeRetried('rc-repeat-me', USER)).toBeNull()
+    } finally {
+      unwritable.undo()
+    }
+    expect(readPendingRecharge(USER)).toEqual({
+      clientRequestId: 'rc-repeat-me',
+      amountCents: 5000,
+      uid: USER,
+    })
+  })
+
+  it('sections of one user’s slot run one at a time; another user’s slot is not held up', async () => {
+    const held = gate()
+    const undo = setLocks(undefined)
+    try {
+      const events: string[] = []
+      const first = withPendingRechargeSlot(USER, async () => {
+        events.push('first:start')
+        await held.promise
+        events.push('first:end')
+        return 'first'
+      })
+      const second = withPendingRechargeSlot(USER, () => {
+        events.push('second')
+        return 'second'
+      })
+      const bystander = withPendingRechargeSlot(OTHER, () => {
+        events.push('other user')
+        return 'other'
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(events).toEqual(['first:start', 'other user'])
+      held.open()
+      expect(await Promise.all([first, second, bystander])).toEqual([
+        'first',
+        'second',
+        'other',
+      ])
+      expect(events).toEqual([
+        'first:start',
+        'other user',
+        'first:end',
+        'second',
+      ])
+    } finally {
+      // Open the gate whatever happened above: a section left waiting would
+      // keep this tab's queue for that lock name busy for every test after it.
+      held.open()
+      undo()
+    }
+  })
+
+  it('a section that throws hands its error to the caller and does not keep the slot locked', async () => {
+    const undo = setLocks(undefined)
+    try {
+      await expect(
+        withPendingRechargeSlot(USER, () => {
+          throw new Error('boom')
+        })
+      ).rejects.toThrow('boom')
+      expect(await withPendingRechargeSlot(USER, () => 'next')).toBe('next')
+    } finally {
+      undo()
+    }
+  })
+
+  it('where the Web Locks API is there the slot lock is asked of it by name and held until the section settles', async () => {
+    const { manager, asked } = webLocks()
+    const held = gate()
+    const undo = setLocks(manager)
+    try {
+      const section = withPendingRechargeSlot(USER, async () => {
+        await held.promise
+        return 'section'
+      })
+      // The same lock, asked for through the API directly.
+      let rivals = 0
+      const rival = manager.request(
+        `${WISCHOICER_PENDING_RECHARGE_KEY}:lock:${USER}`,
+        () => {
+          rivals += 1
+          return 'rival'
+        }
+      )
+      const otherUser = withPendingRechargeSlot(OTHER, () => 'other')
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect({ asked: [...asked], rivals }).toEqual({
+        asked: [
+          `${WISCHOICER_PENDING_RECHARGE_KEY}:lock:${USER}`,
+          `${WISCHOICER_PENDING_RECHARGE_KEY}:lock:${USER}`,
+          `${WISCHOICER_PENDING_RECHARGE_KEY}:lock:${OTHER}`,
+        ],
+        rivals: 0,
+      })
+      held.open()
+      expect(await Promise.all([section, rival, otherUser])).toEqual([
+        'section',
+        'rival',
+        'other',
+      ])
+      expect(rivals).toBe(1)
+    } finally {
+      held.open()
+      undo()
+    }
+  })
+
+  it('a lock request the API itself does not grant falls back to this tab: the section still runs, exactly once', async () => {
+    let grants = 0
+    const manager: Manager = {
+      request: () => {
+        grants += 1
+        return Promise.reject(new Error('AbortError: the request was aborted'))
+      },
+    }
+    const undo = setLocks(manager)
+    try {
+      let ran = 0
+      expect(
+        await withPendingRechargeSlot(USER, () => {
+          ran += 1
+          return 'ran'
+        })
+      ).toBe('ran')
+      expect({ grants, ran }).toEqual({ grants: 1, ran: 1 })
+    } finally {
+      undo()
+    }
+  })
+
+  it('a section that throws inside the API’s callback is its caller’s error — the fallback does not run it a second time', async () => {
+    const { manager } = webLocks()
+    const undo = setLocks(manager)
+    try {
+      let ran = 0
+      await expect(
+        withPendingRechargeSlot(USER, () => {
+          ran += 1
+          throw new Error('boom')
+        })
+      ).rejects.toThrow('boom')
+      expect(ran).toBe(1)
+    } finally {
+      undo()
+    }
+  })
+
+  /** This tab's copy of the lib. */
+  const here: Lib = {
+    inspectPendingRecharge,
+    newClientRequestId,
+    withPendingRechargeSlot,
+    writePendingRecharge,
+  }
+
+  /** A second copy of the module — its own in-tab queue, the same storage and
+   * the same lock API: another tab of the same user. */
+  async function otherTab(): Promise<Lib> {
+    return (await import('./wischoicer-recharge?tab=2')) as unknown as Lib
+  }
+
+  /** One tab deciding on an empty slot whether to mint a key — with a wait
+   * between reading the slot and writing it. */
+  const decide = (lib: Lib) =>
+    lib.withPendingRechargeSlot(USER, async () => {
+      const seen = lib.inspectPendingRecharge(USER).state
+      await Promise.resolve()
+      if (seen !== 'empty') return 'joined'
+      return lib.writePendingRecharge({
+        clientRequestId: lib.newClientRequestId(),
+        amountCents: 5000,
+        uid: USER,
+      })
+        ? 'minted'
+        : 'refused'
+    })
+
+  it('two tabs of one user never interleave a read-decide-write of the slot where the Web Locks API is there', async () => {
+    const tab = await otherTab()
+    const { manager } = webLocks()
+    const undo = setLocks(manager)
+    try {
+      expect(await Promise.all([decide(here), decide(tab)])).toEqual([
+        'minted',
+        'joined',
+      ])
+      expect(readPendingRecharge(USER)?.amountCents).toBe(5000)
+    } finally {
+      undo()
+    }
+  })
+
+  it('without the Web Locks API the lock reaches no further than this tab: two tabs do interleave', async () => {
+    const tab = await otherTab()
+    const undo = setLocks(null)
+    try {
+      // Both tabs read the slot EMPTY. The record rule below still keeps the
+      // second key off the record — but that tab decided on a stale read and
+      // must tell its user to try again instead of joining the first request.
+      expect(await Promise.all([decide(here), decide(tab)])).toEqual([
+        'minted',
+        'refused',
+      ])
+    } finally {
+      undo()
+    }
+  })
+
+  it('codes of one order are switched one at a time — the lock is held across the request; another order’s switch is not held up', async () => {
+    const { manager, asked } = webLocks()
+    const held = gate()
+    const undo = setLocks(manager)
+    try {
+      const events: string[] = []
+      const first = withPaymentCodeSwitch('ORD-1', async () => {
+        events.push('one:start')
+        await held.promise
+        events.push('one:end')
+        return 'one'
+      })
+      const sameOrder = withPaymentCodeSwitch('ORD-1', () => {
+        events.push('one:again')
+        return 'again'
+      })
+      const otherOrder = withPaymentCodeSwitch('ORD-2', () => {
+        events.push('two')
+        return 'two'
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(events).toEqual(['one:start', 'two'])
+      held.open()
+      expect(await Promise.all([first, sameOrder, otherOrder])).toEqual([
+        'one',
+        'again',
+        'two',
+      ])
+      expect(events).toEqual(['one:start', 'two', 'one:end', 'one:again'])
+      expect(asked).toEqual([
+        `${WISCHOICER_PENDING_RECHARGE_KEY}:code:ORD-1`,
+        `${WISCHOICER_PENDING_RECHARGE_KEY}:code:ORD-1`,
+        `${WISCHOICER_PENDING_RECHARGE_KEY}:code:ORD-2`,
+      ])
+    } finally {
+      held.open()
+      undo()
+    }
+  })
+
+  it('a change to the slot is announced to this user’s listeners in this tab — not to another user’s, not when a write was refused', () => {
+    const calls = { user: 0, other: 0 }
+    const stopUser = onPendingRechargeChange(USER, () => {
+      calls.user += 1
+    })
+    const stopOther = onPendingRechargeChange(OTHER, () => {
+      calls.other += 1
+    })
+    try {
+      writePendingRecharge({
+        clientRequestId: 'rc-notice',
+        amountCents: 5000,
+        uid: USER,
+      })
+      expect(calls).toEqual({ user: 1, other: 0 })
+      writePendingRecharge(resolved({ clientRequestId: 'rc-notice' }))
+      expect(calls).toEqual({ user: 2, other: 0 })
+      // A stale write that is refused changed nothing.
+      expect(
+        writePendingRecharge({
+          clientRequestId: 'rc-notice',
+          amountCents: 5000,
+          uid: USER,
+        })
+      ).toBe(false)
+      expect(calls.user).toBe(2)
+      // Nor did a removal that found no record of its own.
+      expect(
+        clearPendingRecharge({ clientRequestId: 'rc-someone-elses' }, USER)
+      ).toBe(false)
+      expect(calls.user).toBe(2)
+      expect(clearPendingRecharge({ clientRequestId: 'rc-notice' }, USER)).toBe(
+        true
+      )
+      expect(calls).toEqual({ user: 3, other: 0 })
+      stopUser()
+      writePendingRecharge({
+        clientRequestId: 'rc-after',
+        amountCents: 5000,
+        uid: USER,
+      })
+      expect(calls).toEqual({ user: 3, other: 0 })
+    } finally {
+      stopUser()
+      stopOther()
+    }
+  })
+
+  it('another tab’s change — a storage event for this user’s slot, the previous build’s slot, or a clearing one — reaches the listener; other keys and a stopped listener do not', () => {
+    const events = eventTarget()
+    let told = 0
+    const stop = onPendingRechargeChange(USER, () => {
+      told += 1
+    })
+    try {
+      events.emit(slot)
+      events.emit(WISCHOICER_PENDING_RECHARGE_KEY)
+      events.emit(null)
+      expect(told).toBe(3)
+      events.emit('theme')
+      events.emit(pendingRechargeStorageKey(OTHER))
+      expect(told).toBe(3)
+      stop()
+      events.emit(slot)
+      expect(told).toBe(3)
+    } finally {
+      stop()
+      events.restore()
+    }
   })
 })
