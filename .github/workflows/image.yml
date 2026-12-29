@@ -2,7 +2,7 @@ name: Build prebuilt image (GHCR)
 
 # Publish prebuilt images for both test (develop) and production (main):
 # each push updates the branch's fixed tag (`develop` or `main`) plus an
-# immutable `sha-<short>` tag so Openship deploys by pulling instead of
+# immutable `<branch>-<short>` tag so Openship deploys by pulling instead of
 # running BuildKit on target hosts.
 on:
   push:
@@ -81,9 +81,14 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          # Flat single-manifest output: provenance/sbom attestations would
+          # split one push into untagged sub-manifest package versions, which
+          # the old prune rule then mistook for garbage and deleted.
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.IMAGE }}:${{ env.BRANCH_TAG }}
-            ${{ env.IMAGE }}:sha-${{ env.SHA }}
+            ${{ env.IMAGE }}:${{ env.BRANCH_TAG }}-${{ env.SHA }}
           build-args: |
             BASE_REGISTRY=${{ steps.base_registry.outputs.selected }}
           cache-from: type=gha
@@ -100,17 +105,50 @@ jobs:
           gh api --method PATCH \
             "/orgs/${OWNER}/packages/container/${PKG}" -f visibility=public || true
 
-      # Every push adds a tag and leaves the previous branch manifest untagged;
-      # both count against the shared 500 MB Actions/Packages allowance. Always
-      # protect active `develop` and `main` tags, and keep the two newest
-      # non-active versions for rollback headroom.
+      # One push creates exactly one package version (flat single manifest)
+      # tagged `<branch>` + `<branch>-<short>`. Prune per branch bucket: the
+      # running version still carries the branch tag and is never touched; of
+      # the `<branch>-<short>`-only versions, keep the newest as the rollback
+      # slot and delete the rest. Untagged versions (legacy orphan
+      # sub-manifests), either branch's running tags, and foreign/manual tags
+      # are always skipped.
       - name: Prune old versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=100" \
-            --jq '[.[] | select(((.metadata.container.tags // []) | any(. == "develop" or . == "main")) | not)] | sort_by(.created_at) | reverse | .[2:] | .[].id' |
-          while read -r id; do
-            gh api --method DELETE \
-              "/orgs/${OWNER}/packages/container/${PKG}/versions/${id}" > /dev/null || true
-          done
+          set -o pipefail
+          # --paginate --slurp with `add`: merge every page into one array
+          # before filtering. --paginate combined with a plain --jq applies
+          # the filter per page and truncates keep-sets at page boundaries.
+          bucket="$(gh api --paginate --slurp "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=100" |
+            jq -c --arg prefix "${BRANCH_TAG}-" '
+              add
+              | map(select(
+                  ((.metadata.container.tags // []) | length > 0)
+                  and ((.metadata.container.tags // []) | all(. != "main" and . != "develop"))
+                  and ((.metadata.container.tags // []) | all(startswith($prefix)))
+                ))
+              | sort_by(.created_at, .id)
+              | reverse
+            ')"
+          keep="$(printf '%s' "${bucket}" | jq -r '.[0] // empty | "version \(.id) tags=\(.metadata.container.tags | join(","))"')"
+          if [ -z "${keep}" ]; then
+            echo "No versions in the ${BRANCH_TAG} bucket; nothing to prune."
+            exit 0
+          fi
+          echo "Keep rollback slot: ${keep}"
+          failed=0
+          while IFS= read -r row; do
+            id="$(printf '%s' "${row}" | jq -r '.id')"
+            tags="$(printf '%s' "${row}" | jq -r '.metadata.container.tags | join(",")')"
+            if gh api --method DELETE \
+              "/orgs/${OWNER}/packages/container/${PKG}/versions/${id}" > /dev/null; then
+              echo "Deleted version ${id} (tags: ${tags})"
+            else
+              echo "::warning::Failed to delete version ${id} (tags: ${tags}); kept in place."
+              failed=$((failed + 1))
+            fi
+          done < <(printf '%s' "${bucket}" | jq -c '.[1:][]')
+          if [ "${failed}" -gt 0 ]; then
+            echo "::warning::${failed} prune deletion(s) failed; rollback history grows until the next run."
+          fi
