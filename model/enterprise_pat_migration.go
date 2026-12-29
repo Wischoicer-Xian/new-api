@@ -18,7 +18,7 @@ const (
 //
 // 这里刻意不用 AutoMigrate(&UserAccessToken{}) 处理旧表：GORM v1.25.12 在已有
 // 无名 uniqueIndex 的旧表上会尝试 DROP 推断出的 uni_<table>_<column> 外键，
-// MySQL 报 1091，PostgreSQL 报 insufficient arguments，purpose 列加不上。
+// MySQL 报 1091，purpose 列加不上。
 // 新表仍由 AutoMigrate 建（含主键、所有索引）；旧表只做显式 ADD COLUMN 与
 // CREATE INDEX；已齐备的表什么都不做。每次启动都会调用，须幂等。
 func migrateEnterprisePATPurpose(db *gorm.DB) error {
