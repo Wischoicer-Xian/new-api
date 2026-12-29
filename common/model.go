@@ -33,6 +33,8 @@ var (
 		"prefix:imagen-",
 		"-image",
 		"nano-banana",
+		"seedream-",
+		"mj-imagine",
 		"flux-",
 		"flux.1-",
 	}

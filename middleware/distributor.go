@@ -218,6 +218,13 @@ func pinnedCandidatePlugins(c *gin.Context) (*jsplugin.RoutingGeneration, []*jsp
 		}
 		return pinned.Generation, plugins
 	}
+	if value, exists := c.Get(jsplugin.ContextKeyPinnedPlugin); exists {
+		pinned, ok := value.(jsplugin.PinnedPlugin)
+		if !ok || pinned.Generation == nil || pinned.Plugin == nil || len(pinned.Candidates) < 2 {
+			return nil, nil
+		}
+		return pinned.Generation, pinned.Candidates
+	}
 	return nil, nil
 }
 
@@ -654,9 +661,22 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 				pinned.Route = candidate.Route
 				c.Set(jsplugin.ContextKeyPinnedRoute, pinned)
 			}
+		} else if value, exists := c.Get(jsplugin.ContextKeyPinnedPlugin); exists {
+			if pinned, ok := value.(jsplugin.PinnedPlugin); ok && pinned.Plugin != nil && index < len(pinned.Candidates) && pinned.Candidates[index] != pinned.Plugin {
+				candidate := pinned.Candidates[index]
+				previousPlugin, selected, generation = pinned.Plugin.Meta.Key, candidate, pinned.Generation
+				pinned.Plugin = candidate
+				c.Set(jsplugin.ContextKeyPinnedPlugin, pinned)
+			}
 		}
 		if selected != nil {
-			c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{Generation: generation, Plugin: selected})
+			updatedPinned := jsplugin.PinnedPlugin{Generation: generation, Plugin: selected}
+			if value, exists := c.Get(jsplugin.ContextKeyPinnedPlugin); exists {
+				if existing, ok := value.(jsplugin.PinnedPlugin); ok && len(existing.Candidates) > 1 {
+					updatedPinned.Candidates = existing.Candidates
+				}
+			}
+			c.Set(jsplugin.ContextKeyPinnedPlugin, updatedPinned)
 			c.Set("expected_task_plugin_key", selected.Meta.Key)
 			c.Set("task_plugin_key", selected.Meta.Key)
 			c.Set("platform", selected.Meta.Key)
