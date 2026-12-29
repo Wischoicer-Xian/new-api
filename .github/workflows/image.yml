@@ -109,9 +109,10 @@ jobs:
       # tagged `<branch>` + `<branch>-<short>`. Prune per branch bucket: the
       # running version still carries the branch tag and is never touched; of
       # the `<branch>-<short>`-only versions, keep the newest as the rollback
-      # slot and delete the rest. Untagged versions (legacy orphan
-      # sub-manifests), either branch's running tags, and foreign/manual tags
-      # are always skipped.
+      # slot and delete the rest. The `<branch>-` tag prefix is reserved for
+      # this workflow: versions holding other tags (the other branch, manual
+      # tags) and untagged versions (legacy orphan sub-manifests) are never
+      # touched.
       - name: Prune old versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -120,17 +121,38 @@ jobs:
           # --paginate --slurp with `add`: merge every page into one array
           # before filtering. --paginate combined with a plain --jq applies
           # the filter per page and truncates keep-sets at page boundaries.
-          bucket="$(gh api --paginate --slurp "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=100" |
-            jq -c --arg prefix "${BRANCH_TAG}-" '
-              add
-              | map(select(
-                  ((.metadata.container.tags // []) | length > 0)
-                  and ((.metadata.container.tags // []) | all(. != "main" and . != "develop"))
-                  and ((.metadata.container.tags // []) | all(startswith($prefix)))
-                ))
-              | sort_by(.created_at, .id)
-              | reverse
-            ')"
+          raw="$(gh api --paginate --slurp "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=100")"
+          # A concurrent push on the other branch shifts page boundaries, so
+          # the same version can come back on two pages — possibly with
+          # different tags if a tag moved between page reads. Any duplicate
+          # id makes the whole listing untrustworthy (a bucket slot could
+          # delete its own rollback copy): report and skip ALL deletions
+          # this run; the next build re-reads a fresh listing.
+          dupes="$(printf '%s' "${raw}" | jq -c '
+            add
+            | group_by(.id)
+            | map(select(length > 1))
+            | map({
+                id: .[0].id,
+                copies: length,
+                tag_sets: ([.[] | ((.metadata.container.tags // []) | sort | join(","))] | unique)
+              })
+          ')"
+          if [ "${dupes}" != "[]" ]; then
+            echo "::warning::Duplicate version ids in the listing (a concurrent push likely shifted pagination) — prune aborted, zero deletions this run:"
+            printf '%s\n' "${dupes}"
+            exit 0
+          fi
+          bucket="$(printf '%s' "${raw}" | jq -c --arg prefix "${BRANCH_TAG}-" '
+            add
+            | map(select(
+                ((.metadata.container.tags // []) | length > 0)
+                and ((.metadata.container.tags // []) | all(. != "main" and . != "develop"))
+                and ((.metadata.container.tags // []) | all(startswith($prefix)))
+              ))
+            | sort_by(.created_at, .id)
+            | reverse
+          ')"
           keep="$(printf '%s' "${bucket}" | jq -r '.[0] // empty | "version \(.id) tags=\(.metadata.container.tags | join(","))"')"
           if [ -z "${keep}" ]; then
             echo "No versions in the ${BRANCH_TAG} bucket; nothing to prune."
@@ -141,11 +163,18 @@ jobs:
           while IFS= read -r row; do
             id="$(printf '%s' "${row}" | jq -r '.id')"
             tags="$(printf '%s' "${row}" | jq -r '.metadata.container.tags | join(",")')"
-            if gh api --method DELETE \
-              "/orgs/${OWNER}/packages/container/${PKG}/versions/${id}" > /dev/null; then
+            if err="$(gh api --method DELETE \
+              "/orgs/${OWNER}/packages/container/${PKG}/versions/${id}" 2>&1)"; then
               echo "Deleted version ${id} (tags: ${tags})"
+            elif printf '%s' "${err}" | grep -Eq '(^|[^0-9])40[13]([^0-9]|$)'; then
+              # 403/401 is a permissions problem, not a flake: stop deleting
+              # and fail loudly so a maintainer fixes credentials. The
+              # workflow never attempts to escalate its own permissions.
+              echo "::error::Deleting version ${id} denied (HTTP 403/401): ${err}"
+              echo "::error::Stopping remaining deletions; the rollback history is kept. Fix package permissions, then let the next build retry."
+              exit 1
             else
-              echo "::warning::Failed to delete version ${id} (tags: ${tags}); kept in place."
+              echo "::warning::Failed to delete version ${id} (tags: ${tags}); kept in place: ${err}"
               failed=$((failed + 1))
             fi
           done < <(printf '%s' "${bucket}" | jq -c '.[1:][]')
