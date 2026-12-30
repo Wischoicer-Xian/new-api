@@ -330,8 +330,13 @@ function resolveKindForContext(ctx) {
 }
 
 function outTaskID(ctx) {
+  // new-api's public task id uses the reserved task_ prefix, while AIGAS
+  // forbids that exact prefix for caller-supplied out_task_id. Keep the id
+  // stable per attempt and unique across accounts by dropping only the prefix.
   const id = trimmed(ctx.publicTaskId);
-  return id && id.length <= 64 ? id : "";
+  if (!id) return "";
+  const safe = id.startsWith("task_") ? "wis_" + id.slice(5) : id;
+  return safe.length <= 64 ? safe : "";
 }
 
 function parseBoundedInt(raw, min, max, fieldName) {
