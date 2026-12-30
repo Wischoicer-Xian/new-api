@@ -138,6 +138,10 @@ func refundWithRetry(fn func() error) error {
 		if err := fn(); err == nil {
 			return nil
 		} else {
+			// 模型层已核实原退款标记。
+			if errors.Is(err, model.ErrSettlementCommitUnknown) {
+				return err
+			}
 			lastErr = err
 		}
 		if i < maxAttempts-1 {

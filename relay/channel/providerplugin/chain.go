@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -55,7 +56,7 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 		if err != nil {
 			return nil, err
 		}
-		canRenew := a.canRenew()
+		canRenew := !service.DirectOperationStarted(info) && a.canRenew()
 		rejected := canRenew && a.rejected(c, info, resp)
 		outcome, err := a.readStep(c, info, resp, step, state, followUps == 0)
 		if err != nil {

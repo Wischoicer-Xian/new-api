@@ -1,13 +1,17 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestRealtimeASRPrivateListener(t *testing.T) {
@@ -50,4 +54,83 @@ func TestRealtimeASRPrivateListener(t *testing.T) {
 		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
 		require.Equal(t, code, body["code"], path)
 	}
+}
+
+func TestRealtimeASRSessionsOnlyListenerWithBatchEnabled(t *testing.T) {
+	oldRedis, oldBatch := common.RedisEnabled, common.BatchUpdateEnabled
+	common.RedisEnabled, common.BatchUpdateEnabled = false, true
+	t.Cleanup(func() { common.RedisEnabled, common.BatchUpdateEnabled = oldRedis, oldBatch })
+	t.Setenv("WISCHOICER_DIRECT_QUOTA_PRODUCT_CODES", "")
+	t.Setenv("WISCHOICER_REALTIME_ASR_SERVICE_TOKEN", strings.Repeat("sample", 6))
+	cfg := asrSettings{
+		ListenAddress: "127.0.0.1:32101", BackendPeer: "127.0.0.1", Sessions: true,
+		OwnerID: 1, TokenID: 2, ChannelID: 3, ProductCode: "lcqa", Group: "default",
+		Model: qaASRModel, UpstreamURL: "wss://127.0.0.1:32102/v1/realtime",
+		PriceVersion: "qa", QuotaPerSecond: 110, UnitSamples: 1600,
+		Quote: model.ASRQuote{
+			Region: "fixture", ProviderMicrosPerSecond: 110, MultiplierPPM: 1_000_000,
+			QuotaNumerator: 1_000_000, QuotaDenominator: 1, Minimum: "none",
+			Rounding: "cumulative-half-up", Unit: "audio-second",
+		},
+	}
+	raw, err := common.Marshal(cfg)
+	require.NoError(t, err)
+	t.Setenv("WISCHOICER_REALTIME_ASR_CONFIG", string(raw))
+	addr, handler := ASRInternalHandler()
+	require.Equal(t, cfg.ListenAddress, addr)
+	require.NotNil(t, handler)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/internal/realtime-asr/sessions?model=" + qaASRModel, http.StatusUnauthorized},
+		{"/internal/realtime-asr/receipts/mock-original", http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.RemoteAddr = "127.0.0.1:8899"
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		require.Equal(t, tc.status, w.Code, tc.path)
+	}
+}
+
+func TestRealtimeASRRecoveryWithSessionsDisabled(t *testing.T) {
+	g, _ := seedASRTestGateway(t, 22, "https://127.0.0.1:32101")
+	common.BatchUpdateEnabled = true
+	t.Setenv("WISCHOICER_REALTIME_ASR_SERVICE_TOKEN", "")
+	cfg := asrSettings{
+		ListenAddress: "127.0.0.1:32101", BackendPeer: "127.0.0.1", Receipts: true,
+		OwnerID: g.Policy.OwnerID, TokenID: g.Policy.TokenID,
+		ProductCode: g.Policy.ProductCode, Group: g.Policy.Group, Model: g.Policy.Model,
+	}
+	raw, err := common.Marshal(cfg)
+	require.NoError(t, err)
+	t.Setenv("WISCHOICER_REALTIME_ASR_CONFIG", string(raw))
+	_, listener := ASRInternalHandler()
+	require.Nil(t, listener)
+	group := model.ASRGroup{
+		GroupRequestID: common.NewRequestId(), OwnerID: cfg.OwnerID, TokenID: cfg.TokenID,
+		ProductCode: cfg.ProductCode, OperationID: "recovery-op", RunID: "recovery-run",
+		State: "pending", Fence: "recovery-fence", LeaseUntil: 1, Revision: 1,
+	}
+	require.NoError(t, model.DB.Create(&group).Error)
+
+	closed := make(chan struct{}, 1)
+	require.NoError(t, model.DB.Callback().Update().After("gorm:update").Register("test:signal_asr_recovery", func(tx *gorm.DB) {
+		if row, ok := tx.Statement.Dest.(*model.ASRGroup); ok && row.ID == group.ID && row.State == "closed" && tx.Error == nil {
+			closed <- struct{}{}
+		}
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stop := StartASRRecovery(ctx)
+	defer stop()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		require.NoError(t, ctx.Err())
+	}
+	receipt, err := model.GetASRReceipt(ctx, group.OwnerID, group.TokenID, group.ProductCode, group.GroupRequestID)
+	require.NoError(t, err)
+	require.True(t, receipt.Final)
 }

@@ -420,7 +420,34 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	if !common.LogConsumeEnabled {
 		return
 	}
-	logger.LogInfo(c, fmt.Sprintf("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	var direct *DirectOperation
+	if original, marked := c.Get("direct_billing_request_id"); marked {
+		// 只认服务端登记的原单。结算回滚时不能把预扣额写成消费，也不回退到普通日志。
+		if DB == nil || LOG_DB == nil {
+			logger.LogWarn(c, common.LogText("direct consume log skipped: reason=database_unavailable"))
+			return
+		}
+		id, _ := original.(string)
+		op, err := LookupDirectOperation(userId, params.TokenId, id)
+		if err != nil {
+			logger.LogWarn(c, common.LogText("direct consume log skipped: reason=original_lookup_failed"))
+			return
+		}
+		if op == nil || op.RequestID != id {
+			logger.LogWarn(c, common.LogText("direct consume log skipped: reason=original_not_found"))
+			return
+		}
+		if op.State != DirectSettled || op.LogState != "pending" {
+			return
+		}
+		direct = op
+		if params.Other == nil {
+			params.Other = NewLogOther()
+		}
+		params.Other.SetAdmin("direct_operation_id", op.ID)
+	} else {
+		logger.LogInfo(c, fmt.Sprintf("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	}
 	// Mask the user-facing model name for hidden tokens (知言云策系统 key).
 	// token_hidden is set in TokenAuth / SetupContextForToken (zero DB). The real
 	// model name is retained in Other.upstream_model_name, which formatUserLogs
@@ -473,8 +500,24 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
 	}
-	err := createLog(log)
-	if err != nil {
+	if direct != nil {
+		written, err := projectDirectOperationLog(c, *direct, log)
+		if err != nil {
+			// 只记内部原单主键及固定原因，驱动错误可能包含被写入的值。
+			reason := "projection_failed"
+			switch {
+			case errors.Is(err, context.Canceled):
+				reason = "request_canceled"
+			case errors.Is(err, context.DeadlineExceeded):
+				reason = "deadline_exceeded"
+			}
+			logger.LogWarn(c, common.LogText("direct consume log pending: operation_id=%d reason=%s", direct.ID, reason))
+		}
+		if !written {
+			return
+		}
+		params.Quota, params.ChannelId, createdAt = log.Quota, log.ChannelId, log.CreatedAt
+	} else if err := createLog(log); err != nil {
 		logger.LogError(c, "failed to record log: "+err.Error())
 	}
 	if common.DataExportEnabled {

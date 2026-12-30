@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -259,6 +260,21 @@ func rollbackCacheDecrease(tokenID, applied int, tokenKey string) {
 	}
 }
 
+// 管理调额和严格子令牌共用账户模式。先读取直接账户的计数代次，避免持有令牌
+// 或 hold 行锁等待 Redis。预读不授予操作权限，事务内仍要锁行核对归属和 Key。
+func prepareTokenQuotaWrite(userID, tokenID int) (bool, directQuotaCache, error) {
+	direct, err := directQuotaForAccount(DB, userID, 0)
+	if err != nil || !direct || !common.RedisEnabled || common.RDB == nil {
+		return direct, directQuotaCache{}, err
+	}
+	var token Token
+	err = DB.Unscoped().Select("id", "key").Where("id = ? AND user_id = ?", tokenID, userID).Limit(1).Find(&token).Error
+	if err != nil || token.Key == "" {
+		return direct, directQuotaCache{}, err
+	}
+	return direct, captureDirectQuotaCache(0, &SettlementToken{ID: token.Id, Key: token.Key}), nil
+}
+
 // AdjustTokenQuota 在一个事务内完成「写流水 + 令牌余额调整」。
 // 事务先锁令牌行再查流水，同键并发请求在行锁上排队，后来者拿到锁时流水已经可见。
 // 同键且 (token_id, delta) 一致返回 Duplicate=true 且不再调额；不一致返回冲突。
@@ -266,12 +282,12 @@ func rollbackCacheDecrease(tokenID, applied int, tokenKey string) {
 // 加额只收仍可用的有限额令牌；减额是收紧，已停用或已过期的令牌也照常生效，
 // 但被管理员隐藏、已删除或不限额的令牌两种方向都拒绝。
 // 减额默认按实际可扣减额结算（余额可能是负的，此时可扣减额为 0），
-// RejectIfInsufficient 要求扣满，不足时整笔拒绝。余额扣到 0 后按现有耗尽语义置 Exhausted。
+// RejectIfInsufficient 要求扣满，不足时整笔拒绝。减额不改状态和已用额度。
 //
 // 与 TryReserveTokenQuota / Settle / Refund 的串行化点：
-//   - 不开 Redis：令牌行锁串行 Settle / Refund 的增量更新，条件更新与预扣互斥；
+//   - 直接账户或不开 Redis：令牌行锁串行 Settle / Refund 的增量更新，条件更新与预扣互斥；
 //     SQLite 由单写模型与 sqliteTokenMutationMu 串行，runWischoicerTx 负责 BUSY 重试。
-//   - 开 Redis：预扣以缓存余额为准，所以减额先在同一段 Lua 里原子扣缓存（与预扣脚本互斥），
+//   - 继承模式开 Redis：预扣以缓存余额为准，所以减额先在同一段 Lua 里原子扣缓存（与预扣脚本互斥），
 //     数据库在同一事务里用增量表达式追上，绝不写绝对值。直写模式下提交后作废缓存，
 //     读者从数据库重新取；批量模式下缓存是权威且已含本次扣减，保留它。
 //     缓存被别的变更围栏挡住时：直写模式退回数据库余额（围栏期内预扣同样走数据库），
@@ -286,6 +302,10 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 		len(req.Period) > tokenQuotaPeriodMaxLen || !tokenQuotaPeriodPattern.MatchString(req.Period) {
 		return nil, ErrTokenQuotaAdjustmentInvalid
 	}
+	direct, counter, err := prepareTokenQuotaWrite(req.UserID, req.TokenID)
+	if err != nil {
+		return nil, err
+	}
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
 
@@ -294,10 +314,11 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 	// cacheTaken 是缓存里已经扣掉、要等数据库提交才作数的量；cacheUsed 记录余额取自缓存。
 	var cacheTaken int
 	var cacheUsed bool
-	err := runWischoicerTx(func(tx *gorm.DB) error {
+	err = runWischoicerTxWithCommitCheck(direct, func(tx *gorm.DB) error {
 		// 每次进事务都从干净的缓存开始：上一次尝试扣了却没提交（BUSY 重试）就先退回。
 		rollbackCacheDecrease(req.TokenID, cacheTaken, tokenKey)
 		cacheTaken, cacheUsed = 0, false
+		result = AdjustTokenQuotaResult{}
 
 		var token Token
 		err := lockForUpdate(tx).Where("id = ? AND user_id = ?", req.TokenID, req.UserID).First(&token).Error
@@ -326,7 +347,7 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 			if prior.TokenId != req.TokenID || prior.Delta != req.Delta {
 				return ErrTokenQuotaAdjustmentConflict
 			}
-			remain, err := currentTokenBalance(token)
+			remain, err := currentTokenBalance(token, direct)
 			if err != nil {
 				return err
 			}
@@ -343,7 +364,7 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 				return ErrTokenQuotaAdjustmentInvalid
 			}
 		} else {
-			if common.RedisEnabled {
+			if !direct && common.RedisEnabled {
 				var taken, remain int
 				var cacheResult cacheQuotaResult
 				taken, remain, cacheResult, err = tryCacheDecrease(token, -req.Delta, req.RejectIfInsufficient)
@@ -405,20 +426,37 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 		// 同一把令牌是否可用取决于缓存冷热，退款之后更会永久不可用。
 		// ValidateUserToken 的 remain_quota <= 0 判定已经是「额度耗尽」的语义；
 		// 加额恢复 Exhausted 是既有充值路径，保留。
-		if err := tx.Model(&Token{}).Where("id = ?", token.Id).Updates(updates).Error; err != nil {
-			return err
+		update := tx.Model(&Token{}).Where("id = ?", token.Id)
+		if direct && applied < 0 {
+			update = update.Where("remain_quota >= ?", -applied)
+		}
+		written := update.Updates(updates)
+		if written.Error != nil {
+			return written.Error
+		}
+		if direct && applied != 0 && written.RowsAffected != 1 {
+			return errors.New("token quota adjustment did not update the locked token")
 		}
 		result = AdjustTokenQuotaResult{
 			TokenId: token.Id, Delta: req.Delta, AppliedDelta: applied, RemainQuota: after, Status: token.Status,
 		}
 		return nil
 	})
+	// 管理调额只改余额，加额还可能恢复状态。不能用消费增量改写 UsedQuota。
+	// 事务体成功后即使提交回执丢失，也只让旧代缓存失效，重试由流水判重。
+	if !result.Duplicate && result.AppliedDelta != 0 && counter.token != nil && counter.token.Key == tokenKey {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		if cacheErr := common.RDB.Eval(ctx, invalidateQuotaGeneration, []string{getTokenCacheKey(tokenKey)}, counter.tokenGeneration).Err(); cacheErr != nil {
+			common.SysError(common.LogText("failed to invalidate token cache after quota adjustment: %s", quotaCacheObject("token", req.TokenID)))
+		}
+	}
 	if err != nil {
-		// 最后一次尝试在事务体里失败或提交失败：缓存里的扣减没有落库，退回。
+		// 只有继承模式可能在提交前扣过缓存。
 		rollbackCacheDecrease(req.TokenID, cacheTaken, tokenKey)
 		return nil, err
 	}
-	if common.RedisEnabled && tokenKey != "" && !(cacheUsed && common.BatchUpdateEnabled) {
+	if !direct && common.RedisEnabled && tokenKey != "" && !(cacheUsed && common.BatchUpdateEnabled) {
 		// 数据库已提交；缓存只是读加速，失效失败只记日志，哈希到期后自然收敛。
 		if cacheErr := invalidateTokenCacheForMutation(tokenKey); cacheErr != nil {
 			common.SysError(common.LogText("failed to invalidate token cache after quota adjustment: %s", cacheErr.Error()))
@@ -428,9 +466,11 @@ func AdjustTokenQuota(req AdjustTokenQuotaRequest) (*AdjustTokenQuotaResult, err
 	return &result, nil
 }
 
-// currentTokenBalance 是数据库行加上批量模式下已入队、还没落库的增量；
-// 批量模式下只读行会报出一个落后的余额。
-func currentTokenBalance(token Token) (int, error) {
+// 直接账户的幂等回执以锁定行余额为准。其他账户还要计入待刷增量。
+func currentTokenBalance(token Token, direct bool) (int, error) {
+	if direct {
+		return token.RemainQuota, nil
+	}
 	pending, err := pendingBatchUpdateDelta(BatchUpdateTypeTokenQuota, token.Id)
 	if err != nil {
 		return 0, err

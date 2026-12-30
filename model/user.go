@@ -1017,6 +1017,9 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 				return ErrCannotDeleteRootUser
 			}
 		}
+		if err := checkDirectDeletion(tx, lockedUser.Id, 0); err != nil {
+			return err
+		}
 		nextAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
 			return err
@@ -1058,6 +1061,9 @@ func (user *User) HardDelete() (int64, error) {
 		}
 		if hasReserved {
 			return errors.New("该用户存在未完成的充值容量预留，请先释放后再删除")
+		}
+		if err := checkDirectDeletionTx(tx, lockedUser.Id, 0, true); err != nil {
+			return err
 		}
 		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
@@ -1321,10 +1327,18 @@ func ValidateAccessToken(token string) (*User, error) {
 	return user, nil
 }
 
-// GetUserQuota gets quota from Redis first, falls back to DB if needed
+// 批量账户保留原实时计数；直接账户的可用余额只以主库为准。
 func GetUserQuota(id int, fromDB bool) (quota int, err error) {
 	if !fromDB && common.RedisEnabled {
-		return getUserQuotaCache(id)
+		owner, modeErr := lookupQuotaOwner(DB, id, 0, true)
+		if modeErr != nil {
+			return 0, modeErr
+		}
+		if !owner.direct {
+			return getUserQuotaCache(id)
+		}
+		err = owner.activeQuotaScope(DB).Model(&User{}).Select("quota").Take(&quota, "id = ?", id).Error
+		return quota, err
 	}
 	err = DB.Model(&User{}).Where("id = ?", id).Select("quota").Find(&quota).Error
 	if err != nil {
@@ -1431,6 +1445,14 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota == 0 {
 		return nil
 	}
+	owner, err := resolveQuotaOwner(DB, id, 0)
+	direct := owner.direct
+	if err != nil {
+		return err
+	}
+	if direct {
+		return changeDirectUserQuota(id, quota, db)
+	}
 	if db {
 		if err := CreditUserQuota(id, quota); err != nil {
 			return err
@@ -1443,7 +1465,9 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		return nil
 	}
 	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
+		if err := owner.enqueueQuota(quota, 0); err != nil {
+			return err
+		}
 		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
 			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
 		}
@@ -1501,7 +1525,7 @@ func IncreaseUserQuotaByAdmin(id int, quota int) error {
 		return err
 	}
 
-	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
+	if cacheErr := syncCommittedWalletChange(id, int64(quota)); cacheErr != nil {
 		common.SysLog(common.LogText("failed to increase user quota cache: %s", cacheErr.Error()))
 	}
 	return nil
@@ -1535,12 +1559,40 @@ func increaseUserQuota(tx *gorm.DB, id int, quota int) (err error) {
 	return ErrWalletQuotaLimitExceeded
 }
 
+func changeDirectUserQuota(id, delta int, credit bool) error {
+	if delta == 0 {
+		return nil
+	}
+	counter := captureDirectQuotaCache(id, nil)
+	err := settlementTransaction(func(tx *gorm.DB) error {
+		if credit {
+			return CreditUserQuotaTx(nil, tx, id, delta)
+		}
+		if delta > 0 {
+			return increaseUserQuota(tx, id, delta)
+		}
+		return applyUserQuotaDelta(tx, id, delta)
+	})
+	counter.finish(int64(delta), err)
+	return err
+}
+
 func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	owner, err := resolveQuotaOwner(DB, id, 0)
+	direct := owner.direct
+	if err != nil {
+		return err
+	}
+	if direct {
+		return changeDirectUserQuota(id, -quota, false)
+	}
 	if !db && common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
+		if err := owner.enqueueQuota(-quota, 0); err != nil {
+			return err
+		}
 		if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
 			common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
 		}
@@ -1597,17 +1649,37 @@ func DeltaUpdateUserQuota(id int, delta int) (err error) {
 // 守卫会正确拒绝，等待 RESERVED 凭据 SUCCESS/RELEASE 后恢复正常。CreditUserQuotaTx
 // （其他正向加额，如 admin 加额/签到）仍守卫容量，是新正向额度的唯一 gate。
 //
-// 容量守卫通过或降级直写成功后，异步增加缓存。
+// 直接账户在确认提交后同步原代缓存，其他账户沿用异步更新。
 func RefundUserQuota(id int, quota int) (err error) {
 	if quota <= 0 {
 		return nil
+	}
+	owner, err := resolveQuotaOwner(DB, id, 0)
+	direct := owner.direct
+	if err != nil {
+		return err
+	}
+	if direct {
+		// 软上限拒绝时尚未写入。在同一事务内检查存储硬界，提交回执丢失时禁止重放退款。
+		counter := captureDirectQuotaCache(id, nil)
+		err = runWischoicerTxWithCommitCheck(true, func(tx *gorm.DB) error {
+			err := CreditUserQuotaTx(nil, tx, id, quota)
+			if errors.Is(err, ErrWischoicerQuotaCapacityExceeded) {
+				return refundUserQuotaDirectWithStorageCapTx(tx, id, quota)
+			}
+			return err
+		})
+		counter.finish(int64(quota), err)
+		return err
 	}
 	err = CreditUserQuota(id, quota)
 	if err == nil {
 		// 守卫通过：异步更新缓存。
 	} else if errors.Is(err, ErrWischoicerQuotaCapacityExceeded) {
 		// 软上限瞬时超限：退款必须到账，降级直写（仍守存储硬界 int64）。
-		if err = refundUserQuotaDirectWithStorageCap(id, quota); err != nil {
+		if err = runWischoicerTx(func(tx *gorm.DB) error {
+			return refundUserQuotaDirectWithStorageCapTx(tx, id, quota)
+		}); err != nil {
 			return err
 		}
 	} else {
@@ -1670,25 +1742,23 @@ func directIncreaseWithStorageCapTx(tx *gorm.DB, id int, quota int) (reservedSum
 	return reservedSum, user.Quota, nil
 }
 
-// refundUserQuotaDirectWithStorageCap 是 RefundUserQuota 的降级直写路径：软上限已拒绝，
+// refundUserQuotaDirectWithStorageCapTx 是 RefundUserQuota 的降级直写路径：软上限已拒绝，
 // 退款在 user.quota 上直接叠加 delta，仍守存储硬界（bigint 后 int64 上限）。溢出即拒绝
 // 并 SysError 告警——理论上 int64 余额极少触达，触达通常意味异常积压（如海量失败任务
 // 退款总和），需运维人工介入核账。
-func refundUserQuotaDirectWithStorageCap(id int, quota int) error {
-	return runWischoicerTx(func(tx *gorm.DB) error {
-		reservedSum, currentQuota, err := directIncreaseWithStorageCapTx(tx, id, quota)
-		if err != nil {
-			if errors.Is(err, ErrWischoicerQuotaOverflow) {
-				common.SysError(fmt.Sprintf(
-					"quota refund rejected: would overflow storage hard cap (int64) including active reservations, manual intervention required: user=%d current=%d reserved=%d delta=%d",
-					id, currentQuota, reservedSum, quota,
-				))
-			}
-			return err
+func refundUserQuotaDirectWithStorageCapTx(tx *gorm.DB, id int, quota int) error {
+	reservedSum, currentQuota, err := directIncreaseWithStorageCapTx(tx, id, quota)
+	if err != nil {
+		if errors.Is(err, ErrWischoicerQuotaOverflow) {
+			common.SysError(fmt.Sprintf(
+				"quota refund rejected: would overflow storage hard cap (int64) including active reservations, manual intervention required: user=%d current=%d reserved=%d delta=%d",
+				id, currentQuota, reservedSum, quota,
+			))
 		}
-		common.SysError(fmt.Sprintf("quota capacity guard rejected refund, falling back to direct increase: user=%d delta=%d", id, quota))
-		return nil
-	})
+		return err
+	}
+	common.SysError(fmt.Sprintf("quota capacity guard rejected refund, falling back to direct increase: user=%d delta=%d", id, quota))
+	return nil
 }
 
 // CreditPaidTopUpTx 是已确认收款的充值到账入口（Stripe/Creem/Waffo/Epay 等无预留的

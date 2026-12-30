@@ -674,10 +674,23 @@ func truncateReason(reason string) string {
 // SQLite 没有 FOR UPDATE，依赖单写模型：锁冲突会让其中一个事务失败。
 // 遇到 BUSY/LOCKED 错误时不能沿用冲突前的读取值，必须重跑整个事务。
 func runWischoicerTx(fn func(tx *gorm.DB) error) error {
+	return runWischoicerTxWithCommitCheck(false, fn)
+}
+
+// 直接账户调额和冻结复用 SQLite 的事务重试，但提交回执丢失时不能重放。
+func runWischoicerTxWithCommitCheck(checkCommit bool, fn func(tx *gorm.DB) error) error {
 	const maxRetries = 3
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		err := DB.Transaction(fn)
+		var err error
+		if checkCommit {
+			err = settlementTransaction(fn)
+			if errors.Is(err, ErrSettlementCommitUnknown) {
+				return err
+			}
+		} else {
+			err = DB.Transaction(fn)
+		}
 		if err == nil {
 			return nil
 		}

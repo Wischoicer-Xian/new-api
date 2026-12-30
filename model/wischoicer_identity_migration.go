@@ -50,6 +50,12 @@ func migrateWischoicerIdentityCompat(db *gorm.DB) error {
 			return err
 		}
 	}
+	// 共享账户沿用原规则。只增加带默认值的列，不扫描或改写产品模式。
+	if !migrator.HasColumn(&WischoicerIdentity{}, "QuotaWriteMode") {
+		if err := migrator.AddColumn(&WischoicerIdentity{}, "QuotaWriteMode"); err != nil {
+			return err
+		}
+	}
 	// 回填存量行：旧行的期望分组就是历史托管分组。
 	return db.Model(&WischoicerIdentity{}).
 		Where("user_group IS NULL OR user_group = ''").

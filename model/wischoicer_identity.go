@@ -32,12 +32,13 @@ var (
 )
 
 type WischoicerIdentity struct {
-	CloudID   string `json:"cloud_id" gorm:"type:varchar(64);primaryKey"`
-	UserID    int    `json:"user_id" gorm:"not null;uniqueIndex"`
-	TokenID   int    `json:"token_id" gorm:"not null;uniqueIndex"`
-	UserGroup string `json:"user_group" gorm:"type:varchar(64)"`
-	CreatedAt int64  `json:"-"`
-	RevokedAt int64  `json:"-" gorm:"not null;default:0"`
+	QuotaWriteMode string `json:"-" gorm:"type:varchar(12);not null;default:inherit"`
+	CloudID        string `json:"cloud_id" gorm:"type:varchar(64);primaryKey"`
+	UserID         int    `json:"user_id" gorm:"not null;uniqueIndex"`
+	TokenID        int    `json:"token_id" gorm:"not null;uniqueIndex"`
+	UserGroup      string `json:"user_group" gorm:"type:varchar(64)"`
+	CreatedAt      int64  `json:"-"`
+	RevokedAt      int64  `json:"-" gorm:"not null;default:0"`
 }
 
 func (WischoicerIdentity) TableName() string { return "wischoicer_identities" }
@@ -195,11 +196,23 @@ func ProvisionWischoicer(cloudID, username, password, userGroup string, password
 	if err := resolveInternalCredential(password, passwordPrehashed); err != nil {
 		return nil, err
 	}
+	mode, err := newQuotaWriteMode(cloudID)
+	if err != nil {
+		return nil, err
+	}
 	var result *Token
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	var missingMapping = errors.New("managed account mapping not found")
+	// 并发开户失败后的回查与顺序重试走相同的归属、分组及凭据校验。
+	resolve := func(tx *gorm.DB) error {
 		var existing WischoicerIdentity
 		err := tx.Where("cloud_id = ?", cloudID).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return missingMapping
+		}
 		if err == nil {
+			if existing.QuotaWriteMode != mode {
+				return ErrIdentityConflict
+			}
 			user, token, err := existing.Resolve(tx)
 			if err != nil {
 				return err
@@ -211,9 +224,18 @@ func ProvisionWischoicer(cloudID, username, password, userGroup string, password
 			result = token
 			return nil
 		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	creating := false
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		err := resolve(tx)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, missingMapping) {
 			return err
 		}
+		creating = true
 		var count int64
 		if err = tx.Unscoped().Model(&User{}).Where("LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)", username, username).Count(&count).Error; err != nil {
 			return err
@@ -245,11 +267,27 @@ func ProvisionWischoicer(cloudID, username, password, userGroup string, password
 		if err = tx.Create(result).Error; err != nil {
 			return err
 		}
-		if err = tx.Create(&WischoicerIdentity{CloudID: cloudID, UserID: user.Id, TokenID: result.Id, UserGroup: userGroup}).Error; err != nil {
+		if err = tx.Create(&WischoicerIdentity{QuotaWriteMode: mode, CloudID: cloudID, UserID: user.Id, TokenID: result.Id, UserGroup: userGroup}).Error; err != nil {
 			return err
+		}
+		// 标记只随即时新户写入。映射丢失时，即便还没有首笔原单也要阻止回退到批量计费。
+		if mode == QuotaWriteDirect {
+			write := tx.Create(&DirectQuotaAccount{UserID: user.Id})
+			if write.Error != nil {
+				return write.Error
+			}
+			if write.RowsAffected != 1 {
+				return errQuotaWriteMode
+			}
 		}
 		return nil
 	})
+	// 只在本次新户竞争时查一遍胜方。不得重放写入，也不按用户名认领令牌。
+	if err != nil && creating && mode == QuotaWriteDirect && (errors.Is(err, ErrIdentityConflict) || isWischoicerDuplicateKeyErr(err) || isWischoicerDeadlockErr(err)) {
+		if readErr := DB.Transaction(resolve); !errors.Is(readErr, missingMapping) {
+			err = readErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

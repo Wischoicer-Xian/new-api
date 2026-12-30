@@ -49,7 +49,7 @@ func TestAutoSubmitRouteUsesNativeDistribution(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
 		&model.ChannelRevision{}, &model.Task{}, &model.TaskArtifactBlob{}, &model.TaskSubmitIntent{},
 		&model.Log{}, &model.WischoicerRechargeCredit{}, &model.UserSubscription{}, &model.TokenQuotaHold{}))
 	previousDB, previousLogDB := model.DB, model.LOG_DB
@@ -147,7 +147,7 @@ func TestAutoSubmitRouteDoesNotRequireArtifactStorageForAsyncSubmissions(t *test
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
 		&model.ChannelRevision{}, &model.Task{}, &model.TaskArtifactBlob{}, &model.TaskSubmitIntent{},
 		&model.Log{}, &model.WischoicerRechargeCredit{}, &model.UserSubscription{}, &model.TokenQuotaHold{}))
 	previousDB, previousLogDB := model.DB, model.LOG_DB
@@ -220,7 +220,7 @@ func TestAutoSubmitRouteMultipartEdit(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{},
 		&model.ChannelRevision{}, &model.Task{}, &model.TaskArtifactBlob{}, &model.TaskSubmitIntent{},
 		&model.Log{}, &model.WischoicerRechargeCredit{}, &model.UserSubscription{}, &model.TokenQuotaHold{}))
 	previousDB, previousLogDB := model.DB, model.LOG_DB

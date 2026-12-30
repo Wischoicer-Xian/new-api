@@ -74,6 +74,7 @@ func seedRealtimeASR(t *testing.T) ASRPolicy {
 	}).Error)
 	require.NoError(t, db.Create(&model.WischoicerIdentity{
 		CloudID: "p:lcqa:0123456789abcdef", UserID: p.OwnerID, TokenID: p.TokenID, UserGroup: p.Group,
+		QuotaWriteMode: model.QuotaWriteDirect,
 	}).Error)
 	require.NoError(t, db.Create(&model.Channel{
 		Id: p.ChannelID, Type: constant.ChannelTypeAli, Status: common.ChannelStatusEnabled, Key: asrTestChannelKey,
@@ -226,7 +227,7 @@ func TestRealtimeASRExhaustionDoesNotRevokeReceiptOrExistingGrant(t *testing.T) 
 	}
 	common.BatchUpdateEnabled = true
 	_, err := ASRRoute(c.Request.Context(), p)
-	require.ErrorIs(t, err, model.ErrASRUnavailable)
+	require.NoError(t, err)
 	require.NoError(t, model.DB.Migrator().DropTable(&model.Ability{}, &model.Channel{}))
 	p.ChannelID, p.UpstreamURL = 0, ""
 	rec, read := runRealtimeASR(t, p, true, realtimeASRRequest(p, true))
@@ -241,6 +242,32 @@ func TestRealtimeASRExhaustionDoesNotRevokeReceiptOrExistingGrant(t *testing.T) 
 	require.NoError(t, model.DB.First(&token, p.TokenID).Error)
 	assert.Equal(t, common.TokenStatusExhausted, token.Status)
 	assert.Zero(t, token.RemainQuota)
+}
+
+func TestRealtimeASRWriteModeLimitsSessionsAndRenewal(t *testing.T) {
+	p := seedRealtimeASR(t)
+	t.Setenv("WISCHOICER_DIRECT_QUOTA_PRODUCT_CODES", "")
+	identity := model.DB.Model(&model.WischoicerIdentity{}).Where("user_id = ?", p.OwnerID)
+	for _, batch := range []bool{false, true} {
+		common.BatchUpdateEnabled = batch
+		require.NoError(t, identity.Update("quota_write_mode", model.QuotaWriteDirect).Error)
+		rec, c := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+		require.Equal(t, http.StatusOK, rec.Code, "batch=%t", batch)
+		for _, mode := range []string{model.QuotaWriteInherit, "unknown"} {
+			require.NoError(t, identity.Update("quota_write_mode", mode).Error)
+			rec, _ := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+			require.Equal(t, http.StatusForbidden, rec.Code, "batch=%t mode=%s", batch, mode)
+			assert.Contains(t, rec.Body.String(), "ACCESS_REVOKED")
+			access, err := ASRRoute(c.Request.Context(), p)
+			require.ErrorIs(t, err, model.ErrASRRevoked)
+			assert.Zero(t, access)
+			rec, read := runRealtimeASR(t, p, true, realtimeASRRequest(p, true))
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Empty(t, CurrentASR(read).APIKey)
+			_, err = ASRRoute(read.Request.Context(), p)
+			assert.ErrorIs(t, err, model.ErrASRRevoked)
+		}
+	}
 }
 
 func TestRealtimeASRRejectsAmbiguousCredentialsAndHandshake(t *testing.T) {
@@ -372,8 +399,11 @@ func TestRealtimeASRRejectsUnknownPolicyAndUnavailableDB(t *testing.T) {
 	}
 	common.BatchUpdateEnabled = true
 	rec, _ = runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+	assert.Equal(t, 200, rec.Code)
+	common.RedisEnabled = true // 配置了缓存但没有可用连接时仍拒绝新增。
+	rec, _ = runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
 	assert.Equal(t, 503, rec.Code)
-	common.BatchUpdateEnabled = false
+	common.RedisEnabled = false
 	require.NoError(t, model.DB.Migrator().DropTable(&model.WischoicerIdentity{}))
 	for _, readOnly := range []bool{false, true} {
 		rec, _ := runRealtimeASR(t, p, readOnly, realtimeASRRequest(p, readOnly))
@@ -949,4 +979,61 @@ func TestRealtimeASRFailedDualCountsTwoAttemptsNoSuccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRealtimeASRDedicatedChannel(t *testing.T) {
+	const host = "example.cn-beijing.maas.aliyuncs.com"
+	const route = `{"incoming_path":"/v1/realtime","upstream_path":"/api-ws/v1/realtime?model={model}","converter":"none"}`
+	const settings = `{"allow_speed":false,"advanced_custom":{"advanced_routes":[` + route + `]}}`
+	p := seedRealtimeASR(t)
+	p.AllowLoopback = false
+	p.DirectPeer = netip.MustParseAddr("127.0.0.1")
+	p.UpstreamURL = "wss://" + host + "/api-ws/v1/realtime"
+	ch := model.DB.Model(&model.Channel{}).Where("id = ?", p.ChannelID)
+	require.NoError(t, ch.Updates(map[string]any{
+		"type": constant.ChannelTypeAdvancedCustom, "base_url": "https://" + host, "settings": settings,
+	}).Error)
+	rec, c := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+	require.Equal(t, http.StatusOK, rec.Code)
+	access, err := ASRRoute(c.Request.Context(), p)
+	require.NoError(t, err)
+	require.Equal(t, p.UpstreamURL, access.URL)
+	require.Equal(t, p.ChannelID, access.ChannelID)
+	for _, tc := range []struct{ name, field, bad, original string }{
+		{"missing route", "settings", "{}", settings},
+		{"unknown field", "settings", strings.Replace(settings, "allow_speed", "unknown", 1), settings},
+		{"duplicate route", "settings", strings.Replace(settings, route, route+","+route, 1), settings},
+		{"duplicate key", "settings", strings.Replace(settings, `"converter"`, `"auth":{},"auth":null,"converter"`, 1), settings},
+		{"wrong input", "settings", strings.Replace(settings, "/v1/realtime", "/v1/*", 1), settings},
+		{"extra query", "settings", strings.Replace(settings, "{model}", "{model}&x=1", 1), settings},
+		{"alternate model", "settings", strings.Replace(settings, `"converter"`, `"models":["other"],"converter"`, 1), settings},
+		{"custom auth", "settings", strings.Replace(settings, `"converter"`, `"auth":{"type":"none"},"converter"`, 1), settings},
+		{"conversion", "settings", strings.Replace(settings, "none", "other", 1), settings},
+		{"pass through", "settings", strings.Replace(settings, `"converter"`, `"pass_through_body_enabled":true,"converter"`, 1), settings},
+		{"credentials", "header_override", `{"Authorization":"other"}`, ""},
+		{"insecure", "setting", `{"tls_insecure_skip_verify":true}`, ""},
+		{"other tenant", "base_url", "https://other.cn-beijing.maas.aliyuncs.com", "https://" + host},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, ch.Update(tc.field, tc.bad).Error)
+			denied, err := ASRRoute(c.Request.Context(), p)
+			require.Error(t, err)
+			require.Zero(t, denied)
+			rec, _ := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+			require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+			rec, _ = runRealtimeASR(t, p, true, realtimeASRRequest(p, true))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.NoError(t, ch.Update(tc.field, tc.original).Error)
+			_, err = ASRRoute(c.Request.Context(), p)
+			require.NoError(t, err)
+		})
+	}
+	// 即使服务策略和数据库同时填错也只接受指定区域的单级专属域名和唯一路径。
+	for _, bad := range []string{host + ".example.org", host + ":443", "a." + host, "example.aliyuncs.com", "cn-beijing.maas.aliyuncs.com", host + "/alternate"} {
+		q := p
+		q.UpstreamURL = "wss://" + bad + "/api-ws/v1/realtime"
+		assert.False(t, q.matchesDedicatedASR("https://"+bad, settings))
+	}
+	p.UpstreamURL = "wss://" + host + "/v1/realtime"
+	assert.False(t, p.matchesDedicatedASR("https://"+host, settings))
 }

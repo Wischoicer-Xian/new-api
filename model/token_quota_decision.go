@@ -12,7 +12,7 @@ var ErrTokenQuotaCacheUnavailable = errors.New("token quota cache is unavailable
 
 // GetTokenForQuotaDecision 按鉴权与预占实际使用的来源返回令牌及其余额，供只读判定使用：不预占、不扣费。
 //
-// Redis 关闭时数据库就是权威来源。Redis 开启时缓存里的余额才是权威的（批量更新模式下数据库会落后）：
+// 直接账户和 Redis 关闭时均以主库为准。其他账户开启 Redis 时以缓存余额为准（批量更新模式下数据库会落后）：
 // 缓存命中直接用；未命中时照真实读取路径用数据库快照初始化缓存后再读一次，批量模式下先把已入队、
 // 还没落库的增量补进快照，免得初始化出一个过期的余额。初始化失败或仍读不到时返回
 // ErrTokenQuotaCacheUnavailable，不回退到数据库去猜。
@@ -23,7 +23,12 @@ func GetTokenForQuotaDecision(id int, userId int) (*Token, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !common.RedisEnabled {
+	// GetTokenByIds 已按两个编号验证归属，子令牌继承该用户的写账方式。
+	direct, err := directQuotaForAccount(DB, token.UserId, 0)
+	if err != nil {
+		return nil, err
+	}
+	if direct || !common.RedisEnabled {
 		return token, nil
 	}
 	if common.RDB == nil {

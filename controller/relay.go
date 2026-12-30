@@ -21,6 +21,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
+	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -68,6 +69,19 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 	return relay.GeminiHelper(c, info)
 }
 
+func logRelayFailure(c *gin.Context, apiErr *types.NewAPIError) {
+	reason, rejected := service.DirectRelayLogReason(c, apiErr)
+	if reason == "" {
+		logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(apiErr.Error())))
+		return
+	}
+	if rejected {
+		logger.LogWarn(c, common.LogText("direct relay rejected: status=%d reason=%s", apiErr.StatusCode, reason))
+		return
+	}
+	logger.LogError(c, common.LogText("direct relay failed: status=%d reason=%s", apiErr.StatusCode, reason))
+}
+
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	requestId := c.GetString(common.RequestIdKey)
@@ -101,7 +115,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
-			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			logRelayFailure(c, newAPIError)
 			clientErr := newAPIError.ForClient()
 			clientErr.SetMessage(common.MessageWithRequestId(clientErr.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
@@ -132,6 +146,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// Ingress takes the request plugin plan and may patch the stored body
 	// before it is parsed. A Realtime session runs its instances on its
 	// events instead.
+	if relayFormat == types.RelayFormatOpenAIResponses {
+		service.CaptureDirectResponsesInput(c)
+	}
 	var ingressSteps []relaycommon.RequestPluginStep
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		requestplugin.StartRealtime(c)
@@ -161,6 +178,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+	// 渠道参数覆盖也能按源头名称复制请求头，给它的快照去掉台账关联头。
+	relaychannel.StripInternalOperationHeaders(relayInfo.RequestHeaders)
 
 	defer func() {
 		recovered := recover()
@@ -206,13 +225,25 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
-			logger.LogError(c, channelErr.Error())
+			// 即时请求由统一出口记录安全分类，避免提前打印选渠错误原文。
+			if reason, _ := service.DirectRelayLogReason(c, channelErr); reason == "" {
+				logger.LogError(c, channelErr.Error())
+			}
 			newAPIError = channelErr
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
+			break
+		}
+		// 分组切换可能刚刚建立预扣会话。必须在适配器转换、上传或握手之前核验本次渠道。
+		if routeErr := service.ValidateDirectRoute(relayInfo, channel.Type); routeErr != nil {
+			newAPIError = routeErr
+			relayInfo.LastError = routeErr
+			service.RecordPolicyFailure(c, channel.Id, routeErr, service.PolicyDecision{
+				Action: "stop", Reason: "non_retryable_error", Source: "system",
+			})
 			break
 		}
 
@@ -252,7 +283,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
-		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		var decision service.PolicyDecision
+		if service.DirectOperationStarted(relayInfo) {
+			// 已取得执行权后，厂商可能已经受理。任何错误都结束当前操作。
+			decision = service.PolicyDecision{Action: "stop", Reason: "direct_operation_started", Source: "system"}
+		} else {
+			decision = service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -348,6 +385,15 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 }
 
 func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+	// 发送核验失败也会经过渠道日志。只替换本地日志副本，保留原错误供决策和响应使用。
+	if reason, rejected := service.DirectRelayLogReason(c, err); reason != "" && service.RelayErrorSource(err) == "local" {
+		if rejected {
+			return
+		}
+		safe := *err
+		safe.Err = errors.New(reason)
+		err = &safe
+	}
 	service.ProcessChannelError(c, channelError, err, relayInfo)
 }
 
@@ -693,6 +739,7 @@ func executeTaskSubmissionWith(
 	var submitIntent *model.TaskSubmitIntent
 	durable := false
 	skipRefund := false
+	billingUnknown := false
 	stage := "start"
 	defer func() {
 		if skipRefund {
@@ -704,7 +751,7 @@ func executeTaskSubmissionWith(
 		// ambiguous case where the reply may have been lost.
 		providerRejected := taskErr != nil && taskErr.ProviderRejected
 		if !durable && submitIntent != nil {
-			unknown := !providerRejected && (result != nil || c.GetBool(pluginruntime.ContextKeySubmitAttempted) || taskErr == nil || taskErr.NoRetry || !taskErr.LocalError)
+			unknown := billingUnknown || !providerRejected && (result != nil || c.GetBool(pluginruntime.ContextKeySubmitAttempted) || taskErr == nil || taskErr.NoRetry || !taskErr.LocalError)
 			markTaskSubmitIntentOutcome(submitIntent, unknown, stage)
 			if unknown {
 				// 资金侧保留预扣等人工核对，受限子 Key 的在途预占按同一笔预扣结算，两侧口径一致。
@@ -718,7 +765,7 @@ func executeTaskSubmissionWith(
 		}
 		// The client of a relayed event stream already holds the vendor's
 		// work, so the submission is billed instead of refunded.
-		if !durable && relayInfo.Billing != nil && !c.Writer.Written() {
+		if !durable && !billingUnknown && relayInfo.Billing != nil && !c.Writer.Written() {
 			diagnostics.refund(stage)
 			relayInfo.Billing.Refund(c)
 		}
@@ -828,6 +875,11 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
+		if taskErr != nil && errors.Is(taskErr.Error, model.ErrSettlementCommitUnknown) {
+			billingUnknown = true
+			taskErr.NoRetry = true
+			break
+		}
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -894,6 +946,20 @@ func executeTaskSubmissionWith(
 		diagnostics.reserve("reserve_start", result.Quota)
 		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
 			common.SysError(common.LogText("reserve adjusted task billing error: %s", reserveErr.Error()))
+			billingUnknown = errors.Is(reserveErr, model.ErrSettlementCommitUnknown)
+			if (billingUnknown || !c.Writer.Written()) && service.TaskUsesDirectBilling(relayInfo) {
+				apiErr, _ := errors.AsType[*types.NewAPIError](reserveErr)
+				if !billingUnknown && apiErr != nil && (apiErr.GetErrorCode() == types.ErrorCodeInsufficientUserQuota ||
+					apiErr.GetErrorCode() == types.ErrorCodePreConsumeTokenQuotaFailed) {
+					taskErr = service.TaskErrorFromAPIError(apiErr)
+					diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
+				} else {
+					taskErr = service.TaskErrorWrapperLocal(errors.New("failed to reserve adjusted task cost"), string(types.ErrorCodeUpdateDataError), http.StatusInternalServerError)
+					taskErr.NoRetry = true
+					diagnostics.failed("reserve", "billing_error", taskErr, false)
+				}
+				return nil, taskErr
+			}
 			if !c.Writer.Written() {
 				taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
 				diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
@@ -1029,10 +1095,14 @@ func executeTaskSubmissionWith(
 	if immediateTerminal {
 		// 提交即终态：结算已经由上面的 BillingSession 完成，台账行只记下它的结果。
 		service.CompleteSubmitStageSettlement(task, submitPreQuota, settleErr)
+	} else if settleErr != nil && service.TaskUsesDirectBilling(relayInfo) {
+		// 已落库的异步任务只记了目标金额。提交结算未确认时，阻止终态自动扣退。
+		service.ReviewTaskSubmitFunding(task, submitPreQuota)
 	}
 	if settleErr != nil {
 		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		taskErr.NoRetry = errors.Is(settleErr, model.ErrSettlementCommitUnknown)
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr
 	}

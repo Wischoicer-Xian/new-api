@@ -323,7 +323,7 @@ func TestManagedRoutesRejectDashboardCredentials(t *testing.T) {
 func TestTokenQuotaPrimitivesRequireMatchingScopeOnRealAuthChain(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Option{},
-		&model.TokenQuotaAdjustment{}, &model.Log{}))
+		&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.TokenQuotaAdjustment{}, &model.Log{}))
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 	engine := gin.New()
 	SetApiRouter(engine)

@@ -112,7 +112,7 @@ func setupQuoteControllerTest(t *testing.T) *gorm.DB {
 	})
 
 	require.NoError(t, db.AutoMigrate(
-		&model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{}, &model.Log{},
+		&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{}, &model.Log{},
 	))
 	return db
 }

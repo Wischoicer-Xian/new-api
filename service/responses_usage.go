@@ -19,13 +19,16 @@ import (
 // Finish's usage through the normal text billing path, including interrupted
 // streams. Observe and Finish must be called by the same stream owner.
 type ResponsesUsageAccumulator struct {
-	info       *relaycommon.RelayInfo
-	usage      *dto.Usage
-	outputText strings.Builder
-	buffered   *bufferedResponseDeltas
-	tools      responsesToolUsage
-	started    bool
-	finished   bool
+	info         *relaycommon.RelayInfo
+	usage        *dto.Usage
+	outputText   strings.Builder
+	buffered     *bufferedResponseDeltas
+	tools        responsesToolUsage
+	started      bool
+	finished     bool
+	terminalZero bool
+	// 即时账户的阶段输入和缓存明细只用于补充终态计量或已收到的输出。
+	stagedInput *dto.Usage
 	// OutputEstimated distinguishes a local stream count from a reported
 	// snapshot when the terminal response omitted usage.
 	OutputEstimated bool
@@ -65,9 +68,15 @@ func ObserveResponsesJSON(info *relaycommon.RelayInfo, response *dto.OpenAIRespo
 	info.ObserveResponseModel(response.Model)
 	status := response.StatusString()
 	info.Generation.JSONUnfinished = status == "" || status == "failed" || status == "incomplete"
-	info.Generation.HasOutput = responsesHaveOutput(response, raw, "output.")
+	info.Generation.HasOutput = UsageHasOutputTokens(response.Usage) || responsesHaveOutputItems(response, raw, "output.")
 	if responsesRejected(response) {
 		info.PerformanceBusinessRejection = true
+	}
+	// 即时原单只接受最终结果。排队和处理中返回的快照可能还会变化。
+	direct := operationSession(info) != nil
+	if direct && (status == "queued" || status == "in_progress") {
+		info.Generation.Usage = nil
+		return
 	}
 	info.Generation.Usage = &dto.Usage{}
 	ApplyResponsesUsage(info.Generation.Usage, response.Usage)
@@ -76,6 +85,10 @@ func ObserveResponsesJSON(info *relaycommon.RelayInfo, response *dto.OpenAIRespo
 		EstimateForwardedOutput(info, info.Generation.Usage, func() string {
 			return relayconvert.ExtractOutputTextFromResponses(response)
 		})
+	}
+	if direct && !hasUsageCounts(info.Generation.Usage) &&
+		(status != "completed" || !reportedZeroUsage(ojson.GetBytes(raw, "usage"))) {
+		info.Generation.Usage = nil
 	}
 	var tools responsesToolUsage
 	tools.observeTerminal(info, response, raw)
@@ -229,15 +242,12 @@ func responsesEventHasOutput(event *dto.ResponsesStreamResponse, raw []byte) boo
 		item.Type == "reasoning" && ojson.GetBytes(raw, "item.encrypted_content").Str != "") {
 		return true
 	}
-	return responsesHaveOutput(event.Response, raw, "response.output.")
+	return responsesHaveOutputItems(event.Response, raw, "response.output.")
 }
 
-func responsesHaveOutput(response *dto.OpenAIResponsesResponse, raw []byte, path string) bool {
+func responsesHaveOutputItems(response *dto.OpenAIResponsesResponse, raw []byte, path string) bool {
 	if response == nil {
 		return false
-	}
-	if UsageHasOutputTokens(response.Usage) {
-		return true
 	}
 	for i := range response.Output {
 		item := &response.Output[i]
@@ -278,6 +288,44 @@ func responsesItemHasOutput(item *dto.ResponsesOutput) bool {
 	}
 }
 
+func (a *ResponsesUsageAccumulator) observeUsage(event *dto.ResponsesStreamResponse, raw []byte) {
+	src := event.Response.Usage
+	if src == nil {
+		return
+	}
+	rawUsage := ojson.GetBytes(raw, "response.usage")
+	if operationSession(a.info) != nil {
+		status := event.Response.StatusString()
+		if !event.IsTerminal() || status == "queued" || status == "in_progress" {
+			// 阶段快照可能被后续计数修正。只保留输入及缓存明细，输出须由正文或终态证明。
+			if a.stagedInput == nil {
+				a.stagedInput = &dto.Usage{}
+			}
+			ApplyResponsesUsage(a.stagedInput, &dto.Usage{InputTokens: src.InputTokens,
+				InputTokensDetails: src.InputTokensDetails, PromptCacheHitTokens: src.PromptCacheHitTokens})
+			observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.stagedInput, rawUsage)
+			return
+		}
+		if event.Type == "response.completed" || event.Type == "response.done" {
+			a.terminalZero = (status == "" || status == "completed") && reportedZeroUsage(rawUsage)
+		}
+		if a.stagedInput != nil {
+			// 保留原生终态的独立计数。仅修正缓存的末帧也要覆盖阶段快照，
+			// 否则后续用实际输出补计时会再次套用早期的缓存折扣。
+			if v := reportedCacheRead(rawUsage); v.Exists() && v.Num == 0 {
+				clearCacheRead(a.stagedInput)
+			}
+			if src.InputTokens > 0 || src.OutputTokens > 0 || src.BillingUsage != nil && dto.HasOpenAIUsageTokens(src.BillingUsage.OpenAIUsage) {
+				dto.MergeUsageNonZero(a.usage, a.stagedInput)
+				a.stagedInput = nil
+			}
+		}
+	}
+	a.info.Generation.HasOutput = a.info.Generation.HasOutput || UsageHasOutputTokens(src)
+	ApplyResponsesUsage(a.usage, src)
+	observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.usage, rawUsage)
+}
+
 // Observe feeds one decoded stream event. raw is the same event's wire bytes;
 // the vendor tool-usage reader runs on it once, at the terminal event.
 func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, raw []byte) {
@@ -286,12 +334,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
-		// Usage snapshots are cumulative. Some providers report the
-		// prompt before a terminal event that omits usage or never arrives.
-		if src := event.Response.Usage; src != nil {
-			ApplyResponsesUsage(a.usage, src)
-			observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.usage, ojson.GetBytes(raw, "response.usage"))
-		}
+		a.observeUsage(event, raw)
 	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
@@ -374,15 +417,22 @@ func (a *ResponsesUsageAccumulator) FinishBuffered(buffered *dto.OpenAIResponses
 			}
 		}
 	}
-	// Upstream bills the prompt as soon as it starts generating, so a stream
-	// that produced any event but no usage still owes its input tokens unless
-	// upstream reported an explicit failure.
-	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
+	// 其他账户沿用收到事件后补算输入的规则。即时请求仅收到启动事件不能确认消费，
+	// 明确的终态零用量也不能被输入估算覆盖。
+	direct := operationSession(a.info) != nil
+	billsPrompt := a.usage.CompletionTokens != 0 || (!direct && a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
-		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		if a.stagedInput != nil && a.stagedInput.PromptTokens > 0 && !a.terminalZero {
+			dto.MergeUsageNonZero(a.usage, a.stagedInput)
+		} else {
+			a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		}
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	a.info.Generation.Usage = a.usage
+	if direct && !a.terminalZero && !hasUsageCounts(a.usage) {
+		a.info.Generation.Usage = nil
+	}
 	return a.usage
 }
 

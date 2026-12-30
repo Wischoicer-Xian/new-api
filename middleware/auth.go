@@ -667,6 +667,60 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
+		if !directRouteCandidate(c, token) && rejectDirectInvocation(c) {
+			return
+		}
+		c.Next()
+	}
+}
+
+// 此处只检查入口。普通生成还须通过请求体、最终渠道、主库授权及一次性发送检查。
+// 专用转写由独立监听器鉴权。账户和原单只读查询不依赖开流资格。
+func directRouteCandidate(c *gin.Context, token *model.Token) bool {
+	switch c.Request.Method {
+	case http.MethodGet:
+		switch c.FullPath() {
+		case "/v1/responses/:response_id", "/v1/videos/:task_id", "/v1/videos/:task_id/content", "/v1/video/generations/:task_id",
+			"/v1/models", "/v1/models/:model", "/v1/requests/:request_id/receipt", "/v1/task-submits/receipt", "/v1/tasks/:key/receipt",
+			"/v1/tasks/:key", "/v1/tasks/:key/artifacts", "/v1/image-tasks/:task_id", "/v1/image-tasks/:task_id/result",
+			"/dashboard/billing/subscription", "/dashboard/billing/usage", "/v1/dashboard/billing/subscription", "/v1/dashboard/billing/usage":
+			return true
+		}
+	case http.MethodHead:
+		return c.FullPath() == "/v1/videos/:task_id/content"
+	case http.MethodPost:
+		// 只允许归属已经由原控制器校验的撤销操作，该入口不能提交新任务。
+		if c.FullPath() == "/v1/image-tasks/:task_id/cancel" {
+			return true
+		}
+		if !token.StrictQuotaCap && c.FullPath() == c.Request.URL.Path {
+			return c.FullPath() == "/v1/chat/completions" || c.FullPath() == "/v1/responses"
+		}
+	}
+	return false
+}
+
+// 只在尚未核准的入口核对账户，不能依据调用方传入的操作号、令牌名称或隐藏标记放行。
+func rejectDirectInvocation(c *gin.Context) bool {
+	direct, err := model.DirectQuotaForBilling(c.GetInt("id"), c.GetInt("token_id"))
+	if err != nil {
+		abortWithOpenAiMessage(c, http.StatusInternalServerError, common.TranslateMessage(c, i18n.MsgDatabaseError))
+		return true
+	}
+	if !direct {
+		return false
+	}
+	// 拒绝未开放入口属于可预期的业务结果，不把凭证或请求内容写入错误日志。
+	c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": gin.H{
+		"message": common.MessageWithRequestId(service.ErrDirectRouteUnsupported.Error(), c.GetString(common.RequestIdKey)),
+		"type":    "new_api_error", "code": "access_denied",
+	}})
+	return true
+}
+
+// RequireNonDirectRelay 用于同一个地址在鉴权后才确定去向的任务插件和非令牌调试入口。
+func RequireNonDirectRelay(c *gin.Context) {
+	if !rejectDirectInvocation(c) {
 		c.Next()
 	}
 }
