@@ -18,8 +18,8 @@ import (
 )
 
 // runManagedIdentityMigrationScenario 是三库共用的端到端场景：个人首次转换、
-// 重放幂等、PERSONAL→ENTERPRISE 原子推进（剥离 + 两表企业组 + 一次升版）、
-// 企业重放确认与迟到个人请求无条件 409。
+// 重放幂等、同操作异参拒绝、阶段漂移拒绝（零写入）、PERSONAL→ENTERPRISE 原子
+// 推进（剥离 + 两表企业组 + 一次升版）、企业重放确认与迟到个人请求无条件 409。
 func runManagedIdentityMigrationScenario(t *testing.T) {
 	t.Helper()
 	ensureMigrationTables(t)
@@ -51,6 +51,21 @@ func runManagedIdentityMigrationScenario(t *testing.T) {
 	require.ErrorIs(t, err, ErrIdentityConflict)
 	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
 	require.Equal(t, TransitionPersonalTargetGroup, afterUser.Group, "同操作异参零写入")
+
+	// 阶段与实际数据冲突：两表被外部同时改成企业组后，新操作的企业请求 409 且零写入
+	//（RFC v4 兜底行；与无阶段记录时的首次剥离不同）。两表恢复后同一操作重放照常推进。
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", identity.UserID).Update("group", ManagedGroup).Error)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).Update("user_group", ManagedGroup).Error)
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-0000000000a2", TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict)
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, version, afterUser.AuthVersion, "冲突拒绝零写入")
+	require.NotEqual(t, "ent_"+cloud, afterUser.Username, "冲突拒绝不得剥离")
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", identity.UserID).
+		Update("group", TransitionPersonalTargetGroup).Error)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("user_group", TransitionPersonalTargetGroup).Error)
 
 	// PERSONAL→ENTERPRISE 原子推进：同事务剥离 + 两表企业组 + 恰好一次升版。
 	entropyBefore := version

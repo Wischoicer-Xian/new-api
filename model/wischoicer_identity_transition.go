@@ -136,8 +136,8 @@ func pinnedTokensOnGroup(tx *gorm.DB, userID int, group string, now int64) ([]Pi
 	return details, nil
 }
 
-// twoTableGroupsConsistent 校验阶段行与两表实际分组一致：阶段落库后两表被外部
-// 改动（人工改组、订阅升组等）即视为阶段与实际数据冲突，拒绝重放。
+// twoTableGroupsConsistent 校验两表实际分组是否都等于阶段行的登记目标：阶段落库后
+// 两表被外部改动（人工改组、订阅升组等）即视为阶段与实际数据冲突。
 func twoTableGroupsConsistent(user *User, identity *WischoicerIdentity, target string) bool {
 	return user.Group == target && identity.UserGroup == target
 }
@@ -145,10 +145,11 @@ func twoTableGroupsConsistent(user *User, identity *WischoicerIdentity, target s
 // MigrateManagedIdentity 是 T10 主体转换的唯一入口（RFC v4 P1-1/P1-2）。
 //
 // 锁序：身份行 → 用户行（与 UpdateCredentials、detach 一致）。锁内读取阶段行，
-// 先判当前阶段（企业终态后的个人请求无条件拒绝；阶段行三元组与请求不符即重绑
-// 同样拒绝），再判重放；并发首次写由 cloud_id 主键兜底，已有行用旧阶段与旧操作
-// 做 CAS，影响行数异常整笔回滚。SQLite 无 FOR UPDATE，写冲突回滚后由调用方
-// 重试收敛（单写者模型下冲突方失败，不会双写）。
+// 先判当前阶段（企业终态后的个人请求无条件拒绝），再校验登记与现态自洽
+// （登记阶段合法、登记目标符合该阶段、两表实际值等于登记目标、阶段行三元组即
+// 当前三元组），之后才分流重放或推进；并发首次写由 cloud_id 主键兜底，已有行用
+// 旧阶段与旧操作做 CAS，影响行数异常整笔回滚。SQLite 无 FOR UPDATE，写冲突回滚
+// 后由调用方重试收敛（单写者模型下冲突方失败，不会双写）。
 //
 // 个人分支只置两表个人组，实际改组才升版；仍拦可用且钉住原组的自建 Key。
 // 企业分支在同一事务完成剥离（改名、停普通 Key、删 PAT、清绑定与会话）、
@@ -209,7 +210,7 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 		result.PreviousGroup = user.Group
 		now := common.GetTimestamp()
 
-		// 3. 锁内读阶段行，先判阶段再判重放。
+		// 3. 锁内读阶段行：有记录时先判阶段、再校验登记与现态自洽，最后分流。
 		var record WischoicerIdentityTransition
 		readErr := tx.Where("cloud_id = ?", cloudID).First(&record).Error
 		hasRecord := false
@@ -227,9 +228,15 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 				// 企业终态后收到个人请求：无条件 409，包括曾成功旧操作的重放。
 				return ErrStalePersonalTransition
 			}
-			if record.UserID != userID || record.TokenID != tokenID {
-				// 阶段行仍绑定重绑前的旧三元组：阶段与实际数据冲突，拒绝且零写入
-				//（与 GET 同口径）。身份行已锁，这里等价于按旧三元组做 CAS。
+			// 登记与现态必须自洽，重放与推进共用同一道闸（RFC v4 兜底行：阶段不符、
+			// 重绑 → 拒绝且零写入）。Resolve 只证明两表彼此一致，不证明它们符合已
+			// 登记的阶段，所以逐项校验：登记阶段合法、登记目标符合该阶段、两表
+			// 实际分组都等于登记目标、阶段行三元组即当前三元组（身份行已锁，等价于
+			// 按旧三元组做 CAS）。缺一即冲突，推进分支不得在冲突的现态上剥离。
+			if registeredTarget, ok := transitionTargetGroup(record.Phase); !ok ||
+				record.TargetGroup != registeredTarget ||
+				!twoTableGroupsConsistent(user, &owner, record.TargetGroup) ||
+				record.UserID != userID || record.TokenID != tokenID {
 				return ErrIdentityConflict
 			}
 			sameOperation := record.OperationID == operationID && record.TargetGroup == target
@@ -242,10 +249,7 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 				// 阶段）同样拒绝。
 				return ErrIdentityConflict
 			} else {
-				// 幂等确认：校验现态后不重写、不重复剥离、不重复升版。
-				if !twoTableGroupsConsistent(user, &owner, record.TargetGroup) {
-					return ErrIdentityConflict
-				}
+				// 幂等确认：现态已在上面校验，不重写、不重复剥离、不重复升版。
 				// 回显与提交后动作都以阶段行的已确认阶段为准。
 				result.Phase = record.Phase
 				result.AuthVersion = record.AuthVersion
