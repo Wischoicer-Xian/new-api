@@ -1,0 +1,61 @@
+# WAC naming lint (WAC-101/102 via staticcheck ST1003)，只报相对
+# merge-base(origin/develop, HEAD) 新增的行；配置见仓根 .golangci.yml。
+# 本文件是新增命名 lint 的唯一 CI 入口——不改 ci.yml / integration.yml。
+# RFC v3 执行面：所有 PR（含纯上游同步）都运行，不设 paths 过滤，
+# 不读提交消息、作者或分支名做任何跳过判断；CI 取全量历史，
+# 按 PR 实际 base/head 的 merge-base 计算新增行（混合提交与冲突解决行一并覆盖）。
+name: lint
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  golangci:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ github.event.pull_request.base.repo.full_name }}
+          ref: ${{ github.sha }}
+          # 全量历史：merge-base 需要找到 PR base 与 head 的共同祖先。
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Resolve lint baseline from the PR merge-base
+        id: baseline
+        run: |
+          git fetch origin develop
+          echo "rev=$(git merge-base origin/develop HEAD)" >> "$GITHUB_OUTPUT"
+      # main.go 的 //go:embed web/dist 在无前端构建产物的 CI 里会让整个仓库
+      # 无法 typecheck（复审 P1 实证：Actions 首跑即失败）。按 ci.yml 同口径
+      # 建最小占位，lint 才能真正对 ./... 运行。
+      - name: Create web/dist placeholder (embedded assets need it to typecheck)
+        run: |
+          mkdir -p web/dist
+          touch web/dist/index.html
+      # v2.16.0 与 go.mod（go 1.26.12）配套；升级版本时同步本文件与 .golangci.yml 注释。
+      # 手工安装以校验官方 checksums.txt 的 sha256（golangci-lint-action 不做校验）。
+      - name: Install golangci-lint v2.16.0 (checksum verified)
+        run: |
+          VERSION=2.16.0
+          WANT_SHA=9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758
+          curl -sSLo /tmp/golangci-lint.tar.gz \
+            "https://github.com/golangci/golangci-lint/releases/download/v${VERSION}/golangci-lint-${VERSION}-linux-amd64.tar.gz"
+          echo "${WANT_SHA}  /tmp/golangci-lint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/golangci-lint.tar.gz -C /tmp
+          sudo install "/tmp/golangci-lint-${VERSION}-linux-amd64/golangci-lint" /usr/local/bin/golangci-lint
+          golangci-lint version
+      - name: Run naming lint on PR-added lines
+        run: golangci-lint run --new-from-rev="${{ steps.baseline.outputs.rev }}" ./...
