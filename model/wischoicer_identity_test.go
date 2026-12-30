@@ -1436,34 +1436,88 @@ func TestManagedIdentityMigrationRevokeFailureDoesNotBlock(t *testing.T) {
 }
 
 // TestManagedIdentityMigrationTokenCacheFailureReturnsPending 钉住企业分支的
-// 令牌缓存失效与用户认证缓存发布各自独立尝试：发布成功但令牌缓存失效未确认
-// 时仍汇总为 ErrMigrationCachePending（503 语义），库内企业终态已提交。
+// 令牌缓存失效按已确认的企业阶段决定、不依赖本次是否执行剥离（RFC v4：发布
+// 或令牌失效未确认返回 503，同操作重放只重验并补缓存）。令牌缓存失效持续
+// 失败时，首次转换与之后的每次同操作重放都再尝试并返回
+// ErrMigrationCachePending（503 语义）；恢复后才成功返回（200）且
+// isChanged=false。重放不重复剥离、不重复升版、不撤销变组后新登录的会话。
 func TestManagedIdentityMigrationTokenCacheFailureReturnsPending(t *testing.T) {
 	const cloud = "bbb1234567890ddd"
+	const operation = "01800000-0000-7000-8000-000000000052"
 	_, user := provisionMigrationFixture(t, cloud, "mig-tokenfail")
 	var identity WischoicerIdentity
 	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	var systemKey Token
+	require.NoError(t, DB.First(&systemKey, identity.TokenID).Error)
 
-	_, hook := forceRedisCommandFailure(t, "token:")
+	server, hook := forceRedisCommandFailure(t, "token:")
 
+	// 首次企业转换：剥离与企业终态已提交，令牌缓存失效未确认 → 503 语义。
 	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
-		"01800000-0000-7000-8000-000000000052", TransitionPhaseEnterprise, ManagedGroup)
+		operation, TransitionPhaseEnterprise, ManagedGroup)
 	require.ErrorIs(t, err, ErrMigrationCachePending)
 	require.ErrorContains(t, err, "invalidate user tokens cache", "未确认项带出底层原因")
 	require.Positive(t, hook.attempts.Load(), "令牌缓存失效确被尝试")
 	require.True(t, result.IsChanged)
 	require.True(t, result.EnterpriseDetach)
+	require.Equal(t, TransitionPhaseEnterprise, result.Phase)
 	require.Equal(t, ManagedGroup, result.IdentityGroup)
 	require.Greater(t, result.AuthVersion, user.AuthVersion)
 
-	var afterUser User
-	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
-	require.Equal(t, ManagedGroup, afterUser.Group, "503 时库内企业终态已提交")
-	require.Equal(t, "ent_"+cloud, afterUser.Username, "剥离改名已随事务提交")
-	var record WischoicerIdentityTransition
-	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&record).Error)
-	require.Equal(t, TransitionPhaseEnterprise, record.Phase)
-	require.Equal(t, result.AuthVersion, record.AuthVersion)
+	var committed User
+	require.NoError(t, DB.First(&committed, identity.UserID).Error)
+	require.Equal(t, ManagedGroup, committed.Group, "503 时库内企业终态已提交")
+	require.Equal(t, "ent_"+cloud, committed.Username, "剥离改名已随事务提交")
+	var committedRecord WischoicerIdentityTransition
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&committedRecord).Error)
+	require.Equal(t, TransitionPhaseEnterprise, committedRecord.Phase)
+	require.Equal(t, result.AuthVersion, committedRecord.AuthVersion)
+
+	// 变组后新登录的会话：之后的重放不得撤它。
+	newSession := newTestUserSession("mig-token-fail-new", identity.UserID, time.Now().Unix())
+	newSession.UserAuthVersion = committed.AuthVersion
+	require.NoError(t, DB.Create(newSession).Error)
+
+	// 持续故障：每次同操作重放都再尝试令牌缓存失效并返回 503；零业务写。
+	for round := 1; round <= 2; round++ {
+		before := hook.attempts.Load()
+		replay, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+			operation, TransitionPhaseEnterprise, ManagedGroup)
+		require.ErrorIs(t, err, ErrMigrationCachePending, "第 %d 次重放：令牌缓存失效未确认必须仍为 503 语义", round)
+		require.Greater(t, hook.attempts.Load(), before, "第 %d 次重放：令牌缓存失效被再次尝试", round)
+		require.False(t, replay.EnterpriseDetach, "重放不重复剥离")
+		require.False(t, replay.IsChanged)
+		var after User
+		require.NoError(t, DB.First(&after, identity.UserID).Error)
+		require.Equal(t, committed.AuthVersion, after.AuthVersion, "重放不重复升版")
+		require.Equal(t, committed.Username, after.Username, "重放不重复剥离")
+		var afterRecord WischoicerIdentityTransition
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&afterRecord).Error)
+		require.Equal(t, committedRecord.OperationID, afterRecord.OperationID)
+		require.Equal(t, committedRecord.AuthVersion, afterRecord.AuthVersion)
+		require.Equal(t, committedRecord.UpdatedAt, afterRecord.UpdatedAt, "阶段行不被重写")
+		var storedNew UserSession
+		require.NoError(t, DB.Where("sid = ?", newSession.SID).First(&storedNew).Error)
+		require.Equal(t, UserSessionStatusActive, storedNew.Status, "重放不撤销变组后新登录的会话")
+	}
+
+	// 链路恢复：同操作重放补做令牌缓存失效后才成功返回（200），isChanged=false。
+	hook.enabled.Store(false)
+	recovered, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		operation, TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err, "恢复后才返回成功")
+	require.False(t, recovered.IsChanged)
+	require.False(t, recovered.EnterpriseDetach)
+	require.Equal(t, TransitionPhaseEnterprise, recovered.Phase)
+	require.Equal(t, result.AuthVersion, recovered.AuthVersion)
+	require.True(t, server.Exists(getTokenCacheFenceKey(systemKey.Key)), "恢复后的重放补做了令牌缓存失效")
+	var final User
+	require.NoError(t, DB.First(&final, identity.UserID).Error)
+	require.Equal(t, committed.AuthVersion, final.AuthVersion, "恢复后的重放不升版")
+	require.Equal(t, committed.Username, final.Username)
+	var storedNew UserSession
+	require.NoError(t, DB.Where("sid = ?", newSession.SID).First(&storedNew).Error)
+	require.Equal(t, UserSessionStatusActive, storedNew.Status, "恢复后的重放同样不撤新会话")
 }
 
 func TestManagedIdentityMigrationEnterpriseRollsBackCleanly(t *testing.T) {

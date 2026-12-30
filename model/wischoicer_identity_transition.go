@@ -75,8 +75,11 @@ func (e *PinnedTokenGroupError) Error() string {
 }
 
 // ManagedIdentityMigrationResult 是 PUT / GET 的回显数据；ID 保持字符串域与
-// 请求一致。IdentityGroup 是 wischoicer_identities.user_group 的实际落库值
-// （区别于 TargetGroup 这个操作目标：GET 在两表被外部改动后仍回实际分组）。
+// 请求一致。Phase 是阶段行的已确认阶段；IdentityGroup 是
+// wischoicer_identities.user_group 的实际落库值（区别于 TargetGroup 这个操作
+// 目标：GET 在两表被外部改动后仍回实际分组）。EnterpriseDetach 只说明本次
+// 调用是否实际执行了企业剥离（重放确认为 false）——提交后是否失效令牌缓存
+// 按 Phase 判定，不看它。
 type ManagedIdentityMigrationResult struct {
 	CloudID          string
 	UserID           int
@@ -230,6 +233,8 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 				if !twoTableGroupsConsistent(user, &owner, record.TargetGroup) {
 					return ErrIdentityConflict
 				}
+				// 回显与提交后动作都以阶段行的已确认阶段为准。
+				result.Phase = record.Phase
 				result.AuthVersion = record.AuthVersion
 				result.IsChanged = false
 				result.IdentityGroup = owner.UserGroup
@@ -368,18 +373,20 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 		return nil, err
 	}
 
-	// 提交后处理（RFC v3 PR-B 保留条款）：三个提交后动作各自独立尝试，互不
-	// 短路——清托管组缓存、发布用户认证缓存（企业分支再加令牌缓存失效）、
-	// 变组时撤会话。缓存链路的未确认项汇总后返回 503 语义（库内已变，调用方
-	// 不得落本地，同操作重放补发布且不重复升版）；撤会话独立于缓存链路，发布
-	// 报错也不跳过，其自身失败只记 Warn 告警、不影响成败判定（重放不重撤，
-	// 以免踢掉变组后新登录的会话）。
+	// 提交后处理（RFC v3 PR-B 保留条款、RFC v4 P1-2）：提交后动作各自独立尝试、
+	// 互不短路——清托管组缓存；发布用户认证缓存；已确认处于企业终态时失效用户
+	// 令牌缓存；变组时撤会话。缓存链路的未确认项汇总后返回 503 语义（库内已
+	// 变，调用方不得落本地，同操作重放补缓存且不重复升版）；撤会话独立于缓存
+	// 链路，发布报错也不跳过，其自身失败只记 Warn 告警、不影响成败判定（重放
+	// 不重撤，以免踢掉变组后新登录的会话）。
 	invalidateManagedGroupsCache()
 	var unconfirmed error
 	if err := PublishUserAuthCache(userID); err != nil {
 		unconfirmed = errors.Join(unconfirmed, fmt.Errorf("publish user auth cache: %w", err))
 	}
-	if result.EnterpriseDetach {
+	if result.Phase == TransitionPhaseEnterprise {
+		// 按已确认的企业阶段决定，不依赖本次是否执行剥离：企业同操作重放
+		// 不重做剥离，但令牌缓存失效未确认时同样要补做并返回 503。
 		if err := InvalidateUserTokensCache(userID); err != nil {
 			unconfirmed = errors.Join(unconfirmed, fmt.Errorf("invalidate user tokens cache: %w", err))
 		}

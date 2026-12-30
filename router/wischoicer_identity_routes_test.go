@@ -3,7 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -517,7 +517,7 @@ func TestManagedIdentityMigrationCachePendingRoute503(t *testing.T) {
 
 	// 事务内 auth_version 栅栏由 miniredis 真实执行，仅用户认证缓存发布被
 	// 强制失败：库内已提交、缓存发布未确认。
-	hook := forceMigrationPublishFailure(t)
+	hook := forceMigrationCacheFailure(t, "user:")
 
 	doPut := func() *httptest.ResponseRecorder {
 		payload, err := json.Marshal(map[string]any{
@@ -565,49 +565,136 @@ func TestManagedIdentityMigrationCachePendingRoute503(t *testing.T) {
 	assert.Equal(t, "default", recovered.IdentityGroup)
 }
 
-// migrationPublishFailureHook 让「任一字符串参数以 user: 开头」的 Redis 命令
-// 直接失败并短路，其余命令照常执行——只命中 writeUserCache 的用户认证缓存
-// 发布（Eval 首键 user:<id>）；事务内的 auth_version 栅栏键以 auth: 开头，
-// 不受影响。与 model 包同口径（跨测试包无法共享）。
-type migrationPublishFailureHook struct {
-	enabled  atomic.Bool
-	attempts atomic.Int32
+// TestManagedIdentityMigrationEnterpriseReplayRetriesTokenCacheRoute 钉住二审
+// P1 的路由层形态：企业操作重放不重做剥离，但令牌缓存失效按已确认的企业阶段
+// 补做。令牌缓存失效持续失败时，首次转换与之后的每次重放都是 503
+// SERVICE_UNAVAILABLE（不得报成功让调用方放行本地转池），恢复后才 200 且
+// isChanged=false；期间不重复剥离、不升版。
+func TestManagedIdentityMigrationEnterpriseReplayRetriesTokenCacheRoute(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	// 企业剥离会清 user_access_tokens / OAuth 绑定 / 外部身份 / Passkey /
+	// 2FA / 认证流，表缺一张都会让整笔回滚成 503。
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.User{}, &model.Token{}, &model.WischoicerIdentity{},
+		&model.WischoicerIdentityTransition{}, &model.UserSession{}, &model.UserAccessToken{},
+		&model.UserOAuthBinding{}, &model.ExternalIdentityClaim{}, &model.PasskeyCredential{},
+		&model.TwoFABackupCode{}, &model.TwoFA{}, &model.AuthFlow{},
+	))
+	gin.SetMode(gin.TestMode)
+
+	const secret = "0FMcMSJoOI4ldxm6807WuFQ0HhXBXwrwPNEb7A30qEI6iY8G"
+	t.Setenv("WISCHOICER_IDENTITY_TOKEN", secret)
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	identity, err := model.ProvisionWischoicer("ccc1234567890ddd", "mig-tokencache", "mig-tokencache-password", model.ManagedGroup, false)
+	require.NoError(t, err)
+	path := "/internal/wischoicer/managed-identities/ccc1234567890ddd/migration"
+
+	// 仅令牌缓存失效失败；事务内栅栏与用户认证缓存发布由 miniredis 真实执行。
+	hook := forceMigrationCacheFailure(t, "token:")
+	doPut := func() *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]any{
+			"operationId": "01800000-0000-7000-8000-0000000000e1",
+			"userId":      strconv.Itoa(identity.UserId),
+			"tokenId":     strconv.Itoa(identity.Id),
+			"phase":       "ENTERPRISE",
+			"userGroup":   model.ManagedGroup,
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(string(payload)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Wischoicer-Identity-Token", secret)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+	expectPending := func(round string) {
+		before := hook.attempts.Load()
+		rec := doPut()
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s: %s", round, rec.Body.String())
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+		assert.Equal(t, "SERVICE_UNAVAILABLE", body["code"], round)
+		assert.Greater(t, hook.attempts.Load(), before, "%s: 令牌缓存失效被再次尝试", round)
+	}
+
+	expectPending("首次企业转换")
+	var committed model.User
+	require.NoError(t, model.DB.First(&committed, identity.UserId).Error)
+	require.Equal(t, "ent_ccc1234567890ddd", committed.Username, "首次转换的剥离已提交")
+	for round := 1; round <= 2; round++ {
+		expectPending(fmt.Sprintf("第 %d 次重放", round))
+		var after model.User
+		require.NoError(t, model.DB.First(&after, identity.UserId).Error)
+		assert.Equal(t, committed.AuthVersion, after.AuthVersion, "重放不重复升版")
+		assert.Equal(t, committed.Username, after.Username, "重放不重复剥离")
+	}
+
+	// 链路恢复：同操作重放补做令牌缓存失效后才 200，isChanged=false。
+	hook.enabled.Store(false)
+	rec := doPut()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var recovered struct {
+		Phase         string `json:"phase"`
+		IsChanged     bool   `json:"isChanged"`
+		IdentityGroup string `json:"identityGroup"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &recovered))
+	assert.Equal(t, "ENTERPRISE", recovered.Phase)
+	assert.False(t, recovered.IsChanged)
+	assert.Equal(t, model.ManagedGroup, recovered.IdentityGroup)
+	var after model.User
+	require.NoError(t, model.DB.First(&after, identity.UserId).Error)
+	assert.Equal(t, committed.AuthVersion, after.AuthVersion, "恢复后的重放不升版")
 }
 
-func (hook *migrationPublishFailureHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+// migrationCacheFailureHook 让「任一字符串参数以 keyPrefix 开头」的 Redis 命令
+// 直接失败并短路，其余命令照常执行："user:" 只命中 writeUserCache 的用户认证
+// 缓存发布（Eval 首键 user:<id>），"token:" 只命中令牌缓存失效；事务内的
+// auth_version 栅栏键以 auth: 开头，不受影响。与 model 包同口径（跨测试包
+// 无法共享）。
+type migrationCacheFailureHook struct {
+	keyPrefix string
+	enabled   atomic.Bool
+	attempts  atomic.Int32
+}
+
+func (hook *migrationCacheFailureHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
 	if !hook.enabled.Load() {
 		return ctx, nil
 	}
 	for _, arg := range cmd.Args() {
-		if value, ok := arg.(string); ok && strings.HasPrefix(value, "user:") {
+		if value, ok := arg.(string); ok && strings.HasPrefix(value, hook.keyPrefix) {
 			hook.attempts.Add(1)
-			return ctx, errors.New("test: forced user cache publish failure")
+			return ctx, fmt.Errorf("test: forced redis failure for %q keys", hook.keyPrefix)
 		}
 	}
 	return ctx, nil
 }
 
-func (*migrationPublishFailureHook) AfterProcess(context.Context, redis.Cmder) error {
+func (*migrationCacheFailureHook) AfterProcess(context.Context, redis.Cmder) error {
 	return nil
 }
 
-func (*migrationPublishFailureHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+func (*migrationCacheFailureHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
 	return ctx, nil
 }
 
-func (*migrationPublishFailureHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
+func (*migrationCacheFailureHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
 	return nil
 }
 
-// forceMigrationPublishFailure 用 miniredis 承接 Redis 命令（事务内栅栏等
-// 真实执行），再挂 migrationPublishFailureHook 强制「库内已提交、缓存发布
-// 未确认」形态；enabled 置 false 即模拟链路恢复。
-func forceMigrationPublishFailure(t *testing.T) *migrationPublishFailureHook {
+// forceMigrationCacheFailure 用 miniredis 承接 Redis 命令（事务内栅栏等
+// 真实执行），再挂 migrationCacheFailureHook 让命中 keyPrefix 的命令失败，
+// 强制「库内已提交、某条缓存链路未确认」形态；enabled 置 false 即模拟链路恢复。
+func forceMigrationCacheFailure(t *testing.T, keyPrefix string) *migrationCacheFailureHook {
 	t.Helper()
 	server := miniredis.RunT(t)
 	previousEnabled, previousRDB := common.RedisEnabled, common.RDB
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	hook := &migrationPublishFailureHook{}
+	hook := &migrationCacheFailureHook{keyPrefix: keyPrefix}
 	hook.enabled.Store(true)
 	client.AddHook(hook)
 	t.Cleanup(func() {
