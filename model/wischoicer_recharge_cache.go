@@ -73,7 +73,7 @@ func startTwoPhaseCacheInvalidation(userID int, orderNo string) {
 		result := DB.Model(&WischoicerRechargeCredit{}).
 			Where("order_no = ? AND cache_status = ?", orderNo, WischoicerCacheStatusVerifyPending).
 			Updates(map[string]interface{}{
-				"cache_status":        WischoicerCacheStatusSuccess,
+				"cache_status":       WischoicerCacheStatusSuccess,
 				"cache_next_retry_at": now,
 			})
 		if result.Error != nil {

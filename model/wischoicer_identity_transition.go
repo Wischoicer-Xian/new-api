@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -51,15 +52,16 @@ var (
 	// ErrStalePersonalTransition 表示主体已确认企业终态后收到个人请求，
 	// 包括曾成功旧操作的重放（RFC v4：无条件 409）。
 	ErrStalePersonalTransition = errors.New("stale personal transition")
-	// ErrMigrationCachePending 表示数据库事务已提交，但提交后缓存发布未确认：
-	// 调用方按 503 处理且不得落本地；同操作重放只重验并补发布，不重复升版。
+	// ErrMigrationCachePending 表示数据库事务已提交，但提交后的缓存动作（用户
+	// 认证缓存发布 / 令牌缓存失效）有未确认项，错误链带出各项原因：调用方按
+	// 503 处理且不得落本地；同操作重放只重验并补缓存，不重复升版。
 	ErrMigrationCachePending = errors.New("migration committed but cache publish not confirmed")
 )
 
 // PinnedTokenDetail 是 409 PINNED_TOKEN_GROUP 的 details[] 条目：只列 token id
-// 与分组，绝不含 Key（RFC v2 §2）。
+// （字符串域，与端点其余 ID 同域）与分组，绝不含 Key（RFC v2 §2）。
 type PinnedTokenDetail struct {
-	TokenID   int    `json:"tokenId"`
+	TokenID   string `json:"tokenId"`
 	UserGroup string `json:"userGroup"`
 }
 
@@ -72,7 +74,9 @@ func (e *PinnedTokenGroupError) Error() string {
 	return fmt.Sprintf("pinned token group: %d token(s)", len(e.Details))
 }
 
-// ManagedIdentityMigrationResult 是 PUT 的回显数据；ID 保持字符串域与请求一致。
+// ManagedIdentityMigrationResult 是 PUT / GET 的回显数据；ID 保持字符串域与
+// 请求一致。IdentityGroup 是 wischoicer_identities.user_group 的实际落库值
+// （区别于 TargetGroup 这个操作目标：GET 在两表被外部改动后仍回实际分组）。
 type ManagedIdentityMigrationResult struct {
 	CloudID          string
 	UserID           int
@@ -80,6 +84,7 @@ type ManagedIdentityMigrationResult struct {
 	Phase            string
 	OperationID      string
 	TargetGroup      string
+	IdentityGroup    string
 	PreviousGroup    string
 	AuthVersion      int64
 	IsChanged        bool
@@ -122,7 +127,7 @@ func pinnedTokensOnGroup(tx *gorm.DB, userID int, group string, now int64) ([]Pi
 	}
 	details := make([]PinnedTokenDetail, 0, len(tokens))
 	for _, token := range tokens {
-		details = append(details, PinnedTokenDetail{TokenID: token.Id, UserGroup: token.Group})
+		details = append(details, PinnedTokenDetail{TokenID: strconv.Itoa(token.Id), UserGroup: token.Group})
 	}
 	return details, nil
 }
@@ -227,6 +232,7 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 				}
 				result.AuthVersion = record.AuthVersion
 				result.IsChanged = false
+				result.IdentityGroup = owner.UserGroup
 				return nil
 			}
 		}
@@ -242,6 +248,7 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 					return &PinnedTokenGroupError{Details: pins}
 				}
 			}
+			identityGroup := owner.UserGroup
 			if user.Group != target {
 				if err := tx.Model(&User{}).
 					Where("id = ? AND role = ? AND status = ?", userID, common.RoleCommonUser, common.UserStatusEnabled).
@@ -255,6 +262,7 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 					Update("user_group", target).Error; err != nil {
 					return err
 				}
+				identityGroup = target
 			}
 			var version int64
 			if user.Group != target || owner.UserGroup != target {
@@ -283,17 +291,18 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 			}
 			result.AuthVersion = version
 			result.IsChanged = user.Group != target
+			result.IdentityGroup = identityGroup
 			return nil
 		}
 
 		// 首次企业转换（或 PERSONAL 阶段原子推进）：同一事务完成剥离、两表
 		// 企业组、一次升版与企业终态；任一步失败整体回滚。剥离步骤不升版
 		//（bumpAuthVersion=false），整个企业转换只随置组升一次版。
-		touched, err := detachEnterprisePersonalCredentialsWithTx(tx, cloudID, userID, tokenID, false)
-		if err != nil {
+		if _, err := detachEnterprisePersonalCredentialsWithTx(tx, cloudID, userID, tokenID, false); err != nil {
 			return err
 		}
 		result.EnterpriseDetach = true
+		identityGroup := owner.UserGroup
 		if user.Group != target || owner.UserGroup != target {
 			if err := tx.Model(&User{}).
 				Where("id = ? AND role = ? AND status = ?", userID, common.RoleCommonUser, common.UserStatusEnabled).
@@ -305,6 +314,7 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 				Update("user_group", target).Error; err != nil {
 				return err
 			}
+			identityGroup = target
 		}
 		version, err := IncrementUserAuthVersionWithTx(tx, userID)
 		if err != nil {
@@ -345,9 +355,12 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 			}
 		}
 		result.AuthVersion = version
-		// 企业终态下的 isChanged 按两表任一实际写入计（含首次剥离的凭据清理）。
-		result.IsChanged = user.Group != target || owner.UserGroup != target || len(touched) > 0
+		// 企业终态转换（非重放）一律视为变更：剥离（改名、停普通 Key、删 PAT、
+		// 清绑定与会话）即使两表早已是企业组、无自建 Key 也实际执行了，且升版
+		// 已发生，调用方必须按变更处理。
+		result.IsChanged = true
 		result.PreviousGroup = user.Group
+		result.IdentityGroup = identityGroup
 		return nil
 	})
 	if err != nil {
@@ -355,28 +368,33 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 		return nil, err
 	}
 
-	// 提交后处理（RFC v3 PR-B）：无论是否变组都清托管组缓存并发布用户认证缓存；
-	// 发布未确认返回 503（库内已变，调用方不得落本地），同操作重放补发布。
+	// 提交后处理（RFC v3 PR-B 保留条款）：三个提交后动作各自独立尝试，互不
+	// 短路——清托管组缓存、发布用户认证缓存（企业分支再加令牌缓存失效）、
+	// 变组时撤会话。缓存链路的未确认项汇总后返回 503 语义（库内已变，调用方
+	// 不得落本地，同操作重放补发布且不重复升版）；撤会话独立于缓存链路，发布
+	// 报错也不跳过，其自身失败只记 Warn 告警、不影响成败判定（重放不重撤，
+	// 以免踢掉变组后新登录的会话）。
 	invalidateManagedGroupsCache()
+	var unconfirmed error
 	if err := PublishUserAuthCache(userID); err != nil {
-		return result, ErrMigrationCachePending
+		unconfirmed = errors.Join(unconfirmed, fmt.Errorf("publish user auth cache: %w", err))
 	}
 	if result.EnterpriseDetach {
-		// 企业分支还须失效用户令牌缓存，未确认同样 503。
 		if err := InvalidateUserTokensCache(userID); err != nil {
-			return result, ErrMigrationCachePending
+			unconfirmed = errors.Join(unconfirmed, fmt.Errorf("invalidate user tokens cache: %w", err))
 		}
 	}
 	if result.IsChanged {
-		// 变组时独立尝试撤会话：缓存发布报错也不跳过；失败记 Warn 并告警，
-		// 发布成功仍回 200。重放不全撤，以免踢掉变组后新登录的会话。
 		if _, err := RevokeAllUserSessions(userID, "wischoicer_managed_group_changed"); err != nil {
-			common.SysError(common.LogText("wischoicer identity migration: revoke sessions failed "+
+			common.SysWarn(common.LogText("wischoicer identity migration: revoke sessions failed "+
 				"(alarm): cloud_id=%s user_id=%d err=%s", cloudID, userID, err.Error()))
 		}
 		common.SysLog(common.LogText("wischoicer identity migration: group changed cloud_id=%s "+
 			"user_id=%d from=%s to=%s operation_id=%s phase=%s", cloudID, userID,
 			result.PreviousGroup, result.TargetGroup, operationID, phase))
+	}
+	if unconfirmed != nil {
+		return result, fmt.Errorf("%w: %w", ErrMigrationCachePending, unconfirmed)
 	}
 	return result, nil
 }
@@ -412,6 +430,7 @@ func GetManagedIdentityMigration(cloudID string, userID, tokenID int) (*ManagedI
 		TokenID:       tokenID,
 		PreviousGroup: user.Group,
 		TargetGroup:   owner.UserGroup,
+		IdentityGroup: owner.UserGroup,
 	}
 	var record WischoicerIdentityTransition
 	readErr := DB.Where("cloud_id = ?", cloudID).First(&record).Error
@@ -426,6 +445,8 @@ func GetManagedIdentityMigration(cloudID string, userID, tokenID int) (*ManagedI
 		}
 		result.Phase = record.Phase
 		result.OperationID = record.OperationID
+		// TargetGroup 是操作目标（最近一次批准的目标组）；IdentityGroup 保持
+		// 身份表实际落库值——两表被外部改动后 GET 仍回真实分组。
 		result.TargetGroup = record.TargetGroup
 		result.AuthVersion = record.AuthVersion
 	}

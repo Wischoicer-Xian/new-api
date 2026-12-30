@@ -32,6 +32,7 @@ type migrationIdentityResponse struct {
 	Phase         string `json:"phase"`
 	OperationID   string `json:"operationId"`
 	TargetGroup   string `json:"targetGroup"`
+	IdentityGroup string `json:"identityGroup"`
 	PreviousGroup string `json:"previousGroup"`
 	AuthVersion   int64  `json:"authVersion"`
 	IsChanged     bool   `json:"isChanged"`
@@ -65,6 +66,7 @@ func migrationResultResponse(c *gin.Context, result *model.ManagedIdentityMigrat
 		Phase:         result.Phase,
 		OperationID:   result.OperationID,
 		TargetGroup:   result.TargetGroup,
+		IdentityGroup: result.IdentityGroup,
 		PreviousGroup: result.PreviousGroup,
 		AuthVersion:   result.AuthVersion,
 		IsChanged:     result.IsChanged,
@@ -94,8 +96,9 @@ func migrationModelErrorResponse(c *gin.Context, err error) {
 		migrationErrorResponse(c, http.StatusConflict, "IDENTITY_CONFLICT",
 			"identity state conflicts with the requested transition", nil)
 	case errors.Is(err, model.ErrMigrationCachePending):
-		common.SysError(common.LogText("wischoicer identity migration: post-commit cache publish "+
-			"unconfirmed (caller must retry same operation): cloud_id=%s", c.Param("cloudId")))
+		common.SysError(common.LogText("wischoicer identity migration: post-commit cache actions "+
+			"unconfirmed (caller must replay same operation): cloud_id=%s err=%s",
+			c.Param("cloudId"), err.Error()))
 		migrationErrorResponse(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE",
 			"transition committed but cache publish unconfirmed; replay the same operation", nil)
 	default:

@@ -1,16 +1,21 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -314,13 +319,14 @@ func TestManagedIdentityMigrationRoutes(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 	var putResult struct {
-		Protocol    string `json:"protocol"`
-		CloudID     string `json:"cloudId"`
-		UserID      string `json:"userId"`
-		TokenID     string `json:"tokenId"`
-		Phase       string `json:"phase"`
-		OperationID string `json:"operationId"`
-		IsChanged   bool   `json:"isChanged"`
+		Protocol      string `json:"protocol"`
+		CloudID       string `json:"cloudId"`
+		UserID        string `json:"userId"`
+		TokenID       string `json:"tokenId"`
+		Phase         string `json:"phase"`
+		OperationID   string `json:"operationId"`
+		IdentityGroup string `json:"identityGroup"`
+		IsChanged     bool   `json:"isChanged"`
 	}
 	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &putResult))
 	assert.Equal(t, "T10_ATOMIC_V4", putResult.Protocol)
@@ -328,6 +334,7 @@ func TestManagedIdentityMigrationRoutes(t *testing.T) {
 	assert.Equal(t, strconv.Itoa(identity.UserId), putResult.UserID, "响应 ID 与请求同域（字符串）")
 	assert.Equal(t, strconv.Itoa(identity.Id), putResult.TokenID)
 	assert.Equal(t, "PERSONAL", putResult.Phase)
+	assert.Equal(t, "default", putResult.IdentityGroup, "identityGroup 回身份表实际落库分组")
 	assert.True(t, putResult.IsChanged)
 
 	// GET：同路径只读对账，回显阶段与实际两表分组。
@@ -338,14 +345,18 @@ func TestManagedIdentityMigrationRoutes(t *testing.T) {
 	engine.ServeHTTP(getRec, getReq)
 	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
 	var getResult struct {
-		Protocol    string `json:"protocol"`
-		Phase       string `json:"phase"`
-		OperationID string `json:"operationId"`
+		Protocol      string `json:"protocol"`
+		Phase         string `json:"phase"`
+		OperationID   string `json:"operationId"`
+		TargetGroup   string `json:"targetGroup"`
+		IdentityGroup string `json:"identityGroup"`
 	}
 	require.NoError(t, common.Unmarshal(getRec.Body.Bytes(), &getResult))
 	assert.Equal(t, "T10_ATOMIC_V4", getResult.Protocol)
 	assert.Equal(t, "PERSONAL", getResult.Phase)
 	assert.Equal(t, "01800000-0000-7000-8000-000000000001", getResult.OperationID)
+	assert.Equal(t, "default", getResult.TargetGroup)
+	assert.Equal(t, "default", getResult.IdentityGroup, "GET 回身份表实际分组")
 
 	// 404：三元组不符（未知 tokenId），错误体平铺。
 	notFoundReq := httptest.NewRequest(http.MethodGet,
@@ -417,14 +428,14 @@ func TestManagedIdentityMigrationRouteContract(t *testing.T) {
 	var pinnedBody struct {
 		Code    string `json:"code"`
 		Details []struct {
-			TokenID   int    `json:"tokenId"`
+			TokenID   string `json:"tokenId"`
 			UserGroup string `json:"userGroup"`
 		} `json:"details"`
 	}
 	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &pinnedBody))
 	assert.Equal(t, "PINNED_TOKEN_GROUP", pinnedBody.Code)
 	require.Len(t, pinnedBody.Details, 1)
-	assert.Equal(t, pinned.Id, pinnedBody.Details[0].TokenID)
+	assert.Equal(t, strconv.Itoa(pinned.Id), pinnedBody.Details[0].TokenID, "details tokenId 与端点其余 ID 同域（字符串）")
 	assert.Equal(t, model.ManagedGroup, pinnedBody.Details[0].UserGroup)
 
 	// 解除钉住后同操作成功；重放 isChanged=false。
@@ -462,4 +473,147 @@ func TestManagedIdentityMigrationRouteContract(t *testing.T) {
 		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &staleBody))
 		assert.Equal(t, "STALE_PERSONAL_TRANSITION", staleBody.Code)
 	}
+
+	// GET 的 identityGroup 回身份表实际落库值：两表被外部改动后 targetGroup
+	// 仍是操作目标（知言云策），identityGroup 回真实分组。
+	require.NoError(t, model.DB.Model(&model.WischoicerIdentity{}).
+		Where("cloud_id = ?", "bbb1234567890ccc").Update("user_group", "vip").Error)
+	driftReq := httptest.NewRequest(http.MethodGet,
+		path+"?userId="+strconv.Itoa(identity.UserId)+"&tokenId="+strconv.Itoa(identity.Id), nil)
+	driftReq.Header.Set("X-Wischoicer-Identity-Token", secret)
+	driftRec := httptest.NewRecorder()
+	engine.ServeHTTP(driftRec, driftReq)
+	require.Equal(t, http.StatusOK, driftRec.Code, driftRec.Body.String())
+	var driftResult struct {
+		TargetGroup   string `json:"targetGroup"`
+		IdentityGroup string `json:"identityGroup"`
+	}
+	require.NoError(t, common.Unmarshal(driftRec.Body.Bytes(), &driftResult))
+	assert.Equal(t, model.ManagedGroup, driftResult.TargetGroup, "targetGroup 是操作目标")
+	assert.Equal(t, "vip", driftResult.IdentityGroup, "identityGroup 是身份表实际分组")
+}
+
+// TestManagedIdentityMigrationCachePendingRoute503 钉住提交后缓存发布未确认
+// 的路由层形态（RFC v3 PR-B 保留条款，与模型层
+// TestManagedIdentityMigrationPublishFailureStillRevokesSessions 对偶）：
+// 库内已变、发布未确认 → 503 SERVICE_UNAVAILABLE 平铺 JSON（no-store）；
+// 同操作重放补发布（保持失败 → 仍 503）；链路恢复后重放幂等收敛 200。
+func TestManagedIdentityMigrationCachePendingRoute503(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.User{}, &model.Token{}, &model.WischoicerIdentity{},
+		&model.WischoicerIdentityTransition{}, &model.UserSession{},
+	))
+	gin.SetMode(gin.TestMode)
+
+	const secret = "Mh7A4Ms3J4tg9NM48UGpJhcr1iFwd9GLCuluJMqycL6Eq8sY"
+	t.Setenv("WISCHOICER_IDENTITY_TOKEN", secret)
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	identity, err := model.ProvisionWischoicer("ccc1234567890bbb", "migration-cache503", "migration-cache503-password", model.ManagedGroup, false)
+	require.NoError(t, err)
+	path := "/internal/wischoicer/managed-identities/ccc1234567890bbb/migration"
+
+	// 事务内 auth_version 栅栏由 miniredis 真实执行，仅用户认证缓存发布被
+	// 强制失败：库内已提交、缓存发布未确认。
+	hook := forceMigrationPublishFailure(t)
+
+	doPut := func() *httptest.ResponseRecorder {
+		payload, err := json.Marshal(map[string]any{
+			"operationId": "01800000-0000-7000-8000-0000000000d1",
+			"userId":      strconv.Itoa(identity.UserId),
+			"tokenId":     strconv.Itoa(identity.Id),
+			"phase":       "PERSONAL",
+			"userGroup":   "default",
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(string(payload)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Wischoicer-Identity-Token", secret)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, round := range []string{"first put", "replay republish"} {
+		t.Run(round, func(t *testing.T) {
+			rec := doPut()
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+			var body map[string]any
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Equal(t, "SERVICE_UNAVAILABLE", body["code"])
+			assert.NotContains(t, body, "success", "平铺错误体不得带 success 信封")
+		})
+	}
+	assert.EqualValues(t, 2, hook.attempts.Load(), "重放补发布：发布被再次尝试")
+
+	// 503 时库内已提交（分组已变）；链路恢复后同操作重放补发布成功 → 200 幂等确认。
+	var stored model.User
+	require.NoError(t, model.DB.First(&stored, identity.UserId).Error)
+	assert.Equal(t, "default", stored.Group, "503 时库内已变")
+	hook.enabled.Store(false)
+	rec := doPut()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var recovered struct {
+		IsChanged     bool   `json:"isChanged"`
+		IdentityGroup string `json:"identityGroup"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &recovered))
+	assert.False(t, recovered.IsChanged)
+	assert.Equal(t, "default", recovered.IdentityGroup)
+}
+
+// migrationPublishFailureHook 让「任一字符串参数以 user: 开头」的 Redis 命令
+// 直接失败并短路，其余命令照常执行——只命中 writeUserCache 的用户认证缓存
+// 发布（Eval 首键 user:<id>）；事务内的 auth_version 栅栏键以 auth: 开头，
+// 不受影响。与 model 包同口径（跨测试包无法共享）。
+type migrationPublishFailureHook struct {
+	enabled  atomic.Bool
+	attempts atomic.Int32
+}
+
+func (hook *migrationPublishFailureHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	if !hook.enabled.Load() {
+		return ctx, nil
+	}
+	for _, arg := range cmd.Args() {
+		if value, ok := arg.(string); ok && strings.HasPrefix(value, "user:") {
+			hook.attempts.Add(1)
+			return ctx, errors.New("test: forced user cache publish failure")
+		}
+	}
+	return ctx, nil
+}
+
+func (*migrationPublishFailureHook) AfterProcess(context.Context, redis.Cmder) error {
+	return nil
+}
+
+func (*migrationPublishFailureHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (*migrationPublishFailureHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
+	return nil
+}
+
+// forceMigrationPublishFailure 用 miniredis 承接 Redis 命令（事务内栅栏等
+// 真实执行），再挂 migrationPublishFailureHook 强制「库内已提交、缓存发布
+// 未确认」形态；enabled 置 false 即模拟链路恢复。
+func forceMigrationPublishFailure(t *testing.T) *migrationPublishFailureHook {
+	t.Helper()
+	server := miniredis.RunT(t)
+	previousEnabled, previousRDB := common.RedisEnabled, common.RDB
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	hook := &migrationPublishFailureHook{}
+	hook.enabled.Store(true)
+	client.AddHook(hook)
+	t.Cleanup(func() {
+		_ = client.Close()
+		common.RedisEnabled, common.RDB = previousEnabled, previousRDB
+	})
+	common.RedisEnabled, common.RDB = true, client
+	return hook
 }

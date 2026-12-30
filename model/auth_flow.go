@@ -30,13 +30,13 @@ const (
 	AuthFlowPurposeWischoicerSSOCode  = "wischoicer_sso_code"  // F2: C2 mint 的 one-time login code（callback 消费）
 	AuthFlowIntentLogin               = "login"
 	AuthFlowIntentBind                = "bind"
-	AuthFlowIntentVerify              = "verify"
-	AuthFlowPurposeTwoFASetup         = "2fa_setup"
-	AuthFlowPurposeSecurityProof      = "security_proof"
-	AuthFlowPurposeEmailBinding       = "email_binding"
-	AuthFlowPurposePluginLogin        = "plugin_login"
-	AuthFlowTokenBytes                = 32
-	AuthFlowDefaultCleanupRetention   = 24 * time.Hour
+	AuthFlowIntentVerify             = "verify"
+	AuthFlowPurposeTwoFASetup        = "2fa_setup"
+	AuthFlowPurposeSecurityProof     = "security_proof"
+	AuthFlowPurposeEmailBinding      = "email_binding"
+	AuthFlowPurposePluginLogin       = "plugin_login"
+	AuthFlowTokenBytes               = 32
+	AuthFlowDefaultCleanupRetention  = 24 * time.Hour
 )
 
 var (
