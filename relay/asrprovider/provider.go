@@ -82,7 +82,7 @@ func Dial(ctx context.Context, cfg Config, source, requestID string) (_ asrlive.
 	}
 
 	setup, cancel := context.WithTimeout(ctx, prepareTimeout)
-	l := &lane{done: make(chan struct{}), reader: make(chan struct{}, 1), writer: make(chan struct{}, 1)}
+	l := &lane{requestID: requestID, done: make(chan struct{}), reader: make(chan struct{}, 1), writer: make(chan struct{}, 1)}
 	l.mu.Lock()
 	l.unregister = wsmanager.Register(cfg.ChannelID, wsmanager.KindRealtime, func(string) {
 		l.shutdown(errRevoked)
@@ -154,6 +154,7 @@ func Dial(ctx context.Context, cfg Config, source, requestID string) (_ asrlive.
 		return nil, l.shutdown(errUpstreamProtocol)
 	}
 	sessionID := created.Session.ID
+	l.sessionID = sessionID
 	if err := l.write(setup, clientEvent{Type: "session.update", Session: &sessionUpdate{
 		Modalities: []string{"text"}, AudioFormat: "pcm", SampleRate: sampleRate,
 		TurnDetection: vad{Type: "server_vad"},

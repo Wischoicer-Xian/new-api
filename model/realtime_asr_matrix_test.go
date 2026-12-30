@@ -33,8 +33,9 @@ import (
 const (
 	asr8MatrixModel         = "qwen3-asr-flash-realtime"
 	asr8MatrixUnitSamples   = 1600
-	asr8MatrixUnitQuota     = 11
-	asr8MatrixJointQuota    = 2 * asr8MatrixUnitQuota
+	asr8MatrixSecondSamples = 16000
+	asr8MatrixSecondQuota   = asrTestQuotaPerSecond
+	asr8MatrixJointQuota    = 2 * asr8MatrixSecondQuota
 	asr8MatrixSQLiteObjects = "SELECT COUNT(*) FROM sqlite_master"
 )
 
@@ -237,17 +238,17 @@ func asr8MatrixBalanceCases(t *testing.T, fixture int) {
 		asr8MatrixBilling(t, fixture)
 	})
 	t.Run("WalletShort", func(t *testing.T) {
-		asr8MatrixShort(t, fixture+1, asr8MatrixUnitQuota, asr8MatrixJointQuota, ErrASRCredits)
+		asr8MatrixShort(t, fixture+1, asr8MatrixSecondQuota, asr8MatrixJointQuota, ErrASRCredits)
 	})
 	t.Run("TokenShort", func(t *testing.T) {
-		asr8MatrixShort(t, fixture+2, asr8MatrixJointQuota, asr8MatrixUnitQuota, ErrASRToken)
+		asr8MatrixShort(t, fixture+2, asr8MatrixJointQuota, asr8MatrixSecondQuota, ErrASRToken)
 	})
 }
 
 func asr8MatrixBilling(t *testing.T, fixture int) ASRConfig {
 	t.Helper()
-	// 留出一秒共同许可，重复请求有足够时间抵达。并发争抢另测最后 100 毫秒。
-	const budget = 10 * asr8MatrixJointQuota
+	// 余额恰好覆盖双路各一秒，发出不足一秒也按原单分别结算。
+	const budget = asr8MatrixJointQuota
 	cfg := asr8MatrixAccount(t, fixture, budget, budget)
 	store, opened := asr8MatrixOpen(t, cfg)
 	if common.RedisEnabled {
@@ -257,7 +258,7 @@ func asr8MatrixBilling(t *testing.T, fixture int) ASRConfig {
 	grant, err := asrActivateFixture(ctx, store)
 	require.NoError(t, err)
 	require.Positive(t, grant.GrantSeq)
-	asr8MatrixAssertGrant(t, opened, grant, 10*asr8MatrixUnitSamples)
+	asr8MatrixAssertGrant(t, opened, grant, asr8MatrixSecondSamples)
 	asr8MatrixAssertRemaining(t, cfg, 0, 0)
 
 	again, err := store.Grant(ctx, 0, nil)
@@ -270,9 +271,9 @@ func asr8MatrixBilling(t *testing.T, fixture int) ASRConfig {
 		require.NoError(t, err)
 		token, err := cacheGetTokenByKey(asr8MatrixReadOwner(t, cfg).token.Key)
 		require.NoError(t, err)
-		assert.Equal(t, budget-asr8MatrixUnitQuota, user.Quota)
-		assert.Equal(t, budget-asr8MatrixUnitQuota, token.RemainQuota)
-		assert.Equal(t, asr8MatrixUnitQuota, token.UsedQuota)
+		assert.Equal(t, budget-asr8MatrixSecondQuota, user.Quota)
+		assert.Equal(t, budget-asr8MatrixSecondQuota, token.RemainQuota)
+		assert.Equal(t, asr8MatrixSecondQuota, token.UsedQuota)
 	}
 	return cfg
 }
@@ -307,7 +308,7 @@ func asr8MatrixConcurrentOpen(t *testing.T) {
 	asr8MatrixAssertRemaining(t, cfg, asr8MatrixJointQuota, asr8MatrixJointQuota)
 	grant, err := asrActivateFixture(t.Context(), stores[winner])
 	require.NoError(t, err)
-	asr8MatrixAssertGrant(t, opened[winner], grant, asr8MatrixUnitSamples)
+	asr8MatrixAssertGrant(t, opened[winner], grant, asr8MatrixSecondSamples)
 	require.NoError(t, stores[1-winner].Close(t.Context(), nil, "STOPPED"))
 	asr8MatrixAssertRemaining(t, cfg, 0, 0)
 	asr8MatrixSettle(t, cfg, stores[winner], opened[winner], asr8MatrixJointQuota, asr8MatrixJointQuota)
@@ -353,7 +354,7 @@ func asr8MatrixRace(t *testing.T, fixture, wallet, token int, wantASR, wantOther
 	})
 	if asrErr == nil {
 		require.ErrorIs(t, otherErr, wantOther)
-		asr8MatrixAssertGrant(t, opened, grant, asr8MatrixUnitSamples)
+		asr8MatrixAssertGrant(t, opened, grant, asr8MatrixSecondSamples)
 		asr8MatrixAssertRemaining(t, cfg, wallet-asr8MatrixJointQuota, token-asr8MatrixJointQuota)
 		asr8MatrixSettle(t, cfg, store, opened, wallet, token)
 		return
@@ -391,7 +392,7 @@ func asr8MatrixAssertDenied(t *testing.T, cfg ASRConfig, grant asrlive.Grant) {
 func asr8MatrixSettle(t *testing.T, cfg ASRConfig, store *ASRStore, opened []asrlive.Stream, wallet, token int) {
 	t.Helper()
 	ctx := t.Context()
-	// 每组预算恰好可平分。主路一个单位实扣 11，其余预占全部释放。
+	// 主路只送出 100 ms，按一秒结算。未发音的另一路全额退款。
 	reserved := int64(min(wallet, token) / 2)
 	sent := map[string]int64{"host": asr8MatrixUnitSamples, "guest": 0}
 	require.NoError(t, store.Checkpoint(ctx, sent))
@@ -414,8 +415,8 @@ func asr8MatrixSettle(t *testing.T, cfg ASRConfig, store *ASRStore, opened []asr
 		assert.Equal(t, reserved, stream.Charged+stream.Released)
 		assert.Zero(t, stream.Uncovered)
 		if source.Source == "host" {
-			assert.EqualValues(t, asr8MatrixUnitQuota, stream.Charged)
-			assert.Equal(t, reserved-asr8MatrixUnitQuota, stream.Released)
+			assert.EqualValues(t, asr8MatrixSecondQuota, stream.Charged)
+			assert.Equal(t, reserved-asr8MatrixSecondQuota, stream.Released)
 		} else {
 			assert.Zero(t, stream.Charged)
 			assert.Equal(t, reserved, stream.Released)
@@ -423,12 +424,12 @@ func asr8MatrixSettle(t *testing.T, cfg ASRConfig, store *ASRStore, opened []asr
 	}
 
 	before := asr8MatrixReadOwner(t, cfg)
-	assert.Equal(t, wallet-asr8MatrixUnitQuota, before.user.Quota)
-	assert.Equal(t, token-asr8MatrixUnitQuota, before.token.RemainQuota)
-	assert.Equal(t, asr8MatrixUnitQuota, before.user.UsedQuota)
+	assert.Equal(t, wallet-asr8MatrixSecondQuota, before.user.Quota)
+	assert.Equal(t, token-asr8MatrixSecondQuota, before.token.RemainQuota)
+	assert.Equal(t, asr8MatrixSecondQuota, before.user.UsedQuota)
 	assert.Equal(t, 1, before.user.RequestCount)
-	assert.Equal(t, asr8MatrixUnitQuota, before.token.UsedQuota)
-	assert.EqualValues(t, asr8MatrixUnitQuota, before.channel.UsedQuota)
+	assert.Equal(t, asr8MatrixSecondQuota, before.token.UsedQuota)
+	assert.EqualValues(t, asr8MatrixSecondQuota, before.channel.UsedQuota)
 
 	require.NoError(t, store.Close(ctx, nil, "STOPPED"))
 	replay, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
@@ -446,12 +447,14 @@ func asr8MatrixProjection(t *testing.T) {
 	grant, err := asrActivateFixture(ctx, store)
 	require.NoError(t, err)
 	require.Len(t, grant.Streams, 2)
-	sent := map[string]int64{"host": 2 * asr8MatrixUnitSamples, "guest": asr8MatrixUnitSamples}
+	sent := map[string]int64{"host": asr8MatrixSecondSamples, "guest": asr8MatrixUnitSamples}
 	require.NoError(t, store.Checkpoint(ctx, sent))
-	require.NoError(t, store.Close(ctx, sent, "STOPPED"))
+	sent["host"] += asr8MatrixUnitSamples
+	meters := asrTestMeters(opened, map[string]int64{"host": 2, "guest": 1})
+	require.NoError(t, store.CloseMetered(ctx, sent, "STOPPED", meters))
 	before := asr8MatrixReadOwner(t, cfg)
-	assert.Equal(t, budget-3*asr8MatrixUnitQuota, before.user.Quota)
-	assert.Equal(t, budget-3*asr8MatrixUnitQuota, before.token.RemainQuota)
+	assert.Equal(t, budget-3*asr8MatrixSecondQuota, before.user.Quota)
+	assert.Equal(t, budget-3*asr8MatrixSecondQuota, before.token.RemainQuota)
 	receipt, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
 	require.NoError(t, err)
 	require.True(t, receipt.Final, "主库先完成结清")
@@ -468,7 +471,7 @@ func asr8MatrixProjection(t *testing.T) {
 		Where("s.state = ? AND s.durable_end > 0", "closed").Find(&want).Error)
 	require.GreaterOrEqual(t, len(want), 2)
 	for _, stream := range opened {
-		charge := int64(asr8MatrixUnitQuota)
+		charge := int64(asr8MatrixSecondQuota)
 		if stream.Source == "host" {
 			charge *= 2
 		}
@@ -497,7 +500,7 @@ func asr8MatrixProjection(t *testing.T) {
 		require.NoError(t, DB.Model(&QuotaData{}).Select("SUM(count) AS calls, SUM(quota) AS quota").
 			Where("user_id = ?", cfg.OwnerID).Scan(&totals).Error)
 		assert.EqualValues(t, 2, totals.Calls, "按两张原单统计，重投不能增加调用数")
-		assert.EqualValues(t, 3*asr8MatrixUnitQuota, totals.Quota)
+		assert.EqualValues(t, 3*asr8MatrixSecondQuota, totals.Quota)
 	}
 	require.NoError(t, DB.Model(&Log{}).Count(&count).Error)
 	assert.Zero(t, count, "消费投递不能写入主库日志表")
@@ -848,7 +851,7 @@ func asr8MatrixManagedAccount(t *testing.T, fixture, wallet, limit int, mode str
 	return ASRConfig{
 		OwnerID: user.Id, TokenID: token.Id, ChannelID: channel.Id, GroupRequestID: common.NewRequestId(),
 		ProductCode: "lcqa", Group: "asr", Model: asr8MatrixModel, PriceVersion: "asr8qa",
-		Quote: asrTestQuote(110), QuotaPerSecond: 110, UnitSamples: asr8MatrixUnitSamples,
+		Quote: asrTestQuote(asr8MatrixSecondQuota), QuotaPerSecond: asr8MatrixSecondQuota, UnitSamples: asr8MatrixUnitSamples,
 	}
 }
 
@@ -1178,15 +1181,16 @@ func asr8MatrixMixed(t *testing.T) {
 	require.NoError(t, DB.Model(&ASRSegment{}).Where("stream_id IN (?)", DB.Model(&ASRStream{}).Select("id").Where("group_id=?", g.ID)).Update("hour_start", g.CreatedAt/asrHour*asrHour-asrHour).Error)
 	require.NoError(t, st.BeginHour(ctx, map[string]int64{"host": 640, "guest": 0}))
 	require.NoError(t, st.Close(ctx, map[string]int64{"host": 1600, "guest": 1600}, "STOPPED"))
-	asr8MatrixAssertRemaining(t, cfg, 1078, 1078)
+	asr8MatrixAssertRemaining(t, cfg, 880, 880)
 }
+
 func asr8MatrixAdminReset(t *testing.T) {
 	cfg := asr8MatrixAccount(t, 15, 0, 1100)
 	st, _ := asr8MatrixOpen(t, cfg)
 	now := GetDBTimestamp()
-	plan := SubscriptionPlan{Id: 9322, Title: "asr8qa", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 110, QuotaResetPeriod: SubscriptionResetNever}
+	plan := SubscriptionPlan{Id: 9322, Title: "asr8qa", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: asr8MatrixJointQuota, QuotaResetPeriod: SubscriptionResetNever}
 	require.NoError(t, DB.Create(&plan).Error)
-	sub := UserSubscription{UserId: cfg.OwnerID, PlanId: plan.Id, AmountTotal: 110, StartTime: now - 60, EndTime: now + 3600, Status: "active"}
+	sub := UserSubscription{UserId: cfg.OwnerID, PlanId: plan.Id, AmountTotal: asr8MatrixJointQuota, StartTime: now - 60, EndTime: now + 3600, Status: "active"}
 	require.NoError(t, DB.Create(&sub).Error)
 	reset := func(ctx context.Context) error {
 		return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1199,15 +1203,15 @@ func asr8MatrixAdminReset(t *testing.T) {
 			return err
 		})
 	}
-	// 并发先重置再预占，或先预占再拒绝重置。两种顺序都应完整保留 110。
+	// 并发先重置再预占，或先预占再拒绝重置。两种顺序都应保留双路各一秒。
 	reserveErr, resetErr := asr8MatrixRaceTransactions(t, st.Prepare, reset)
 	require.NoError(t, reserveErr)
 	if resetErr != nil {
 		require.ErrorContains(t, resetErr, "End the live transcription")
 	}
-	require.EqualValues(t, 110, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+	require.EqualValues(t, asr8MatrixJointQuota, getSubscriptionResetSub(t, sub.Id).AmountUsed)
 	require.ErrorContains(t, reset(t.Context()), "End the live transcription")
-	require.EqualValues(t, 110, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+	require.EqualValues(t, asr8MatrixJointQuota, getSubscriptionResetSub(t, sub.Id).AmountUsed)
 	closeErr, resetErr := asr8MatrixRaceTransactions(t, func(ctx context.Context) error { return st.Close(ctx, nil, "STOPPED") }, reset)
 	require.NoError(t, closeErr)
 	if resetErr != nil {

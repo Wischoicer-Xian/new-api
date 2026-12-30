@@ -78,6 +78,13 @@ type ASRStream struct {
 	State                                                             string `gorm:"size:16"`
 	Revision                                                          int64
 	ProjectionState                                                   string `gorm:"size:16;index:idx_asr_project"`
+	BillingBasis                                                      string `gorm:"size:24"`
+	BilledSeconds                                                     int64
+	NeedsReview                                                       bool
+	ReviewFrom, ReviewThrough                                         int64
+	ReviewActorID                                                     int
+	ReviewEvidence                                                    string `gorm:"size:64" json:"-"`
+	ReviewedAt                                                        int64
 	ProjectionKey                                                     string `gorm:"size:100"`
 	NextRetryAt                                                       int64  `gorm:"index:idx_asr_project"`
 	RetryCount                                                        int

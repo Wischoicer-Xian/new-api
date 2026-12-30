@@ -61,7 +61,7 @@ func ReapASR(ctx context.Context, limit int) error {
 
 		start := time.Now()
 		st := ASRStore{cfg: ASRConfig{OwnerID: g.OwnerID, TokenID: g.TokenID, ProductCode: g.ProductCode, GroupRequestID: g.GroupRequestID}, fence: g.Fence}
-		if err := st.close(ctx, nil, "LEASE_EXPIRED", true, false); err != nil {
+		if err := st.finish(ctx, nil, "LEASE_EXPIRED", asrFinish{expired: true}); err != nil {
 			logger.LogWarn(ctx, common.LogText("ASR group recovery pending: group_request_id=%q group_id=%d user_id=%d token_id=%d duration_ms=%d recovery_after=%d error=%v",
 				g.GroupRequestID, g.ID, g.OwnerID, g.TokenID, time.Since(start).Milliseconds(), retryAt, err))
 			failures = append(failures, fmt.Errorf("recover ASR group_request_id=%q: %w", g.GroupRequestID, err))

@@ -38,7 +38,7 @@ func (c ASRConfig) snapshot() (string, error) {
 		return "", ErrASRInvalid
 	}
 	data, err := common.Marshal(map[string]any{
-		"version": 1, "priceVersion": c.PriceVersion, "quote": c.Quote,
+		"version": 2, "meter": "connection-final-duration", "reservation": "cumulative-whole-seconds", "priceVersion": c.PriceVersion, "quote": c.Quote,
 		"model": c.Model, "upstreamModel": c.Model, "channelId": c.ChannelID, "group": c.Group,
 		"quotaPerSecond": c.QuotaPerSecond, "unitSamples": c.UnitSamples, "sampleRate": asrHz,
 		"format": "pcm16le", "channels": 1,

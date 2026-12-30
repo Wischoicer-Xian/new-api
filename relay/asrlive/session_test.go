@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -105,6 +106,23 @@ func (f *fakeStore) Close(ctx context.Context, sent map[string]int64, reason str
 	return f.endErr
 }
 
+type meteredFakeStore struct {
+	*fakeStore
+	meters map[string]Meter
+	calls  int
+	called chan struct{}
+}
+
+func (f *meteredFakeStore) CloseMetered(ctx context.Context, sent map[string]int64, reason string, meters map[string]Meter) error {
+	f.meters = maps.Clone(meters)
+	f.calls++
+	select {
+	case f.called <- struct{}{}:
+	default:
+	}
+	return f.fakeStore.Close(ctx, sent, reason)
+}
+
 type fakeLane struct {
 	writes  chan []byte
 	results chan Transcript
@@ -149,8 +167,16 @@ func (l *fakeLane) Finish(ctx context.Context) error {
 }
 func (l *fakeLane) Close() error { l.closed.Add(1); return nil }
 
+type meteredFakeLane struct {
+	*fakeLane
+	meter Meter
+}
+
+func (l meteredFakeLane) Meter() Meter { return l.meter }
+
 type probe struct {
 	*fakeStore
+	store      Store
 	t          *testing.T
 	ws         *websocket.Conn
 	lanes      map[string]*fakeLane
@@ -173,8 +199,22 @@ func newProbe(t *testing.T) *probe {
 	}
 	return p
 }
+
+func (p *probe) useMeters(meters map[string]Meter) *meteredFakeStore {
+	store := &meteredFakeStore{fakeStore: p.fakeStore, called: make(chan struct{}, 1)}
+	p.store = store
+	p.dial = func(_ context.Context, src, _ string) (Lane, error) {
+		return meteredFakeLane{fakeLane: p.lanes[src], meter: meters[src]}, nil
+	}
+	return store
+}
+
 func (p *probe) connect() {
 	t := p.t
+	store := p.store
+	if store == nil {
+		store = p.fakeStore
+	}
 	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), bindingKey{}, "bound"))
 	p.cancel = cancel
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -200,9 +240,9 @@ func (p *probe) connect() {
 			return p.lanes[src], nil
 		}
 		if p.now == nil {
-			p.published, p.err = ServeWithGrantStatus(ctx, ws, "group", p.fakeStore, dial, p.message)
+			p.published, p.err = ServeWithGrantStatus(ctx, ws, "group", store, dial, p.message)
 		} else {
-			p.published, p.err = serve(ctx, ws, "group", p.fakeStore, dial, p.now, p.message)
+			p.published, p.err = serve(ctx, ws, "group", store, dial, p.now, p.message)
 		}
 	}))
 	t.Cleanup(func() {
@@ -376,6 +416,133 @@ func TestServeJointGrantAndLateFinal(t *testing.T) {
 	for _, l := range p.lanes {
 		assert.Equal(t, int32(1), l.closed.Load())
 	}
+}
+
+func TestServeClosesWithIndependentLaneMeters(t *testing.T) {
+	for _, tc := range []struct {
+		mode, reason string
+		beforeStop   bool
+		tail         bool
+	}{
+		{mode: "收尾期间撤销一路", reason: "ACCESS_REVOKED"},
+		{mode: "发完 EOF 但 finish 写入失败", reason: "UPSTREAM_UNAVAILABLE", tail: true},
+		{mode: "收尾未收到会话结束", reason: "CLIENT_STOPPED", tail: true},
+		{mode: "停发时一路最后一帧写入未确认", reason: "CLIENT_STOPPED", tail: true},
+		{mode: "活跃期间一路断开", reason: "UPSTREAM_UNAVAILABLE", beforeStop: true, tail: true},
+		{mode: "先于 finish 收到 EOF", reason: "UPSTREAM_UNAVAILABLE", beforeStop: true, tail: true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			p := newProbe(t)
+			store := p.useMeters(map[string]Meter{
+				"host":  {RequestID: "id-host", Seconds: 1, Complete: true},
+				"guest": {RequestID: "id-guest", Seconds: 1, Complete: true},
+			})
+			started, release := make(chan struct{}), make(chan struct{})
+			writing := make(chan struct{})
+			host, guest := p.lanes["host"], p.lanes["guest"]
+			host.finish = func(ctx context.Context) error {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if tc.tail {
+					host.results <- Transcript{ItemID: "tail", Text: "模拟", Final: true}
+				}
+				close(host.results)
+				return nil
+			}
+			switch tc.mode {
+			case "收尾期间撤销一路":
+				guest.finish = func(context.Context) error {
+					guest.fail <- errors.New("ACCESS_REVOKED")
+					return nil
+				}
+			case "发完 EOF 但 finish 写入失败":
+				guest.finish = func(context.Context) error {
+					close(guest.results)
+					return errors.New("UPSTREAM_UNAVAILABLE")
+				}
+			case "收尾未收到会话结束":
+				guest.finish = func(context.Context) error { return nil }
+			case "停发时一路最后一帧写入未确认":
+				guest.send = func(ctx context.Context, pcm []byte) error {
+					if len(pcm) == 1600 {
+						return nil
+					}
+					close(writing)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			p.start()
+			for _, src := range []string{"host", "guest"} {
+				p.write(frame(src, 1, 0, 800))
+				p.wrote(src, 800)
+			}
+			if tc.mode == "停发时一路最后一帧写入未确认" {
+				p.write(frame("guest", 2, 800, 400))
+				select {
+				case <-writing:
+				case <-time.After(time.Second):
+					require.FailNow(t, "未进入尾帧写入")
+				}
+			}
+			if tc.beforeStop {
+				err := errors.New(tc.reason)
+				if tc.mode == "先于 finish 收到 EOF" {
+					err = io.EOF
+				}
+				guest.fail <- err
+				assert.Equal(t, tc.reason, p.read("error")["code"])
+			} else {
+				p.write(group("stop"))
+			}
+			p.read("stopped")
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				require.FailNow(t, "健康声道未进入收尾")
+			}
+			select {
+			case <-store.called:
+				assert.Fail(t, "定稿到达之前就调用了 Store")
+			default:
+			}
+			close(release)
+			if tc.tail && !tc.beforeStop {
+				assert.Equal(t, map[string]any{"type": "transcript", "epoch": float64(3), "source": "host", "requestId": "id-host", "itemId": "tail", "text": "模拟", "final": true}, p.read("transcript"))
+			}
+			assert.Equal(t, tc.reason, p.read("closed")["code"])
+			p.wait()
+			assert.Equal(t, 1, store.calls)
+			assert.Equal(t, map[string]int64{"host": 800, "guest": 800}, p.closed)
+			assert.Equal(t, map[string]Meter{
+				"host":  {RequestID: "id-host", Seconds: 1, Complete: true},
+				"guest": {RequestID: "id-guest", Seconds: 1},
+			}, store.meters)
+		})
+	}
+}
+
+func TestServeChecksMeterRequestAndSentUpperBound(t *testing.T) {
+	p := newProbe(t)
+	store := p.useMeters(map[string]Meter{
+		"host":  {RequestID: "id-host", Seconds: 2, Complete: true},
+		"guest": {RequestID: "id-host", Seconds: 1, Complete: true},
+	})
+	p.start()
+	for _, src := range []string{"host", "guest"} {
+		p.write(frame(src, 1, 0, 800))
+		p.wrote(src, 800)
+	}
+	p.write(group("stop"))
+	p.read("stopped")
+	p.read("closed")
+	p.wait()
+	assert.Equal(t, 1, store.calls)
+	assert.Equal(t, map[string]Meter{"host": {RequestID: "id-host", Seconds: 2, OutOfRange: true}}, store.meters)
 }
 
 func TestServeTranscriptUsesProviderRange(t *testing.T) {
@@ -1064,6 +1231,7 @@ func TestServeCancelInflightAndDiscardQueuedAudio(t *testing.T) {
 
 func TestServeSettlementUnknownNeverConfirmsClosed(t *testing.T) {
 	p := newProbe(t)
+	store := p.useMeters(nil)
 	p.endErr = errors.New("private database detail")
 	p.start()
 	p.write(group("stop"))
@@ -1074,6 +1242,7 @@ func TestServeSettlementUnknownNeverConfirmsClosed(t *testing.T) {
 	assert.Equal(t, "group", e["groupRequestId"])
 	assert.Equal(t, map[string]any{"host": float64(0), "guest": float64(0)}, e["positions"])
 	p.wait()
+	assert.Equal(t, 1, store.calls)
 	require.EqualError(t, p.err, "SETTLEMENT_PENDING")
 	_, _, err := p.ws.ReadMessage()
 	require.Error(t, err)
@@ -1161,6 +1330,120 @@ func TestServeJointTail(t *testing.T) {
 			} else {
 				assert.Empty(t, p.lanes["guest"].writes)
 			}
+		})
+	}
+}
+
+func TestServeJointTailIgnoresRenewalsAndExtraAudio(t *testing.T) {
+	for _, tc := range []struct {
+		lead, peer, reason string
+	}{
+		{"host", "guest", "GRANT_EXPIRED"},
+		{"guest", "host", "CREDITS_EXHAUSTED"},
+		{"host", "guest", "TOKEN_LIMIT"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			p := newProbe(t)
+			p.grant = func(_ context.Context, prev int64, _ map[string]int64) (Grant, error) {
+				if prev != 0 {
+					return Grant{}, errors.New(tc.reason)
+				}
+				return twoStreams(1, 640, time.Now().Add(2*time.Second)), nil
+			}
+			p.start()
+			wantGrants := []int64{0}
+			if tc.reason != "GRANT_EXPIRED" {
+				p.renew(1)
+				wantGrants = append(wantGrants, 1)
+			}
+			p.write(frame(tc.lead, 1, 0, 640))
+			p.wrote(tc.lead, 640)
+			p.renew(1)
+			p.write(frame(tc.lead, 2, 640, 320))
+			p.write(frame(tc.peer, 1, 0, 240))
+			p.renew(1)
+			p.write(frame(tc.peer, 2, 240, 800))
+			assert.Equal(t, tc.reason, p.read("stopped")["code"])
+			assert.Equal(t, tc.reason, p.read("closed")["code"])
+			p.wait()
+			assert.Equal(t, wantGrants, p.grants)
+			assert.Equal(t, map[string]int64{"host": 640, "guest": 640}, p.closed)
+			p.wrote(tc.peer, 240)
+			p.wrote(tc.peer, 400)
+			assert.Empty(t, p.lanes[tc.lead].writes)
+			assert.Empty(t, p.lanes[tc.peer].writes)
+		})
+	}
+}
+
+func TestJointTailWindow(t *testing.T) {
+	// 用虚拟时钟让首路先写完，第二路在等待开始 30ms 后才到达。
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		validFor   time.Duration
+		interrupt  string
+		partial    bool
+		blockWrite bool
+		wantTime   time.Duration
+		wantGuest  int64
+	}{
+		{name: "错峰到达", validFor: time.Second, wantTime: 30 * ms, wantGuest: 640},
+		{name: "许可先到期", validFor: 20 * ms, wantTime: 20 * ms},
+		{name: "分帧不重置等待", validFor: time.Second, partial: true, wantTime: 100 * ms, wantGuest: 320},
+		{name: "尾帧写入受原许可约束", validFor: 50 * ms, blockWrite: true, wantTime: 50 * ms},
+		{name: "主动停止", validFor: time.Second, interrupt: stopped, wantTime: 10 * ms},
+		{name: "撤销", validFor: time.Second, interrupt: "ACCESS_REVOKED", wantTime: 10 * ms},
+		{name: "断线", validFor: time.Second, interrupt: unavailable, wantTime: 10 * ms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newProbe(t)
+				flow, halt := context.WithCancelCause(t.Context())
+				defer halt(nil)
+				start := time.Now()
+				auth := permit{seq: 1, limit: 640, ends: map[string]int64{"host": 640, "guest": 640},
+					deadline: start.Add(tc.validFor), expires: start.Add(tc.validFor).UTC()}
+				s := &session{
+					flow: flow, now: time.Now, checkedAt: start, billingHour: start.UTC().Truncate(time.Hour),
+					permit: auth, renewalDenied: exhausted, commands: make(chan command, 3),
+					sent:  map[string]int64{"host": 0, "guest": 0},
+					lanes: map[string]*sessionLane{"host": {Lane: p.lanes["host"]}, "guest": {Lane: p.lanes["guest"]}},
+				}
+				if tc.blockWrite {
+					p.lanes["guest"].send = func(ctx context.Context, _ []byte) error {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				}
+				enqueue := func(source string, seq, pos, samples int64) {
+					s.queued.Add(1)
+					s.commands <- command{kind: "audio", source: source, seq: seq, start: pos,
+						pcm: make([]byte, 2*samples), at: time.Now(), auth: &auth}
+				}
+				enqueue("host", 1, 0, 640)
+				n := int64(800)
+				if tc.partial {
+					n = 320
+					defer time.AfterFunc(110*ms, func() { enqueue("guest", 2, 320, 320) }).Stop()
+				}
+				defer time.AfterFunc(30*ms, func() { enqueue("guest", 1, 0, n) }).Stop()
+				reason := exhausted
+				if tc.interrupt != "" {
+					reason = tc.interrupt
+					defer time.AfterFunc(10*ms, func() { halt(errors.New(tc.interrupt)) }).Stop()
+				}
+				require.EqualError(t, s.run(), reason)
+				assert.Equal(t, tc.wantTime, time.Since(start))
+				assert.Equal(t, map[string]int64{"host": 640, "guest": tc.wantGuest}, s.sent)
+				assert.Len(t, p.lanes["host"].writes, 1)
+				if tc.wantGuest == 0 {
+					assert.Empty(t, p.lanes["guest"].writes)
+				} else {
+					require.Len(t, p.lanes["guest"].writes, 1)
+					assert.Len(t, <-p.lanes["guest"].writes, int(2*tc.wantGuest))
+				}
+			})
 		})
 	}
 }
