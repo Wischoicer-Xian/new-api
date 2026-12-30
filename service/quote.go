@@ -282,12 +282,13 @@ func resolveFundingReadOnly(userId int, pref string, required int) quoteFunding 
 		}
 	}
 
-	// 即时账户用同一份订阅快照判断可用额和钱包回退资格，避免两次读取之间切期。
-	read := model.GetAllActiveUserSubscriptions
+	// 即时账户只检查到第一张足额订阅，后续套餐不参与准入和余额展示。
+	var subs []model.SubscriptionSummary
 	if direct {
-		read = model.GetDirectSubscriptionsForQuote
+		subs, err = model.GetDirectSubscriptionsForQuote(userId, required)
+	} else {
+		subs, err = model.GetAllActiveUserSubscriptions(userId)
 	}
-	subs, err := read(userId)
 	if err != nil {
 		return quoteFunding{source: BillingSourceSubscription, reason: "internal_error", subAttempted: true}
 	}

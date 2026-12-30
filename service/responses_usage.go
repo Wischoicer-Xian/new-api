@@ -27,6 +27,8 @@ type ResponsesUsageAccumulator struct {
 	started      bool
 	finished     bool
 	terminalZero bool
+	// 即时账户的阶段输入和缓存明细只用于补充终态计量或已收到的输出。
+	stagedInput *dto.Usage
 	// OutputEstimated distinguishes a local stream count from a reported
 	// snapshot when the terminal response omitted usage.
 	OutputEstimated bool
@@ -66,7 +68,7 @@ func ObserveResponsesJSON(info *relaycommon.RelayInfo, response *dto.OpenAIRespo
 	info.ObserveResponseModel(response.Model)
 	status := response.StatusString()
 	info.Generation.JSONUnfinished = status == "" || status == "failed" || status == "incomplete"
-	info.Generation.HasOutput = responsesHaveOutput(response, raw, "output.")
+	info.Generation.HasOutput = UsageHasOutputTokens(response.Usage) || responsesHaveOutputItems(response, raw, "output.")
 	if responsesRejected(response) {
 		info.PerformanceBusinessRejection = true
 	}
@@ -240,15 +242,12 @@ func responsesEventHasOutput(event *dto.ResponsesStreamResponse, raw []byte) boo
 		item.Type == "reasoning" && ojson.GetBytes(raw, "item.encrypted_content").Str != "") {
 		return true
 	}
-	return responsesHaveOutput(event.Response, raw, "response.output.")
+	return responsesHaveOutputItems(event.Response, raw, "response.output.")
 }
 
-func responsesHaveOutput(response *dto.OpenAIResponsesResponse, raw []byte, path string) bool {
+func responsesHaveOutputItems(response *dto.OpenAIResponsesResponse, raw []byte, path string) bool {
 	if response == nil {
 		return false
-	}
-	if UsageHasOutputTokens(response.Usage) {
-		return true
 	}
 	for i := range response.Output {
 		item := &response.Output[i]
@@ -289,6 +288,38 @@ func responsesItemHasOutput(item *dto.ResponsesOutput) bool {
 	}
 }
 
+func (a *ResponsesUsageAccumulator) observeUsage(event *dto.ResponsesStreamResponse, raw []byte) {
+	src := event.Response.Usage
+	if src == nil {
+		return
+	}
+	rawUsage := ojson.GetBytes(raw, "response.usage")
+	if operationSession(a.info) != nil {
+		status := event.Response.StatusString()
+		if !event.IsTerminal() || status == "queued" || status == "in_progress" {
+			// 阶段快照可能被后续计数修正。只保留输入及缓存明细，输出须由正文或终态证明。
+			if a.stagedInput == nil {
+				a.stagedInput = &dto.Usage{}
+			}
+			ApplyResponsesUsage(a.stagedInput, &dto.Usage{InputTokens: src.InputTokens,
+				InputTokensDetails: src.InputTokensDetails, PromptCacheHitTokens: src.PromptCacheHitTokens})
+			observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.stagedInput, rawUsage)
+			return
+		}
+		if event.Type == "response.completed" || event.Type == "response.done" {
+			a.terminalZero = (status == "" || status == "completed") && reportedZeroUsage(rawUsage)
+		}
+		if a.stagedInput != nil && (src.InputTokens > 0 || src.OutputTokens > 0) {
+			// 先合入早期输入，终态可覆盖计数或明确清零缓存。
+			dto.MergeUsageNonZero(a.usage, a.stagedInput)
+			a.stagedInput = nil
+		}
+	}
+	a.info.Generation.HasOutput = a.info.Generation.HasOutput || UsageHasOutputTokens(src)
+	ApplyResponsesUsage(a.usage, src)
+	observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.usage, rawUsage)
+}
+
 // Observe feeds one decoded stream event. raw is the same event's wire bytes;
 // the vendor tool-usage reader runs on it once, at the terminal event.
 func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, raw []byte) {
@@ -297,17 +328,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	}
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
-		// Usage snapshots are cumulative. Some providers report the
-		// prompt before a terminal event that omits usage or never arrives.
-		if src := event.Response.Usage; src != nil {
-			ApplyResponsesUsage(a.usage, src)
-			rawUsage := ojson.GetBytes(raw, "response.usage")
-			observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.usage, rawUsage)
-			if operationSession(a.info) != nil && (event.Type == "response.completed" || event.Type == "response.done") {
-				status := event.Response.StatusString()
-				a.terminalZero = (status == "" || status == "completed") && reportedZeroUsage(rawUsage)
-			}
-		}
+		a.observeUsage(event, raw)
 	}
 	a.started = true
 	ObserveResponsesOutcome(a.info, event)
@@ -395,7 +416,11 @@ func (a *ResponsesUsageAccumulator) FinishBuffered(buffered *dto.OpenAIResponses
 	direct := operationSession(a.info) != nil
 	billsPrompt := a.usage.CompletionTokens != 0 || (!direct && a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
-		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		if a.stagedInput != nil && a.stagedInput.PromptTokens > 0 && !a.terminalZero {
+			dto.MergeUsageNonZero(a.usage, a.stagedInput)
+		} else {
+			a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		}
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	a.info.Generation.Usage = a.usage

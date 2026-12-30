@@ -14,11 +14,16 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestDirectUsageSettlement(t *testing.T) {
+	const progress = `{"type":"response.in_progress","response":{"status":"in_progress","usage":{"input_tokens":5}}}`
+	const cached = `{"type":"response.in_progress","response":{"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":3}}}}`
+	operation_setting.SetToolPriceForTest("direct_usage_tool", 3000/common.QuotaPerUnit)
+	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("direct_usage_tool") })
 	for _, tc := range []struct {
 		name, body            string
 		stream, waive, review bool
@@ -34,6 +39,16 @@ func TestDirectUsageSettlement(t *testing.T) {
 		{name: "按实际输入结算", body: `{"status":"completed","usage":{"input_tokens":7,"output_tokens":0}}`, charge: 7},
 		{name: "明确免扣", body: `{"status":"failed","output":[]}`, waive: true},
 		{name: "仅收到启动事件", stream: true, body: `{"type":"response.in_progress","response":{"status":"in_progress"}}`, review: true},
+		{name: "处理中仅有输入快照后断流", stream: true, body: progress, review: true},
+		{name: "阶段输出计数不证明已发内容", stream: true, body: `{"type":"response.created","response":{"usage":{"input_tokens":5,"output_tokens":2}}}`, review: true},
+		{name: "阶段快照后完成但未报告用量", stream: true, body: progress + "\n" + `{"type":"response.completed","response":{"status":"completed"}}`, review: true},
+		{name: "终态更新输入计数", stream: true, body: progress + "\n" + `{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":0}}}`, charge: 7},
+		{name: "终态只报输出时沿用输入和缓存", stream: true, body: cached + "\n" + `{"type":"response.completed","response":{"usage":{"output_tokens":2}}}`, charge: 4},
+		{name: "终态只报输出并清零缓存", stream: true, body: cached + "\n" + `{"type":"response.completed","response":{"usage":{"output_tokens":2,"input_tokens_details":{"cached_tokens":0}}}}`, charge: 7},
+		{name: "终态明确零覆盖阶段快照", stream: true, body: progress + "\n" + `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0}}}`},
+		{name: "已有文本后断流", stream: true, body: progress + "\n" + `{"type":"response.output_text.delta","delta":"hello"}`, charge: 6},
+		{name: "工具已完成后断流", stream: true, body: progress + "\n" + `{"type":"response.output_item.done","item":{"type":"function_call","name":"direct_usage_tool","status":"completed"}}`, charge: 3},
+		{name: "阶段快照后明确免扣", stream: true, body: progress + "\n" + `{"type":"response.failed","response":{"status":"failed"}}`, waive: true},
 		{name: "流式完成但未报告用量", stream: true, body: `{"type":"response.completed","response":{"status":"completed"}}`, review: true},
 		{name: "流式终态明确为零", stream: true, body: `{"type":"response.completed","response":{"status":"completed","usage":{"total_tokens":0}}}`},
 	} {
@@ -43,8 +58,9 @@ func TestDirectUsageSettlement(t *testing.T) {
 			ctx.Request.Header.Set(directOperationHeader, strings.Repeat("a", 64))
 			info.RelayFormat, info.RelayMode = types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses
 			info.Request = &dto.OpenAIResponsesRequest{Model: info.OriginModelName}
-			info.ChannelMeta = &relaycommon.ChannelMeta{}
+			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}
 			info.ChannelSetting.NoChargeEmptyFailure = tc.waive
+			info.PriceData.CompletionRatio = 1
 			info.PriceData.ModelRatio, info.PriceData.GroupRatioInfo.GroupRatio = 1, 1
 			info.StartTime, info.IsStream = time.Now(), tc.stream
 			info.SetEstimatePromptTokens(9)
@@ -56,8 +72,10 @@ func TestDirectUsageSettlement(t *testing.T) {
 				info.StreamStatus = relaycommon.NewStreamStatus()
 				info.StreamStatus.RequireTerminal()
 				acc := NewResponsesUsageAccumulator(info)
-				_, err := acc.Decode(tc.body)
-				require.NoError(t, err)
+				for frame := range strings.SplitSeq(tc.body, "\n") {
+					_, err := acc.Decode(frame)
+					require.NoError(t, err)
+				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 				usage = acc.Finish()
 			} else {
@@ -154,6 +172,23 @@ func TestDirectUsageKeepsInheritedBilling(t *testing.T) {
 	PostTextConsumeQuota(ctx, info, info.Generation.Usage, nil)
 	assert.Equal(t, 100, getUserQuota(t, info.UserId))
 	assert.Equal(t, 100, getTokenRemainQuota(t, info.TokenId))
+
+	// 普通账户保留累积阶段计数的规则。
+	info = seedAccountQuotaSettlement(t, 19404, 100, model.QuotaWriteInherit)
+	info.ChannelMeta = &relaycommon.ChannelMeta{}
+	info.RelayFormat, info.RelayMode = types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses
+	info.PriceData.ModelRatio, info.PriceData.GroupRatioInfo.GroupRatio = 1, 1
+	info.StartTime, info.ForcePreConsume, info.IsStream = time.Now(), true, true
+	require.Nil(t, PreConsumeBilling(ctx, 20, info))
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+	acc := NewResponsesUsageAccumulator(info)
+	_, err := acc.Decode(`{"type":"response.in_progress","response":{"status":"in_progress","usage":{"input_tokens":5}}}`)
+	require.NoError(t, err)
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	PostTextConsumeQuota(ctx, info, acc.Finish(), nil)
+	assert.Equal(t, 95, getUserQuota(t, info.UserId))
+	assert.Equal(t, 95, getTokenRemainQuota(t, info.TokenId))
 	var count int64
 	require.NoError(t, model.DB.Model(&model.DirectOperation{}).Count(&count).Error)
 	assert.Zero(t, count)

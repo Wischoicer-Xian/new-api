@@ -214,31 +214,35 @@ func subscriptionOperationAllowance(sub *UserSubscription) int64 {
 	return max(limit-max(sub.AmountUsed, 0), 0)
 }
 
-// GetDirectSubscriptionsForQuote 按主库时间只读推算可用额度。一次读取订阅和重置规则，
-// 不触发订阅重置，也不把套餐缺失当作允许钱包回退。
-func GetDirectSubscriptionsForQuote(userID int) ([]SubscriptionSummary, error) {
+// GetDirectSubscriptionsForQuote 按实际预扣顺序只读推算订阅余额，首张足额即止。
+// 全部不足时保留所有候选，供报价判断钱包回退资格。
+func GetDirectSubscriptionsForQuote(userID, required int) ([]SubscriptionSummary, error) {
 	nowMS, err := asrNow(DB)
 	if err != nil {
 		return nil, err
 	}
 	now := nowMS / 1000
-	var rows []struct {
-		UserSubscription
-		ResetPlanID             int
-		QuotaResetPeriod        string
-		QuotaResetCustomSeconds int64
-	}
-	err = DB.Table(DB.NamingStrategy.TableName("UserSubscription")+" AS s").
+	rows, err := DB.Table(DB.NamingStrategy.TableName("UserSubscription")+" AS s").
 		Select("s.*, p.id AS reset_plan_id, p.quota_reset_period, p.quota_reset_custom_seconds").
 		Joins("LEFT JOIN "+DB.NamingStrategy.TableName("SubscriptionPlan")+" AS p ON p.id = s.plan_id").
 		Where("s.user_id = ? AND s.status = ? AND s.start_time <= ? AND s.end_time > ?", userID, "active", now, now).
-		Order("s.end_time, s.id").Scan(&rows).Error
+		Order("s.end_time ASC, s.id ASC").Rows()
 	if err != nil {
 		return nil, err
 	}
-	subs := make([]SubscriptionSummary, 0, len(rows))
-	for i := range rows {
-		row := &rows[i]
+	defer rows.Close()
+	need := int64(max(required, 1))
+	var subs []SubscriptionSummary
+	for rows.Next() {
+		var row struct {
+			UserSubscription
+			ResetPlanID             int
+			QuotaResetPeriod        string
+			QuotaResetCustomSeconds int64
+		}
+		if err := DB.ScanRows(rows, &row); err != nil {
+			return nil, err
+		}
 		if row.ResetPlanID == 0 {
 			return nil, ErrDirectOperationInvalid
 		}
@@ -259,8 +263,11 @@ func GetDirectSubscriptionsForQuote(userID int) ([]SubscriptionSummary, error) {
 			}
 		}
 		subs = append(subs, SubscriptionSummary{Subscription: sub})
+		if subscriptionOperationAllowance(sub) >= need {
+			break
+		}
 	}
-	return subs, nil
+	return subs, rows.Err()
 }
 
 func lockDirectOperationSubscription(tx *gorm.DB, op *DirectOperation) (*UserSubscription, error) {

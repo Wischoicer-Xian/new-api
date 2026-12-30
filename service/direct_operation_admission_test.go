@@ -140,6 +140,70 @@ func TestDirectQuoteMatchesReservation(t *testing.T) {
 	}
 }
 
+func TestDirectQuoteStopsAtFirstCoveringSubscription(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		required, balance int
+		wantError         bool
+	}{
+		{"首份刚好足额，忽略后续周期异常", 20, 20, false},
+		{"首份不足，后续周期异常不能回退钱包", 20, 19, true},
+		{"零估价首份剩一单位即可", 0, 1, false},
+		{"零估价首份已耗尽，仍须检查后续套餐", 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, info := operationFixture(t, 19404)
+			info.UserSetting.BillingPreference = "subscription_first"
+			// 后到期的订阅先创建。其套餐不重置，但订阅却有逾期的重置时间。
+			later := seedSubscriptionPlanAndInstance(t, info.UserId, 100, 99, true, 2*time.Hour)
+			first := seedSubscriptionPlanAndInstance(t, info.UserId, 100, int64(100-tc.balance), true, time.Hour)
+			now := model.GetDBTimestamp()
+			later.StartTime, later.LastResetTime, later.NextResetTime = now-300, now-300, now-1
+			require.NoError(t, model.DB.Save(later).Error)
+
+			q := resolveFundingReadOnly(info.UserId, info.UserSetting.BillingPreference, tc.required)
+			assert.Equal(t, BillingSourceSubscription, q.source)
+			assert.Equal(t, first.AmountUsed, getSubscriptionUsed(t, first.Id))
+			assert.Equal(t, later.AmountUsed, getSubscriptionUsed(t, later.Id))
+			apiErr := PreConsumeBilling(ctx, tc.required, info)
+			if tc.wantError {
+				require.ErrorIs(t, apiErr, model.ErrDirectOperationInvalid)
+				assert.False(t, q.canStart)
+				assert.Equal(t, "internal_error", q.reason)
+				assert.Equal(t, first.AmountUsed, getSubscriptionUsed(t, first.Id))
+				assert.Equal(t, 100, getTokenRemainQuota(t, info.TokenId))
+			} else {
+				require.Nil(t, apiErr)
+				require.True(t, q.canStart, q.reason)
+				assert.Equal(t, "ok", q.reason)
+				assert.Equal(t, tc.balance, q.current)
+				assert.Equal(t, first.Id, info.SubscriptionId)
+				assert.Equal(t, first.AmountUsed+int64(tc.required), getSubscriptionUsed(t, first.Id))
+			}
+			assert.Equal(t, later.AmountUsed, getSubscriptionUsed(t, later.Id))
+			assert.Equal(t, 100, getUserQuota(t, info.UserId))
+		})
+	}
+}
+
+func TestDirectQuoteSubscriptionOrderAtSameExpiry(t *testing.T) {
+	ctx, info := operationFixture(t, 19405)
+	info.UserSetting.BillingPreference = "subscription_only"
+	short := seedSubscriptionPlanAndInstance(t, info.UserId, 100, 99, false, time.Hour)
+	chosen := seedSubscriptionPlanAndInstance(t, info.UserId, 100, 70, false, 2*time.Hour)
+	larger := seedSubscriptionPlanAndInstance(t, info.UserId, 100, 0, false, 2*time.Hour)
+	require.NoError(t, model.DB.Model(larger).UpdateColumn("end_time", chosen.EndTime).Error)
+
+	q := resolveFundingReadOnly(info.UserId, info.UserSetting.BillingPreference, 20)
+	require.Nil(t, PreConsumeBilling(ctx, 20, info))
+	require.True(t, q.canStart, q.reason)
+	assert.Equal(t, chosen.Id, info.SubscriptionId)
+	assert.Equal(t, 30, q.current)
+	assert.EqualValues(t, 99, getSubscriptionUsed(t, short.Id))
+	assert.EqualValues(t, 90, getSubscriptionUsed(t, chosen.Id))
+	assert.Zero(t, getSubscriptionUsed(t, larger.Id))
+}
+
 func TestDirectPaidQuoteRequiresAvailableQuota(t *testing.T) {
 	setupDirectQuotePrices(t)
 	for _, tc := range []struct {

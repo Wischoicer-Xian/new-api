@@ -56,10 +56,15 @@ func ObserveChatUsage(info *relaycommon.RelayInfo, src *dto.Usage, raw ojson.Res
 	if src == nil {
 		return
 	}
-	if operationSession(info) != nil && !hasUsageCounts(src) && !reportedZeroUsage(raw) {
-		return
-	}
 	g := &info.Generation
+	// 空帧不能凭空建立结算依据。已有累计快照时仍须合并后续对缓存读数的显式修正。
+	// Chat 先记录完成原因，零用量只采信完成帧或之后的明确报告。
+	if g.Usage == nil && operationSession(info) != nil && !hasUsageCounts(src) {
+		streaming := info.IsStream || info.StreamStatus != nil
+		if !reportedZeroUsage(raw) || streaming && info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) {
+			return
+		}
+	}
 	g.Usage = dto.MergeUsageNonZero(g.Usage, src)
 	observeOpenAIUsageFields(&g.OpenAIFields, g.Usage, raw)
 }
