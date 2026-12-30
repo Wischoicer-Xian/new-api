@@ -438,7 +438,7 @@ func (p ASRPolicy) channelKey(db *gorm.DB) (string, error) {
 		RawInfo string `gorm:"column:channel_info"`
 	}
 	err = db.Model(&model.Channel{}).Select("id", "type", "status", "group", "models", "base_url", "key", "channel_info",
-		"model_mapping", "header_override", "param_override", "setting").Take(&row, p.ChannelID).Error
+		"model_mapping", "header_override", "param_override", "setting", "settings").Take(&row, p.ChannelID).Error
 	if err != nil {
 		return "", asrLookupError(err)
 	}
@@ -446,8 +446,16 @@ func (p ASRPolicy) channelKey(db *gorm.DB) (string, error) {
 	if ch.Status != common.ChannelStatusEnabled || !slices.Contains(ch.GetGroups(), p.Group) || !slices.Contains(ch.GetModels(), p.Model) {
 		return "", model.ErrASRRevoked
 	}
-	if ch.Type != constant.ChannelTypeAli && ch.Type != constant.ChannelTypeOpenAI ||
-		!asrBearer.MatchString(ch.Key) || !asrSingleKey(row.RawInfo) || ch.BaseURL == nil || !p.matchesUpstream(*ch.BaseURL) {
+	if !asrBearer.MatchString(ch.Key) || !asrSingleKey(row.RawInfo) || ch.BaseURL == nil || !p.matchesUpstream(*ch.BaseURL) {
+		return "", model.ErrASRUnavailable
+	}
+	switch ch.Type {
+	case constant.ChannelTypeAli, constant.ChannelTypeOpenAI:
+	case constant.ChannelTypeAdvancedCustom:
+		if !p.matchesDedicatedASR(*ch.BaseURL, ch.OtherSettings) {
+			return "", model.ErrASRUnavailable
+		}
+	default:
 		return "", model.ErrASRUnavailable
 	}
 	if ch.Setting != nil && *ch.Setting != "" {
@@ -473,6 +481,28 @@ func (p ASRPolicy) channelKey(db *gorm.DB) (string, error) {
 		}
 	}
 	return ch.Key, nil
+}
+
+// 专属地址只接受已登记的实时转写直通规则。拨号目标和模型始终来自服务端策略，
+// 不执行自定义模板，不从渠道配置提取任何鉴权或查询参数。
+func (p ASRPolicy) matchesDedicatedASR(base, rawSettings string) bool {
+	const suffix = ".cn-beijing.maas.aliyuncs.com"
+	host, ok := strings.CutPrefix(strings.TrimSuffix(base, "/"), "https://")
+	label, dedicated := strings.CutSuffix(host, suffix)
+	if !ok || !dedicated || !asrHostLabel.MatchString(label) || p.Model != asrModel ||
+		p.UpstreamURL != "wss://"+host+"/api-ws/v1/realtime" {
+		return false
+	}
+	var settings dto.ChannelOtherSettings
+	raw := []byte(rawSettings)
+	if common.AssertJSONObjectNoDuplicateKeys(raw) != nil || common.UnmarshalStrict(raw, &settings) != nil ||
+		settings.AdvancedCustom == nil || len(settings.AdvancedCustom.Routes) != 1 {
+		return false
+	}
+	r := settings.AdvancedCustom.Routes[0]
+	return r.IncomingPath == "/v1/realtime" && r.UpstreamPath == "/api-ws/v1/realtime?model={model}" &&
+		(r.Converter == "" || r.Converter == "none") && r.Auth == nil && !r.PassThroughBodyEnabled &&
+		(len(r.Models) == 0 || len(r.Models) == 1 && r.Models[0] == p.Model)
 }
 
 func asrSingleKey(raw string) bool {

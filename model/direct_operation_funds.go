@@ -71,6 +71,12 @@ func (a *directOperationAccount) checkTokenReserve(amount int) error {
 	return nil
 }
 
+// DirectWalletTrusted 只决定是否免预扣。钱包仍须覆盖估价，未知令牌不能推定为不限额。
+func DirectWalletTrusted(wallet int, token *Token, threshold float64) bool {
+	return token != nil && threshold > 0 && float64(wallet) > threshold &&
+		(token.UnlimitedQuota || float64(token.RemainQuota) > threshold)
+}
+
 // reserveOperationFunds 只改资金及令牌余额。操作记录由调用方在同一事务中写入。
 func reserveOperationFunds(tx *gorm.DB, op *DirectOperation, amount int, preference string, trustThreshold float64) error {
 	if amount < 0 || amount > common.MaxQuota {
@@ -122,8 +128,7 @@ func reserveOperationFunds(tx *gorm.DB, op *DirectOperation, amount int, prefere
 		}
 		next.Funding, next.SubscriptionID, next.Period = "wallet", 0, 0
 		// 阈值和余额使用主库锁定值比较，钱包必须先能覆盖初始估算。
-		if trustThreshold > 0 && float64(a.user.Quota) > trustThreshold &&
-			(a.token.UnlimitedQuota || float64(a.token.RemainQuota) > trustThreshold) {
+		if DirectWalletTrusted(a.user.Quota, &a.token, trustThreshold) {
 			reserved = 0
 			next.Trusted = true
 		}
@@ -209,6 +214,55 @@ func subscriptionOperationAllowance(sub *UserSubscription) int64 {
 	return max(limit-max(sub.AmountUsed, 0), 0)
 }
 
+// GetDirectSubscriptionsForQuote 按主库时间只读推算可用额度。一次读取订阅和重置规则，
+// 不触发订阅重置，也不把套餐缺失当作允许钱包回退。
+func GetDirectSubscriptionsForQuote(userID int) ([]SubscriptionSummary, error) {
+	nowMS, err := asrNow(DB)
+	if err != nil {
+		return nil, err
+	}
+	now := nowMS / 1000
+	var rows []struct {
+		UserSubscription
+		ResetPlanID             int
+		QuotaResetPeriod        string
+		QuotaResetCustomSeconds int64
+	}
+	err = DB.Table(DB.NamingStrategy.TableName("UserSubscription")+" AS s").
+		Select("s.*, p.id AS reset_plan_id, p.quota_reset_period, p.quota_reset_custom_seconds").
+		Joins("LEFT JOIN "+DB.NamingStrategy.TableName("SubscriptionPlan")+" AS p ON p.id = s.plan_id").
+		Where("s.user_id = ? AND s.status = ? AND s.start_time <= ? AND s.end_time > ?", userID, "active", now, now).
+		Order("s.end_time, s.id").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	subs := make([]SubscriptionSummary, 0, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		if row.ResetPlanID == 0 {
+			return nil, ErrDirectOperationInvalid
+		}
+		sub := &row.UserSubscription
+		// 与 maybeResetUserSubscriptionWithPlanTx 共用周期边界。报价只需判断是否已跨过
+		// 第一个边界，即使跨了多期，当前可用额也只恢复一次。
+		if sub.NextResetTime <= now {
+			base := sub.LastResetTime
+			if base <= 0 {
+				base = sub.StartTime
+			}
+			plan := SubscriptionPlan{QuotaResetPeriod: row.QuotaResetPeriod, QuotaResetCustomSeconds: row.QuotaResetCustomSeconds}
+			next := calcNextResetTime(time.Unix(base, 0), &plan, sub.EndTime)
+			if next > 0 && next <= now {
+				sub.AmountUsed = 0
+			} else if sub.NextResetTime > 0 {
+				return nil, ErrDirectOperationInvalid
+			}
+		}
+		subs = append(subs, SubscriptionSummary{Subscription: sub})
+	}
+	return subs, nil
+}
+
 func lockDirectOperationSubscription(tx *gorm.DB, op *DirectOperation) (*UserSubscription, error) {
 	if op.SystemTokenID <= 0 || op.CloudID == "" || op.Reserved < 0 || op.Reserved > common.MaxQuota {
 		return nil, ErrDirectOperationInvalid
@@ -251,7 +305,21 @@ func validateOperationFunds(tx *gorm.DB, op *DirectOperation) error {
 	if err != nil {
 		return err
 	}
-	return a.validateReservation(tx, op, sub)
+	if err := a.validateReservation(tx, op, sub); err != nil {
+		return err
+	}
+	if op.Reserved > 0 {
+		return nil
+	}
+	// 零估价和高余额免预扣都没有占款。沿用本事务锁定的原资金及令牌，
+	// 只复核仍有可用额，不重新选款、追加预扣或要求免预扣余额再次覆盖估价。
+	if err := a.checkTokenReserve(1); err != nil {
+		return err
+	}
+	if sub == nil && a.user.Quota <= 0 || sub != nil && subscriptionOperationAllowance(sub) == 0 {
+		return ErrDirectOperationFunds
+	}
+	return nil
 }
 
 func (a *directOperationAccount) validateReservation(tx *gorm.DB, op *DirectOperation, sub *UserSubscription) error {

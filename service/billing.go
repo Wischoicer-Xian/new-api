@@ -154,7 +154,8 @@ func isEmptyGenerationFailure(info *relaycommon.RelayInfo, usage *dto.Usage) boo
 // 即时操作以主库结清记录为准。原有结算回滚时只扣了预扣额。提交结果未知时保留预扣额和预期扣费金额，供管理员核对。
 func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, quota int, billable bool) (int, map[string]any) {
 	info.EmptyFailure = isEmptyGenerationFailure(info, usage)
-	if info.EmptyFailure && info.HasChannelMeta() && info.ChannelSetting.NoChargeEmptyFailure {
+	waived := info.EmptyFailure && info.HasChannelMeta() && info.ChannelSetting.NoChargeEmptyFailure
+	if waived {
 		quota, billable = 0, false
 	}
 	// 受限子 Key 只退不追：传给结算、消费日志与用量计数的必须是同一个封顶后金额。
@@ -163,6 +164,11 @@ func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 	operation := operationSession(info)
 	var operationID int64
 	if operation != nil {
+		// 计价为零与没有结算依据是两种情况。已发原单走中止流程只转待核，保留资金和令牌的预扣。
+		if !waived && !billable && quota == 0 && !confirmedZeroUsage(info) {
+			operation.Refund(ctx)
+			return operation.GetPreConsumedQuota(), nil
+		}
 		operation.mu.Lock()
 		operationID = operation.operation.ID
 		operation.operationBillable = billable
@@ -194,6 +200,16 @@ func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 		model.UpdateChannelUsedQuota(info.ChannelId, quota)
 	}
 	return quota, admin
+}
+
+func confirmedZeroUsage(info *relaycommon.RelayInfo) bool {
+	if info.Generation.Usage == nil || hasUsageCounts(info.Generation.Usage) {
+		return false
+	}
+	if info.StreamStatus != nil {
+		return info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
+	}
+	return !info.Generation.JSONUnfinished
 }
 
 // SettleBilling 执行调用方确定的最终扣款。不要在这里重新判断免扣费，

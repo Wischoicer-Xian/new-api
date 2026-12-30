@@ -62,6 +62,11 @@ func directLogReview(db *gorm.DB, op DirectOperation) error {
 	return errors.New("direct consume log requires review")
 }
 
+// 订阅承担的净额可能低于计量上限，审计始终使用原单的计量值。
+func (op DirectOperation) usageClamp() common.QuotaClamp {
+	return common.QuotaClamp{Op: op.UsageOverflowOp, Kind: common.QuotaClampOverflow, Original: op.UsageOverflow, Clamped: op.Charged}
+}
+
 // 日志表的原号没有唯一约束。只接受同一已结原单的唯一消费，退款、重复或错单均待核。
 func checkDirectLog(db *gorm.DB, op DirectOperation) (found, matches bool, err error) {
 	var logs []Log
@@ -73,14 +78,16 @@ func checkDirectLog(db *gorm.DB, op DirectOperation) (found, matches bool, err e
 	}
 	var other struct {
 		Admin struct {
-			OperationID int64 `json:"direct_operation_id"`
+			OperationID int64             `json:"direct_operation_id"`
+			Saturation  common.QuotaClamp `json:"quota_saturation"`
 		} `json:"admin_info"`
 	}
 	log := logs[0]
 	return true, len(logs) == 1 && log.Type == LogTypeConsume && log.RequestId == op.RequestID &&
 		log.UserId == op.UserID && log.TokenId == op.TokenID && log.ChannelId == op.ChannelID &&
 		log.Quota == op.NetCharge() && log.CreatedAt == op.UpdatedAt/1000 &&
-		common.UnmarshalJsonStr(log.Other, &other) == nil && other.Admin.OperationID == op.ID, nil
+		common.UnmarshalJsonStr(log.Other, &other) == nil && other.Admin.OperationID == op.ID &&
+		(op.UsageOverflowOp == "" || other.Admin.Saturation == op.usageClamp()), nil
 }
 
 // 返回值仅在本次实际新增并确认日志时为真，防止前台重复登记导出统计。
@@ -128,6 +135,9 @@ func projectDirectOperationLog(ctx context.Context, op DirectOperation, log *Log
 				clamp := common.QuotaClamp{Op: "QuotaFromDecimal", Kind: common.QuotaClampOverflow, Original: op.PolicyOverflow, Clamped: op.Charged}
 				other.SetAdmin("quota_saturation", clamp.AuditMap())
 			}
+		} else if op.UsageOverflowOp != "" {
+			clamp := op.usageClamp()
+			other.SetAdmin("quota_saturation", clamp.AuditMap())
 		}
 		modelName := op.Model
 		if token.Hidden {

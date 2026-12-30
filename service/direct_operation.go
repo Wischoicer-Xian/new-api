@@ -119,7 +119,19 @@ func (s *BillingSession) finishOperation(actual int) error {
 		return model.ErrDirectOperationInvalid
 	}
 	s.settlementDelta = actual - s.preConsumedQuota
-	if err := model.FinishDirectOperation(s.operation, actual, actual > 0 || s.operationBillable); err != nil {
+	// 中间计量可能被最终定价或免扣规则覆盖，只记录最终封顶的普通消费。
+	var clamp *common.QuotaClamp
+	if actual == common.MaxQuota {
+		clamp = s.relayInfo.QuotaClamp
+		if clamp != nil && math.IsInf(clamp.Original, 1) {
+			// 前台日志与恢复日志使用同一个可由 JSON 表示的下界。
+			snapshot := *clamp
+			snapshot.Original = math.MaxFloat64
+			clamp = &snapshot
+			s.relayInfo.QuotaClamp = clamp
+		}
+	}
+	if err := model.FinishDirectOperationWithClamp(s.operation, actual, actual > 0 || s.operationBillable, clamp); err != nil {
 		s.noteCommitUnknown("direct_settle", err)
 		return err
 	}

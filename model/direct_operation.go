@@ -24,6 +24,8 @@ type DirectOperation struct {
 	Charged           int
 	Applied           int
 	PolicyOverflow    float64 `json:"-"` // 仅在违规费取整超过计量上限时保存原始数值，便于中断后恢复审计。
+	UsageOverflowOp   string  `gorm:"size:16" json:"-"`
+	UsageOverflow     float64 `json:"-"` // 普通计量封顶前的数值，仅用于管理员审计，不参与扣款。
 	ExpiredRelease    int
 	Uncovered         int
 	PeriodChanged     bool

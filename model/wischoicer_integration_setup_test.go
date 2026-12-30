@@ -100,7 +100,8 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("mysql testcontainer connection string: %v", err)
 		}
-		dialector = gormmysql.Open(dsn)
+		// 与正式启动相同，重复建表时核对托管表真实的唯一索引。
+		dialector = mysqlMigrationDialector{gormmysql.Dialector{Config: &gormmysql.Config{DSN: dsn}}}
 		terminate = func(ctx context.Context) error { return container.Terminate(ctx) }
 	case string(common.DatabaseTypePostgreSQL):
 		databaseType = common.DatabaseTypePostgreSQL
@@ -199,7 +200,7 @@ func openExternalMySQLWischoicerIntegrationDB(t *testing.T, dsn string) *gorm.DB
 		}
 	})
 	cfg.DBName = name
-	db, err := openGormSilently(gormmysql.Open(cfg.FormatDSN()))
+	db, err := openGormSilently(mysqlMigrationDialector{gormmysql.Dialector{Config: &gormmysql.Config{DSN: cfg.FormatDSN()}}})
 	if err != nil {
 		t.Fatalf("open the isolated test database on MySQL: %v", err)
 	}

@@ -28,10 +28,35 @@ func effectiveBillingUsage(usage *dto.Usage) *dto.Usage {
 	return usage
 }
 
+// 上游明确给出总量或完整的输入、输出计数才能证明零用量。缺字段、null 和空对象都会被 DTO 解码成零。
+func reportedZeroUsage(raw ojson.Result) bool {
+	zero := func(key string) bool {
+		v := raw.Get(key)
+		return v.Type == ojson.Number && v.Num == 0
+	}
+	return zero("total_tokens") || zero("input_tokens") && zero("output_tokens") ||
+		zero("prompt_tokens") && zero("completion_tokens")
+}
+
+// billing_usage 只有能解析出实际计数才可作为依据，空的内层对象也不能证明零用量。
+func hasUsageCounts(usage *dto.Usage) bool {
+	if usage == nil {
+		return false
+	}
+	if dto.HasOpenAIUsageTokens(usage) {
+		return true
+	}
+	_, ok := usage.BillingUsage.CanonicalUsage()
+	return ok
+}
+
 // ObserveChatUsage 只累计计费用量。流式和非流式 Chat 使用同一规则，
 // 上游对象留给转换器和客户端，不回写结算时才需要的字段。
 func ObserveChatUsage(info *relaycommon.RelayInfo, src *dto.Usage, raw ojson.Result) {
 	if src == nil {
+		return
+	}
+	if operationSession(info) != nil && !hasUsageCounts(src) && !reportedZeroUsage(raw) {
 		return
 	}
 	g := &info.Generation
@@ -117,6 +142,13 @@ func clearCacheRead(usage *dto.Usage) {
 // 合并写入独立对象，避免给客户端返回的 usage 增加字段或重复计算累计快照。
 func usageForSettlement(info *relaycommon.RelayInfo, usage *dto.Usage) *dto.Usage {
 	reported := info.Generation.Usage
+	// 即时生成在转换前采集上游用量。没有实际输出或计数时，适配器补的输入估算
+	// 不能单独作为消费依据，也不能覆盖终态明确报告的零用量。工具费仍单独计价。
+	if operationSession(info) != nil && !hasUsageCounts(reported) {
+		if usage == nil || info.GetEstimatePromptTokens() > 0 && !info.Generation.HasOutput && !hasBillableOutput(info, usage) {
+			return &dto.Usage{}
+		}
+	}
 	if reported == nil {
 		return usage
 	}

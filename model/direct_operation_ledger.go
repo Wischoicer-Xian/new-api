@@ -251,7 +251,26 @@ func IncreaseDirectOperation(op *DirectOperation, target int) error {
 // 收到确切用量先保存结算目标。进程在两次提交之间退出，回收器可按同一目标继续。
 // 尚未获得用量的 sending 记录不会被当作零消费。
 func FinishDirectOperation(op *DirectOperation, actual int, billable bool) error {
-	return settleDirectOutcome(context.Background(), op, actual, billable, "", nil, 0)
+	return FinishDirectOperationWithClamp(op, actual, billable, nil)
+}
+
+// FinishDirectOperationWithClamp 将普通计量封顶证据和结算目标一起提交。不能从扣款金额推断封顶。
+func FinishDirectOperationWithClamp(op *DirectOperation, actual int, billable bool, clamp *common.QuotaClamp) error {
+	target := directSettlementTarget{charged: actual, billable: billable}
+	if clamp != nil {
+		if actual != common.MaxQuota || clamp.Clamped != actual || clamp.Kind != common.QuotaClampOverflow ||
+			!(clamp.Original >= float64(actual)) {
+			return ErrDirectOperationInvalid
+		}
+		switch clamp.Op {
+		case "QuotaFromDecimal", "QuotaRound", "QuotaFromFloat":
+			target.usageOverflowOp = clamp.Op
+			target.usageOverflow = math.Min(math.MaxFloat64, clamp.Original)
+		default:
+			return ErrDirectOperationInvalid
+		}
+	}
+	return target.settle(context.Background(), op, nil)
 }
 
 // ResolveDirectFailure 只接受明确的原请求免扣或既有收费规则。未知结果仍由 AbortDirectOperation 转入待核。
@@ -279,8 +298,22 @@ func ResolveDirectFailure(op *DirectOperation, reason string, amount int, clamp 
 	return settleDirectOutcome(context.Background(), op, amount, amount > 0, reason, nil, overflow)
 }
 
+type directSettlementTarget struct {
+	charged         int
+	billable        bool
+	disposition     string
+	policyOverflow  float64
+	usageOverflowOp string
+	usageOverflow   float64
+}
+
 func settleDirectOutcome(ctx context.Context, op *DirectOperation, actual int, billable bool, disposition string, decision *directReviewDecision, overflow float64) error {
-	if actual < 0 || actual > common.MaxQuota {
+	target := directSettlementTarget{charged: actual, billable: billable, disposition: disposition, policyOverflow: overflow}
+	return target.settle(ctx, op, decision)
+}
+
+func (target directSettlementTarget) settle(ctx context.Context, op *DirectOperation, decision *directReviewDecision) error {
+	if target.charged < 0 || target.charged > common.MaxQuota {
 		return ErrDirectOperationInvalid
 	}
 	err := updateDirectOperation(ctx, op, false, func(tx *gorm.DB, row *DirectOperation, now int64) error {
@@ -291,7 +324,9 @@ func settleDirectOutcome(ctx context.Context, op *DirectOperation, actual int, b
 		}
 		switch row.State {
 		case DirectSettling, DirectSettled, DirectRefunded:
-			if row.Disposition != disposition || row.PolicyOverflow != overflow || row.Charged != actual || row.Billable != billable || row.State == DirectRefunded && disposition == "" {
+			if row.Disposition != target.disposition || row.PolicyOverflow != target.policyOverflow ||
+				row.UsageOverflowOp != target.usageOverflowOp || row.UsageOverflow != target.usageOverflow ||
+				row.Charged != target.charged || row.Billable != target.billable || row.State == DirectRefunded && target.disposition == "" {
 				return ErrDirectOperationInvalid
 			}
 			return nil
@@ -305,11 +340,13 @@ func settleDirectOutcome(ctx context.Context, op *DirectOperation, actual int, b
 				row.ReviewEvidence = decision.EvidenceDigest
 				row.ReviewedAt = now
 			}
-			row.Disposition = disposition
-			row.PolicyOverflow = overflow
+			row.Disposition = target.disposition
+			row.PolicyOverflow = target.policyOverflow
+			row.UsageOverflowOp = target.usageOverflowOp
+			row.UsageOverflow = target.usageOverflow
 			row.State = DirectSettling
-			row.Charged = actual
-			row.Billable = billable
+			row.Charged = target.charged
+			row.Billable = target.billable
 			row.LeaseUntil = now
 			row.RecoveryAfter = 0
 			return nil
