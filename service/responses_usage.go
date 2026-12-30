@@ -309,10 +309,16 @@ func (a *ResponsesUsageAccumulator) observeUsage(event *dto.ResponsesStreamRespo
 		if event.Type == "response.completed" || event.Type == "response.done" {
 			a.terminalZero = (status == "" || status == "completed") && reportedZeroUsage(rawUsage)
 		}
-		if a.stagedInput != nil && (src.InputTokens > 0 || src.OutputTokens > 0) {
-			// 先合入早期输入，终态可覆盖计数或明确清零缓存。
-			dto.MergeUsageNonZero(a.usage, a.stagedInput)
-			a.stagedInput = nil
+		if a.stagedInput != nil {
+			// 保留原生终态的独立计数。仅修正缓存的末帧也要覆盖阶段快照，
+			// 否则后续用实际输出补计时会再次套用早期的缓存折扣。
+			if v := reportedCacheRead(rawUsage); v.Exists() && v.Num == 0 {
+				clearCacheRead(a.stagedInput)
+			}
+			if src.InputTokens > 0 || src.OutputTokens > 0 || src.BillingUsage != nil && dto.HasOpenAIUsageTokens(src.BillingUsage.OpenAIUsage) {
+				dto.MergeUsageNonZero(a.usage, a.stagedInput)
+				a.stagedInput = nil
+			}
 		}
 	}
 	a.info.Generation.HasOutput = a.info.Generation.HasOutput || UsageHasOutputTokens(src)
