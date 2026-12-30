@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -49,7 +50,13 @@ func (ASRGroup) TableName() string { return "realtime_asr_groups" }
 // 业务标识按原始字节区分大小写。索引用定长小写十六进制，避免依赖各库的默认排序规则。
 func asrExactKey(id string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(id))) }
 
-func (g *ASRGroup) BeforeCreate(*gorm.DB) error {
+func (g *ASRGroup) BeforeCreate(tx *gorm.DB) error {
+	// 在建组事务内锁定原账户，与硬删串行。身份预检后若已有删除先提交，不再插入空组。
+	if g.State == "pending" {
+		if err := lockForUpdate(tx).Select("id").Take(&User{}, "id = ?", g.OwnerID).Error; err != nil {
+			return err
+		}
+	}
 	g.OperationKey, g.RunKey = asrExactKey(g.OperationID), asrExactKey(g.RunID)
 	return nil
 }
@@ -141,6 +148,42 @@ func (c ASRConfig) Valid() bool {
 		c.QuotaPerSecond > 0 && c.QuotaPerSecond < common.MaxQuota/5 && c.Quote.supports(c.QuotaPerSecond)
 }
 
+// LookupASRIdentity 核对系统令牌与产品托管关系。查单和原单收尾各自判断仍需满足的权限。
+func LookupASRIdentity(db *gorm.DB, ownerID, tokenID int, productCode string) (WischoicerIdentity, error) {
+	if db == nil {
+		return WischoicerIdentity{}, ErrASRUnavailable
+	}
+	if ownerID <= 0 || tokenID <= 0 || !directQuotaProduct(productCode) {
+		return WischoicerIdentity{}, ErrASRRevoked
+	}
+	var ids []WischoicerIdentity
+	err := db.Select("cloud_id", "user_id", "token_id", "revoked_at", "user_group", "quota_write_mode").
+		Where("user_id = ? OR token_id = ?", ownerID, tokenID).Limit(2).Find(&ids).Error
+	if err != nil {
+		return WischoicerIdentity{}, err
+	}
+	if len(ids) != 1 {
+		return WischoicerIdentity{}, ErrASRRevoked
+	}
+	id := ids[0]
+	if id.UserID != ownerID || id.TokenID != tokenID ||
+		!ValidCloudID(id.CloudID) || !strings.HasPrefix(id.CloudID, "p:"+productCode+":") {
+		return WischoicerIdentity{}, ErrASRRevoked
+	}
+	return id, nil
+}
+
+func (c ASRConfig) requireDirectIdentity(db *gorm.DB) error {
+	id, err := LookupASRIdentity(db, c.OwnerID, c.TokenID, c.ProductCode)
+	if err != nil {
+		return err
+	}
+	if id.RevokedAt != 0 || id.UserGroup != c.Group || !id.UsesDirectQuota() {
+		return ErrASRRevoked
+	}
+	return nil
+}
+
 // 许可不能因事务阻塞而被延长。Postgres 的 NOW 是事务起点，这里读取当前时钟。
 func asrNow(tx *gorm.DB) (int64, error) {
 	query := "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)"
@@ -165,10 +208,13 @@ func (s *ASRStore) Begin(ctx context.Context) error {
 	if !c.Valid() {
 		return ErrASRInvalid
 	}
-	if common.BatchUpdateEnabled {
+	if DB == nil {
 		return ErrASRUnavailable
 	}
 	db := DB.WithContext(ctx)
+	if err := c.requireDirectIdentity(db); err != nil {
+		return err
+	}
 	now, err := asrNow(db)
 	if err != nil {
 		return err
@@ -228,7 +274,7 @@ func asrView(l []ASRStream) []asrlive.Stream {
 
 func (s *ASRStore) Open(ctx context.Context, in asrlive.Open) ([]asrlive.Stream, error) {
 	c := s.cfg
-	if common.BatchUpdateEnabled || !c.Valid() {
+	if DB == nil || !c.Valid() {
 		return nil, ErrASRUnavailable
 	}
 	if !asrID.MatchString(in.OperationID) || !asrID.MatchString(in.RunID) || in.Epoch <= 0 || in.Model != c.Model || in.SampleRate != 16000 || in.Channels != 1 || in.Format != "pcm" {
@@ -256,6 +302,9 @@ func (s *ASRStore) Open(ctx context.Context, in asrlive.Open) ([]asrlive.Stream,
 		}
 		if owner.Status != common.UserStatusEnabled {
 			return ErrASRRevoked
+		}
+		if err := c.requireDirectIdentity(tx); err != nil {
+			return err
 		}
 		g, err := s.group(tx)
 		if err != nil {

@@ -2,9 +2,7 @@ package model
 
 import (
 	"context"
-	"errors"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -25,7 +23,7 @@ type asrAccount struct {
 }
 
 func (a *asrAccount) lock(tx *gorm.DB, c ASRConfig) error {
-	if err := lockForUpdate(tx.Unscoped()).Select("id", "status", "group", "quota", "setting", "deleted_at").First(&a.user, c.OwnerID).Error; err != nil {
+	if err := lockForUpdate(tx.Unscoped()).Select("id", "status", "role", "group", "quota", "setting", "deleted_at").First(&a.user, c.OwnerID).Error; err != nil {
 		return err
 	}
 	if err := lockForUpdate(tx.Unscoped()).Where("id=? AND user_id=?", c.TokenID, c.OwnerID).First(&a.token).Error; err != nil {
@@ -34,32 +32,30 @@ func (a *asrAccount) lock(tx *gorm.DB, c ASRConfig) error {
 	return nil
 }
 
-// 新许可按托管账户、令牌、订阅共同约束。授权失效后仍允许按原路径释放。
-func (a *asrAccount) sources(tx *gorm.DB, c ASRConfig, now int64) ([]asrFunding, error) {
+// 新许可核对已经锁定的账户及令牌，并确认仍属于配置的直接写账产品。
+func (a *asrAccount) authorize(tx *gorm.DB, c ASRConfig, now int64) error {
 	u, t := a.user, a.token
-	if u.DeletedAt.Valid || u.Status != common.UserStatusEnabled || u.Group != c.Group ||
-		t.DeletedAt.Valid || t.Status != common.TokenStatusEnabled && t.Status != common.TokenStatusExhausted ||
+	if u.DeletedAt.Valid || u.Status != common.UserStatusEnabled || u.Role != common.RoleCommonUser || u.Group != c.Group ||
+		t.DeletedAt.Valid || !t.Hidden || t.Status != common.TokenStatusEnabled && t.Status != common.TokenStatusExhausted ||
 		t.StrictQuotaCap || t.ExpiredTime != -1 && t.ExpiredTime <= now/1000 ||
-		t.Group != "" && t.Group != c.Group || t.ModelLimitsEnabled && !t.GetModelLimitsMap()[c.Model] {
-		return nil, ErrASRRevoked
+		t.Group != "" || t.ModelLimitsEnabled && !t.GetModelLimitsMap()[c.Model] {
+		return ErrASRRevoked
 	}
-	var ident WischoicerIdentity
-	if err := tx.Where("user_id=? AND token_id=? AND revoked_at=0", u.Id, t.Id).Take(&ident).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrASRRevoked
-		}
-		return nil, err
-	}
-	if !ValidCloudID(ident.CloudID) || !strings.HasPrefix(ident.CloudID, "p:"+c.ProductCode+":") || ident.UserGroup != c.Group {
-		return nil, ErrASRRevoked
+	if err := c.requireDirectIdentity(tx); err != nil {
+		return err
 	}
 	var active int64
 	if err := tx.Model(&Channel{}).Where("id=? AND status=?", c.ChannelID, common.ChannelStatusEnabled).Count(&active).Error; err != nil {
-		return nil, err
+		return err
 	}
 	if active != 1 {
-		return nil, ErrASRRevoked
+		return ErrASRRevoked
 	}
+	return nil
+}
+
+func (a *asrAccount) sources(tx *gorm.DB, now int64) ([]asrFunding, error) {
+	u := a.user
 	var subs []UserSubscription
 	if err := lockForUpdate(tx).Where("user_id=? AND status=? AND start_time<=? AND end_time>?", u.Id, "active", now/1000, now/1000).Order("end_time,id").Find(&subs).Error; err != nil {
 		return nil, err
@@ -186,6 +182,9 @@ func (a *asrAccount) apply(tx *gorm.DB, amounts map[int]int64, periods map[int]i
 		return ErrASRUnavailable
 	}
 	if common.RedisEnabled {
+		if common.RDB == nil {
+			return ErrASRUnavailable
+		}
 		walletID := 0
 		if a.walletDelta != 0 {
 			walletID = a.user.Id
@@ -198,15 +197,6 @@ func (a *asrAccount) apply(tx *gorm.DB, amounts map[int]int64, periods map[int]i
 	return nil
 }
 
-// 提交回执缺失时不能重放增量。只使发生变动的旧代计数或无代次的初始快照失效，
-// 其他请求已从主库重新装载并使用的新代计数须保留。
-const asrInvalidateGeneration = `
-if redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 1 then return 0 end
-local current = redis.call('HGET', KEYS[1], 'QuotaGeneration')
-if current and current ~= ARGV[1] then return 0 end
-return redis.call('DEL', KEYS[1])
-`
-
 func (a *asrAccount) invalidateCache() {
 	if !common.RedisEnabled || a.tokenDelta == 0 {
 		return
@@ -214,7 +204,7 @@ func (a *asrAccount) invalidateCache() {
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	invalidate := func(key, generation, kind string, id int) {
-		if err := common.RDB.Eval(ctx, asrInvalidateGeneration, []string{key}, generation).Err(); err != nil {
+		if err := common.RDB.Eval(ctx, invalidateQuotaGeneration, []string{key}, generation).Err(); err != nil {
 			common.SysError(common.LogText("ASR quota cache invalidation failed: %s", quotaCacheObject(kind, id)))
 		}
 	}

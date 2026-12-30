@@ -276,15 +276,15 @@ func applyTokenQuotaDelta(tx *gorm.DB, id, delta int) error {
 	return nil
 }
 
-func reserveUserQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&User{}).
+func reserveUserQuotaDB(db *gorm.DB, id int, quota int) (bool, error) {
+	result := db.Model(&User{}).
 		Where("id = ? AND quota >= ?", id, quota).
 		Update("quota", gorm.Expr("quota - ?", quota))
 	return result.RowsAffected == 1, result.Error
 }
 
-func reserveTokenQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&Token{}).
+func reserveTokenQuotaDB(db *gorm.DB, id int, quota int) (bool, error) {
+	result := db.Model(&Token{}).
 		Where("id = ? AND remain_quota >= ?", id, quota).
 		Updates(map[string]any{
 			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
@@ -292,6 +292,44 @@ func reserveTokenQuotaDB(id int, quota int) (bool, error) {
 			"accessed_time": common.GetTimestamp(),
 		})
 	return result.RowsAffected == 1, result.Error
+}
+
+// 直接账户只允许主库决定是否预占。更新未命中时区分主体消失和余额不足，
+// 并独立识别提交结果不明，禁止按“未扣款”重试。
+func (owner quotaOwner) reserveDirectQuota(token *SettlementToken, amount int, unlimited bool) (bool, error) {
+	walletID := owner.userID
+	if token != nil {
+		walletID = 0
+	}
+	counter := captureDirectQuotaCache(walletID, token)
+	var reserved bool
+	err := settlementTransaction(func(tx *gorm.DB) error {
+		scope := owner.activeQuotaScope(tx)
+		var err error
+		if token != nil {
+			scope = scope.Where("user_id = ? AND unlimited_quota = ? AND status = ? AND (expired_time = -1 OR expired_time >= ?)", owner.userID, unlimited, common.TokenStatusEnabled, common.GetTimestamp())
+			if unlimited {
+				err = applyTokenQuotaDelta(scope, owner.tokenID, -amount)
+				reserved = err == nil
+			} else {
+				reserved, err = reserveTokenQuotaDB(scope.Session(&gorm.Session{}), owner.tokenID, amount)
+				if err == nil && !reserved {
+					return scope.Select("id").Take(&Token{}, "id = ?", owner.tokenID).Error
+				}
+			}
+		} else {
+			scope = scope.Where("status = ?", common.UserStatusEnabled)
+			reserved, err = reserveUserQuotaDB(scope.Session(&gorm.Session{}), owner.userID, amount)
+			if err == nil && !reserved {
+				return scope.Select("id").Take(&User{}, "id = ?", owner.userID).Error
+			}
+		}
+		return err
+	})
+	if reserved {
+		counter.finish(-int64(amount), err)
+	}
+	return reserved && err == nil, err
 }
 
 // TryReserveUserQuota atomically checks and deducts a user's wallet quota.
@@ -304,8 +342,16 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 	if quota == 0 {
 		return true, nil
 	}
+	owner, err := lookupQuotaOwner(DB, id, 0, true)
+	direct := owner.direct
+	if err != nil {
+		return false, err
+	}
+	if direct {
+		return owner.reserveDirectQuota(nil, quota, false)
+	}
 	if !common.RedisEnabled {
-		return reserveUserQuotaDB(id, quota)
+		return reserveUserQuotaDB(DB, id, quota)
 	}
 
 	result, generation, err := cacheTryReserveUserQuota(id, int64(quota))
@@ -318,17 +364,17 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 		if err != nil {
 			common.SysLog(common.LogText("user quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
-		return reserveUserQuotaDB(id, quota)
+		return reserveUserQuotaDB(DB, id, quota)
 	}
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
 	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
-		return true, nil
+		err = owner.enqueueQuota(-quota, 0)
+		return err == nil, err
 	}
 
-	reserved, err := reserveUserQuotaDB(id, quota)
+	reserved, err := reserveUserQuotaDB(DB, id, quota)
 	if reserved && err == nil {
 		return true, nil
 	}
@@ -357,11 +403,19 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	if quota == 0 {
 		return true, nil
 	}
+	owner, err := lookupQuotaOwner(DB, 0, id, true)
+	direct := owner.direct
+	if err != nil {
+		return false, err
+	}
+	if direct {
+		return owner.reserveDirectQuota(&SettlementToken{ID: id, Key: key}, quota, unlimited)
+	}
 	if unlimited {
 		return true, DecreaseTokenQuota(id, key, quota)
 	}
 	if !common.RedisEnabled {
-		return reserveTokenQuotaDB(id, quota)
+		return reserveTokenQuotaDB(DB, id, quota)
 	}
 
 	batch := common.BatchUpdateEnabled
@@ -375,19 +429,19 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		if err != nil {
 			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", quotaCacheObject("token", id)))
 		}
-		return reserveTokenQuotaDB(id, quota)
+		return reserveTokenQuotaDB(DB, id, quota)
 	}
 	if result == cacheQuotaInsufficient {
 		return false, nil
 	}
 	if batch {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return true, nil
+		err = owner.enqueueQuota(0, -quota)
+		return err == nil, err
 	}
 
 	// 即时写账也必须带余额条件：Redis 已接受预占，但并发写入可能已经
 	// 让主库余额不足；此时不能把余额扣成负数。
-	reserved, err := reserveTokenQuotaDB(id, quota)
+	reserved, err := reserveTokenQuotaDB(DB, id, quota)
 	if reserved && err == nil {
 		return true, nil
 	}

@@ -73,7 +73,17 @@ func TestRefundSubscriptionPreConsumeDatabaseMatrix(t *testing.T) {
 				assert.NoError(t, db.Migrator().DropTable(&SubscriptionPreConsumeRecord{}, &UserSubscription{}))
 				assert.NoError(t, pool.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&UserSubscription{}, &SubscriptionPreConsumeRecord{}))
+			require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &DirectQuotaAccount{}))
+			identityTable := db.NamingStrategy.TableName("WischoicerIdentity")
+			require.NoError(t, db.Table(identityTable).AutoMigrate(&WischoicerIdentity{}))
+			operationTable := db.NamingStrategy.TableName("DirectOperation")
+			require.NoError(t, db.Table(operationTable).AutoMigrate(&DirectOperation{}))
+			groupTable := db.NamingStrategy.TableName("RealtimeAsrGroup")
+			require.NoError(t, db.Table(groupTable).AutoMigrate(&ASRGroup{}))
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(groupTable, operationTable, identityTable, &DirectQuotaAccount{}, &User{}, &Token{}))
+			})
+			require.NoError(t, db.Create(&User{Id: 1, Username: "refund-tester", AffCode: "refund"}).Error)
 			sub := UserSubscription{UserId: 1, AmountTotal: 100, AmountUsed: 70, Status: "active"}
 			seedSubscriptionResetSub(t, &sub)
 			record := SubscriptionPreConsumeRecord{

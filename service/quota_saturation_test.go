@@ -13,6 +13,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,7 +53,11 @@ func TestCalcViolationFeeQuotaSaturates(t *testing.T) {
 	common.QuotaPerUnit = 500_000
 	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
 
-	require.Equal(t, common.MaxQuota, calcViolationFeeQuota(1e20, 1))
+	quota, clamp := calcViolationFeeQuota(1e20, 1)
+	require.NotNil(t, clamp)
+	assert.Equal(t, common.MaxQuota, quota)
+	assert.Equal(t, common.QuotaClampOverflow, clamp.Kind)
+	assert.Equal(t, quota, clamp.Clamped)
 }
 
 func TestCalcOpenRouterCacheCreateTokensDoesNotWrap(t *testing.T) {

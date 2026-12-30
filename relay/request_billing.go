@@ -7,7 +7,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
-	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -56,8 +55,8 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
 	if priceData.FreeModel {
-		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
-		return nil
+		// 基础估价为零仍可能有工具费。即时账户要登记原单并选择资金来源。
+		return service.PrepareFreeGeneration(c, info)
 	}
 	return service.PreConsumeBilling(c, quota, info)
 }
@@ -69,6 +68,9 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 		return nil
 	}
 	apiErr = service.NormalizeViolationFeeError(apiErr)
+	if service.HandleDirectFailure(c, info, apiErr) {
+		return apiErr
+	}
 	if info.Billing != nil {
 		info.Billing.Refund(c)
 	}
@@ -82,6 +84,7 @@ func WaiveEmptyStreamFailure(c *gin.Context, info *relaycommon.RelayInfo) *types
 	if !info.ChannelSetting.NoChargeEmptyFailure || !info.StreamStatus.EndedWithoutEvent() {
 		return nil
 	}
+	service.NoteDirectWaiver(info)
 	message := i18n.T(c, i18n.MsgRelayUpstreamNoOutput)
 	if text := info.StreamStatus.NonEventText(); text != "" {
 		detail := text

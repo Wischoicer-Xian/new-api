@@ -100,7 +100,8 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("mysql testcontainer connection string: %v", err)
 		}
-		dialector = gormmysql.Open(dsn)
+		// 与正式启动相同，重复建表时核对托管表真实的唯一索引。
+		dialector = mysqlMigrationDialector{gormmysql.Dialector{Config: &gormmysql.Config{DSN: dsn}}}
 		terminate = func(ctx context.Context) error { return container.Terminate(ctx) }
 	case string(common.DatabaseTypePostgreSQL):
 		databaseType = common.DatabaseTypePostgreSQL
@@ -199,7 +200,7 @@ func openExternalMySQLWischoicerIntegrationDB(t *testing.T, dsn string) *gorm.DB
 		}
 	})
 	cfg.DBName = name
-	db, err := openGormSilently(gormmysql.Open(cfg.FormatDSN()))
+	db, err := openGormSilently(mysqlMigrationDialector{gormmysql.Dialector{Config: &gormmysql.Config{DSN: cfg.FormatDSN()}}})
 	if err != nil {
 		t.Fatalf("open the isolated test database on MySQL: %v", err)
 	}
@@ -265,6 +266,7 @@ func closeSilently(db *gorm.DB) {
 // user_subscriptions, so the integration DB must migrate these for the concurrency matrix.
 // TokenQuotaAdjustment 是令牌幂等调额流水，TokenQuotaHold 是在途预占，随 Token 一起建。
 var wischoicerIntegrationModels = []any{
+	&WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{},
 	&User{},
 	&TopUp{},
 	&WischoicerRechargeCredit{},

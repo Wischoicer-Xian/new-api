@@ -23,7 +23,7 @@ type asrLedger struct {
 }
 
 func (s *ASRStore) update(ctx context.Context, funds bool, fn func(*gorm.DB, *asrLedger) error) error {
-	if common.BatchUpdateEnabled {
+	if DB == nil {
 		return ErrASRUnavailable
 	}
 	var l asrLedger
@@ -274,7 +274,7 @@ func (l *asrLedger) checkFunding(sources []asrFunding) error {
 }
 
 func (l *asrLedger) extend(tx *gorm.DB, c ASRConfig, remaining int64) (int64, error) {
-	sources, err := l.account.sources(tx, c, l.now)
+	sources, err := l.account.sources(tx, l.now)
 	if err != nil {
 		return 0, err
 	}
@@ -342,6 +342,9 @@ func (s *ASRStore) Prepare(ctx context.Context) error {
 		if l.g.State != "open" || l.now >= l.g.LeaseUntil || len(l.lines) == 0 {
 			return ErrASRRevoked
 		}
+		if err := l.account.authorize(tx, s.cfg, l.now); err != nil {
+			return err
+		}
 		if _, err := l.extend(tx, s.cfg, 0); err != nil {
 			return err
 		}
@@ -355,8 +358,8 @@ func (s *ASRStore) Prepare(ctx context.Context) error {
 	})
 }
 
-func (l *asrLedger) activate(tx *gorm.DB, c ASRConfig) (int64, error) {
-	sources, err := l.account.sources(tx, c, l.now)
+func (l *asrLedger) activate(tx *gorm.DB) (int64, error) {
+	sources, err := l.account.sources(tx, l.now)
 	if err != nil {
 		return 0, err
 	}
@@ -392,7 +395,14 @@ func (s *ASRStore) Grant(ctx context.Context, prev int64, sent map[string]int64)
 		if g.GrantSeq > 0 && g.GrantUntil <= l.now {
 			return ErrASRRevoked
 		}
+		if err := l.account.authorize(tx, s.cfg, l.now); err != nil {
+			return err
+		}
 		if g.GrantSeq == prev+1 && g.GrantDigest == digest {
+			// 重放只复核原许可尚未用完的订阅，不重新选资金来源、预占或延长截止时间。
+			if err := l.checkReserved(lockForUpdate(tx)); err != nil {
+				return err
+			}
 			result = asrlive.Grant{GrantSeq: g.GrantSeq, ExpiresAt: asrUTCFromMillis(g.GrantUntil), Streams: asrView(l.lines)}
 			return nil
 		}
@@ -407,7 +417,7 @@ func (s *ASRStore) Grant(ctx context.Context, prev int64, sent map[string]int64)
 					return ErrASRInvalid
 				}
 			}
-			deadline, err = l.activate(tx, s.cfg)
+			deadline, err = l.activate(tx)
 		} else {
 			if err := l.progress(tx, sent, false); err != nil {
 				return err

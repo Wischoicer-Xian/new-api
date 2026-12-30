@@ -104,7 +104,7 @@ func TestWaiveEmptyStreamFailure(t *testing.T) {
 func TestPrepareRequestBillingStrictCapTieredModelStaysWithinBalance(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaHold{}))
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.TokenQuotaHold{}))
 	previousRedis, previousCountToken := common.RedisEnabled, constant.CountToken
 	common.RedisEnabled, constant.CountToken = false, false
 	t.Cleanup(func() {
@@ -176,7 +176,7 @@ func TestPrepareRequestBillingStrictCapTieredModelStaysWithinBalance(t *testing.
 func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{},
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{},
 		&model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
 	require.NoError(t, model.PurgeSubscriptionPlanCache())
 	previousRedis, previousBatch := common.RedisEnabled, common.BatchUpdateEnabled
@@ -474,7 +474,7 @@ func TestPrepareRequestBillingMatchesTextQuote(t *testing.T) {
 func TestPrepareRequestBillingMatchesTextQuoteWhenTokenBalanceIsNotFlushed(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{}))
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.TokenQuotaHold{}, &model.UserSubscription{}))
 	model.InitCol()
 	previousRedis, previousBatch, previousCountToken := common.RedisEnabled, common.BatchUpdateEnabled, constant.CountToken
 	savedRatio, savedCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()

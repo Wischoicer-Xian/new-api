@@ -160,9 +160,6 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 
 	err = PostConsumeQuota(relayInfo, quota, 0, false)
 	if err != nil {
-		if errors.Is(err, model.ErrSettlementCommitUnknown) {
-			relayInfo.RealtimeCommitUnknown = true
-		}
 		return 0, err
 	}
 	// Final usage includes this response. Both the session and the fallback
@@ -424,6 +421,17 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
 }
 
+var errTokenQuotaInsufficient = errors.New("token quota is not enough")
+
+func insufficientTokenQuota(info *relaycommon.RelayInfo, quota int) error {
+	token, err := model.GetTokenForQuotaDecision(info.TokenId, info.UserId)
+	if err != nil || token == nil {
+		// 条件预扣被拒，后续读取失败时不可推测余额。
+		return fmt.Errorf("%w, need quota: %s", errTokenQuotaInsufficient, logger.FormatQuota(quota))
+	}
+	return fmt.Errorf("%w, token remain quota: %s, need quota: %s", errTokenQuotaInsufficient, logger.FormatQuota(token.RemainQuota), logger.FormatQuota(quota))
+}
+
 func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
@@ -453,16 +461,10 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 		if err != nil {
 			return err
 		}
-		if reserved {
-			relayInfo.StrictQuotaHoldID = holdID
-		}
 		if !reserved {
-			remainQuota := 0
-			if token, tokenErr := model.GetTokenByKey(relayInfo.TokenKey, false); tokenErr == nil && token != nil {
-				remainQuota = token.RemainQuota
-			}
-			return fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(remainQuota), logger.FormatQuota(quota))
+			return insufficientTokenQuota(relayInfo, quota)
 		}
+		relayInfo.StrictQuotaHoldID = holdID
 		return nil
 	}
 	// 原子预扣：检查与扣减在同一操作中完成，并发请求不可能同时通过检查后超扣。
@@ -471,11 +473,7 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 		return err
 	}
 	if !reserved {
-		remainQuota := 0
-		if token, tokenErr := model.GetTokenByKey(relayInfo.TokenKey, false); tokenErr == nil && token != nil {
-			remainQuota = token.RemainQuota
-		}
-		return fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(remainQuota), logger.FormatQuota(quota))
+		return insufficientTokenQuota(relayInfo, quota)
 	}
 	return nil
 }
@@ -483,16 +481,32 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 // PostConsumeQuota 执行钱包或订阅的额度变动，quota 是差额，负值用于退回预扣。
 // 无输出失败的免扣费判断须在 settleUsageQuota 中完成，不能在这里把差额清零。
 func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool) error {
+	if relayInfo.RealtimeCommitUnknown {
+		return model.ErrSettlementCommitUnknown
+	}
 	token := settlementToken(relayInfo)
+	var err error
 	if relayInfo.BillingSource == BillingSourceSubscription {
 		if relayInfo.SubscriptionId == 0 {
 			return errors.New("subscription id is missing")
 		}
-		if err := model.PostConsumeSubscriptionQuota(relayInfo.SubscriptionId, int64(quota), token); err != nil {
-			return err
+		err = model.PostConsumeSubscriptionQuota(relayInfo.SubscriptionId, int64(quota), token)
+		if err == nil {
+			relayInfo.SubscriptionPostDelta += int64(quota)
 		}
-		relayInfo.SubscriptionPostDelta += int64(quota)
-	} else if err := model.SettleWalletQuota(relayInfo.UserId, quota, token); err != nil {
+	} else {
+		err = model.SettleWalletQuota(relayInfo.UserId, quota, token)
+	}
+	if err != nil {
+		if errors.Is(err, model.ErrSettlementCommitUnknown) {
+			// 同时保护实时请求和没有计费会话的后备调用方。
+			relayInfo.RealtimeCommitUnknown = true
+			funding := BillingSourceWallet
+			if relayInfo.BillingSource == BillingSourceSubscription {
+				funding = BillingSourceSubscription
+			}
+			logBillingCommitUnknown(relayInfo.RequestId, funding, "post_consume")
+		}
 		return err
 	}
 

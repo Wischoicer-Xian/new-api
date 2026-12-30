@@ -333,7 +333,7 @@ func (p ASRPolicy) resolve(ctx context.Context, b *asrBinding, bearer string) (A
 		p.Group == "" || p.Group == "auto" || !utf8.ValidString(p.Group) || len(p.Group) > 64 || strings.TrimSpace(p.Group) != p.Group {
 		return ASRAccess{}, model.ErrASRUnavailable
 	}
-	if !b.readOnly && (common.BatchUpdateEnabled || common.RedisEnabled && common.RDB == nil || p.ChannelID <= 0 || p.UpstreamURL == "") {
+	if !b.readOnly && (common.RedisEnabled && common.RDB == nil || p.ChannelID <= 0 || p.UpstreamURL == "") {
 		return ASRAccess{}, model.ErrASRUnavailable
 	}
 	// 只按固定编号读数据库，不把任何密钥放进 SQL、缓存或错误文本。
@@ -355,13 +355,16 @@ func (p ASRPolicy) resolve(ctx context.Context, b *asrBinding, bearer string) (A
 	if token.AllowIps != nil && *token.AllowIps != "" && !common.IsIpInCIDRList(net.IP(b.peer.AsSlice()), token.GetIpLimits()) {
 		return ASRAccess{}, errASRForbidden
 	}
-	cloudID, err := p.managedIdentity(db, &token)
+	identity, err := p.managedIdentity(db, &token)
 	if err != nil {
 		return ASRAccess{}, err
 	}
 	a := ASRAccess{OwnerID: p.OwnerID, TokenID: p.TokenID, ProductCode: p.ProductCode, Group: p.Group, Model: p.Model}
 	if b.readOnly {
 		return a, nil
+	}
+	if !identity.UsesDirectQuota() {
+		return ASRAccess{}, model.ErrASRRevoked
 	}
 	if bearer != "" && (token.Status == common.TokenStatusExhausted || !token.UnlimitedQuota && token.RemainQuota <= 0) {
 		return ASRAccess{}, model.ErrASRToken
@@ -375,7 +378,7 @@ func (p ASRPolicy) resolve(ctx context.Context, b *asrBinding, bearer string) (A
 	}
 	a.ChannelID, a.URL, a.APIKey, a.AllowSingle = p.ChannelID, p.UpstreamURL, channelKey, p.AllowSingle
 	h := sha256.New()
-	fmt.Fprintf(h, "%q %q %q", cloudID, token.Key, a.APIKey)
+	fmt.Fprintf(h, "%q %q %q", identity.CloudID, token.Key, a.APIKey)
 	if bearer != "" {
 		b.policy = p.fingerprint(b.peer)
 		copy(b.digest[:], h.Sum(nil))
@@ -385,40 +388,33 @@ func (p ASRPolicy) resolve(ctx context.Context, b *asrBinding, bearer string) (A
 	return a, nil
 }
 
-func (p ASRPolicy) managedIdentity(db *gorm.DB, token *model.Token) (string, error) {
+func (p ASRPolicy) managedIdentity(db *gorm.DB, token *model.Token) (model.WischoicerIdentity, error) {
 	// 与 WischoicerIdentity.Resolve 保持一致。禁止旧映射回退到历史托管组；
 	// 查单及续期可接受耗尽状态，因此不能调用会禁用、修改令牌的通用鉴权。
 	if !token.Hidden || token.StrictQuotaCap || token.Group != "" || token.ExpiredTime != -1 ||
 		wischoicerTokenMatchesAnySlot(p.ServiceToken, token.Key, "sk-"+token.Key) ||
 		token.ModelLimitsEnabled && !TokenModelLimitAllows(token.GetModelLimitsMap(), p.Model) {
-		return "", model.ErrASRRevoked
+		return model.WischoicerIdentity{}, model.ErrASRRevoked
 	}
 	var user model.User
 	if err := db.Select("id", "status", "role", "group").Take(&user, p.OwnerID).Error; err != nil {
-		return "", asrLookupError(err)
+		return model.WischoicerIdentity{}, asrLookupError(err)
 	}
 	if user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser || user.Group != p.Group || !ratio_setting.ContainsGroupRatio(p.Group) {
-		return "", model.ErrASRRevoked
+		return model.WischoicerIdentity{}, model.ErrASRRevoked
 	}
-	var ids []model.WischoicerIdentity
-	err := db.Select("cloud_id", "user_id", "token_id", "revoked_at", "user_group").
-		Where("user_id = ? OR token_id = ?", p.OwnerID, p.TokenID).Limit(2).Find(&ids).Error
+	id, err := model.LookupASRIdentity(db, p.OwnerID, p.TokenID, p.ProductCode)
 	if err != nil {
-		return "", model.ErrASRUnavailable
+		return model.WischoicerIdentity{}, asrLookupError(err)
 	}
-	if len(ids) != 1 {
-		return "", model.ErrASRRevoked
+	if id.RevokedAt != 0 || id.UserGroup != p.Group {
+		return model.WischoicerIdentity{}, model.ErrASRRevoked
 	}
-	id := ids[0]
-	if id.RevokedAt != 0 || id.UserID != p.OwnerID || id.TokenID != p.TokenID || id.UserGroup != p.Group ||
-		!model.ValidCloudID(id.CloudID) || !strings.HasPrefix(id.CloudID, "p:"+p.ProductCode+":") {
-		return "", model.ErrASRRevoked
-	}
-	return id.CloudID, nil
+	return id, nil
 }
 
 func asrLookupError(err error) error {
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrASRRevoked) {
 		return model.ErrASRRevoked
 	}
 	return model.ErrASRUnavailable
@@ -442,7 +438,7 @@ func (p ASRPolicy) channelKey(db *gorm.DB) (string, error) {
 		RawInfo string `gorm:"column:channel_info"`
 	}
 	err = db.Model(&model.Channel{}).Select("id", "type", "status", "group", "models", "base_url", "key", "channel_info",
-		"model_mapping", "header_override", "param_override", "setting").Take(&row, p.ChannelID).Error
+		"model_mapping", "header_override", "param_override", "setting", "settings").Take(&row, p.ChannelID).Error
 	if err != nil {
 		return "", asrLookupError(err)
 	}
@@ -450,8 +446,16 @@ func (p ASRPolicy) channelKey(db *gorm.DB) (string, error) {
 	if ch.Status != common.ChannelStatusEnabled || !slices.Contains(ch.GetGroups(), p.Group) || !slices.Contains(ch.GetModels(), p.Model) {
 		return "", model.ErrASRRevoked
 	}
-	if ch.Type != constant.ChannelTypeAli && ch.Type != constant.ChannelTypeOpenAI ||
-		!asrBearer.MatchString(ch.Key) || !asrSingleKey(row.RawInfo) || ch.BaseURL == nil || !p.matchesUpstream(*ch.BaseURL) {
+	if !asrBearer.MatchString(ch.Key) || !asrSingleKey(row.RawInfo) || ch.BaseURL == nil || !p.matchesUpstream(*ch.BaseURL) {
+		return "", model.ErrASRUnavailable
+	}
+	switch ch.Type {
+	case constant.ChannelTypeAli, constant.ChannelTypeOpenAI:
+	case constant.ChannelTypeAdvancedCustom:
+		if !p.matchesDedicatedASR(*ch.BaseURL, ch.OtherSettings) {
+			return "", model.ErrASRUnavailable
+		}
+	default:
 		return "", model.ErrASRUnavailable
 	}
 	if ch.Setting != nil && *ch.Setting != "" {
@@ -477,6 +481,28 @@ func (p ASRPolicy) channelKey(db *gorm.DB) (string, error) {
 		}
 	}
 	return ch.Key, nil
+}
+
+// 专属地址只接受已登记的实时转写直通规则。拨号目标和模型始终来自服务端策略，
+// 不执行自定义模板，不从渠道配置提取任何鉴权或查询参数。
+func (p ASRPolicy) matchesDedicatedASR(base, rawSettings string) bool {
+	const suffix = ".cn-beijing.maas.aliyuncs.com"
+	host, ok := strings.CutPrefix(strings.TrimSuffix(base, "/"), "https://")
+	label, dedicated := strings.CutSuffix(host, suffix)
+	if !ok || !dedicated || !asrHostLabel.MatchString(label) || p.Model != asrModel ||
+		p.UpstreamURL != "wss://"+host+"/api-ws/v1/realtime" {
+		return false
+	}
+	var settings dto.ChannelOtherSettings
+	raw := []byte(rawSettings)
+	if common.AssertJSONObjectNoDuplicateKeys(raw) != nil || common.UnmarshalStrict(raw, &settings) != nil ||
+		settings.AdvancedCustom == nil || len(settings.AdvancedCustom.Routes) != 1 {
+		return false
+	}
+	r := settings.AdvancedCustom.Routes[0]
+	return r.IncomingPath == "/v1/realtime" && r.UpstreamPath == "/api-ws/v1/realtime?model={model}" &&
+		(r.Converter == "" || r.Converter == "none") && r.Auth == nil && !r.PassThroughBodyEnabled &&
+		(len(r.Models) == 0 || len(r.Models) == 1 && r.Models[0] == p.Model)
 }
 
 func asrSingleKey(raw string) bool {

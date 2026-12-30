@@ -183,7 +183,8 @@ func TestWalletSettlementPreservesRedisReservations(t *testing.T) {
 			useUserCacheMiniRedis(t)
 			common.BatchUpdateEnabled = batch
 			user := createReserveTestUser(t, 100)
-			token := createReserveTestToken(t, 100)
+			token := Token{UserId: user.Id, Key: "paired-" + common.GetRandomString(10), Name: "test", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
+			require.NoError(t, token.Insert())
 			require.NoError(t, populateUserCache(user))
 			_, err := cacheInitToken(token)
 			require.NoError(t, err)
@@ -503,7 +504,8 @@ func TestBatchShutdownPersistsFinalCharge(t *testing.T) {
 	resetBatchUpdateTestState(t)
 	common.BatchUpdateEnabled = true
 	user := createReserveTestUser(t, 1000)
-	token := createReserveTestToken(t, 1000)
+	token := Token{UserId: user.Id, Key: "shutdown-" + common.GetRandomString(8), Name: "shutdown", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000}
+	require.NoError(t, token.Insert())
 	oldInterval := common.BatchUpdateInterval
 	common.BatchUpdateInterval = 3600
 	t.Cleanup(func() { common.BatchUpdateInterval = oldInterval })

@@ -49,7 +49,7 @@ func ASRInternalHandler() (string, http.Handler) {
 		common.SysError(common.LogText("Invalid internal ASR configuration, routes disabled"))
 		return "", nil
 	}
-	if !v.Receipts && (!v.Sessions || common.BatchUpdateEnabled) {
+	if !v.Receipts && !v.Sessions {
 		return "", nil
 	}
 	peer, _ := netip.ParseAddr(v.BackendPeer)
@@ -98,14 +98,14 @@ func registerASR(r *gin.Engine, g controller.ASRGateway) {
 	if g.Receipts {
 		r.GET("/internal/realtime-asr/receipts/:requestId", middleware.RouteTag("relay"), preAuth, middleware.RealtimeASRAuth(g.Policy, true), middleware.RealtimeASRReceiptLimit(), g.Receipt)
 	}
-	if g.Sessions && !common.BatchUpdateEnabled {
+	if g.Sessions {
 		r.GET("/internal/realtime-asr/sessions", middleware.RouteTag("relay"), preAuth, middleware.RealtimeASRAuth(g.Policy, false), middleware.RealtimeASRSessionLimit(), g.Session)
 	}
 }
 
 // 与入口注册分开。停止新建或撤去凭证后也能排清已知账单。
 func StartASRRecovery(parent context.Context) func() {
-	if os.Getenv("WISCHOICER_REALTIME_ASR_CONFIG") == "" || common.BatchUpdateEnabled {
+	if os.Getenv("WISCHOICER_REALTIME_ASR_CONFIG") == "" {
 		return func() {}
 	}
 	ctx, cancel := context.WithCancel(parent)

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -147,6 +148,65 @@ func resolveTokenKey(ctx context.Context, tokenId int, taskID string) string {
 // taskIsSubscription 判断任务是否通过订阅计费。
 func taskIsSubscription(task *model.Task) bool {
 	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
+}
+
+// TaskUsesDirectBilling 复用预扣时核实的账户模式，补扣时主库异常也不会把技术失败误报为缺额。
+func TaskUsesDirectBilling(info *relaycommon.RelayInfo) bool {
+	if session, ok := info.Billing.(*BillingSession); ok {
+		return session.direct
+	}
+	direct, err := model.DirectQuotaForBilling(info.UserId, info.TokenId)
+	return err == nil && direct
+}
+
+// ReviewTaskSubmitFunding 将提交时结算未确认的任务转为待核，防止终态按未证实的预扣额扣退。
+func ReviewTaskSubmitFunding(task *model.Task, preQuota int) {
+	ledger, err := model.EnsureTaskTerminalLedger(task.ID, preQuota)
+	if err != nil {
+		common.SysError(fmt.Sprintf("task_settlement_manual_review: task_db_id=%d reason=submit_ledger_unavailable", task.ID))
+		return
+	}
+	plan := &model.TaskTerminalPlan{
+		Schema: "wis.task_terminal_settlement/1", Phase: model.TaskTerminalPhaseSubmit,
+		Kind: model.TaskTerminalKindRecalc, PreQuota: preQuota, FinalQuota: task.Quota,
+		FundingStep: model.TaskTerminalFundingStepMoving, FundingAttempt: ledger.AttemptCount,
+	}
+	if !sendTaskTerminalPendingToReview(context.Background(), ledger, plan, task,
+		model.TaskTerminalReasonSubmitSettlementFailed, "submit funding was not confirmed") {
+		common.SysError(fmt.Sprintf("task_settlement_manual_review: task_db_id=%d ledger_id=%d reason=submit_review_failed", task.ID, ledger.ID))
+	}
+}
+
+// 继承账户仍分步调整资金和令牌。直接账户在资金事务内同时写回任务额度。
+func settleTaskFunding(task *model.Task, finalQuota int) (direct, changed bool, err error) {
+	direct, err = model.TaskUsesDirectQuota(task)
+	if err != nil {
+		return false, false, err
+	}
+	if !direct {
+		err = taskAdjustFunding(task, finalQuota-task.Quota)
+		return false, err == nil, err
+	}
+	if task.PrivateData.StrictQuotaCap {
+		if err := verifyTaskHoldOwner(task); err != nil {
+			return true, false, err
+		}
+	}
+	changed, err = model.SettleDirectTaskQuota(task, finalQuota)
+	return true, changed, err
+}
+
+func verifyTaskHoldOwner(task *model.Task) error {
+	hold, err := model.FindTokenQuotaHold(strictTaskHoldID(task))
+	if err != nil {
+		return err
+	}
+	if hold != nil && (hold.UserId != task.UserId || hold.TokenId != task.PrivateData.TokenId ||
+		hold.Source != model.TokenQuotaHoldSourceTask ||
+		hold.RequestId != "" && task.PrivateData.SubmitRequestId != "" && hold.RequestId != task.PrivateData.SubmitRequestId) {
+		return errors.New("task token quota hold owner mismatch")
+	}
+	return nil
 }
 
 // taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
@@ -317,15 +377,23 @@ func taskModelName(task *model.Task) string {
 // 当异步任务失败时，将预扣的 quota 退还给用户（支持钱包和订阅），并退还令牌额度。
 // 返回资金来源是否已成功退还；失败时保留 quota，供显式重试或人工对账。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
+	if task == nil || task.Quota < 0 {
+		return false
+	}
 	quota := task.Quota
 	if quota == 0 {
 		return true
 	}
 
 	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
+	direct, changed, err := settleTaskFunding(task, 0)
+	if err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("退还资金来源失败 task %s: %s", task.TaskID, err.Error()))
 		return false
+	}
+	if !changed {
+		task.Quota = 0
+		return true
 	}
 
 	// 2. 退还令牌额度
@@ -335,7 +403,9 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		// 提交结果未知时 hold 已按预扣结算过，与资金侧一致；现在资金退了，子 Key 也要退。
 		taskAdjustTokenQuota(ctx, task, -quota)
 	case strictTaskTokenNotHeld:
-		taskAdjustTokenQuota(ctx, task, -quota)
+		if !direct {
+			taskAdjustTokenQuota(ctx, task, -quota)
+		}
 	}
 
 	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变。
@@ -361,11 +431,13 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		BillingStage: common.WischoicerStageRefund,
 	})
 
-	// 4. 资金退款完成后再清除持久化标记。
+	// 5. 直接账户的原单已随资金提交。继承账户仍在退款完成后清除持久化标记。
 	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
 	task.Quota = 0
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("退款成功但清除 task quota 失败 task %s: %s", task.TaskID, err.Error()))
+	if !direct {
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, fmt.Sprintf("退款成功但清除 task quota 失败 task %s: %s", task.TaskID, err.Error()))
+		}
 	}
 	return true
 }
@@ -375,7 +447,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 // reason 用于日志记录（例如 "token重算" 或 "adaptor调整"）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
 func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, clamps ...*common.QuotaClamp) {
-	if actualQuota < 0 {
+	if task == nil || actualQuota < 0 || task.Quota < 0 {
 		return
 	}
 	preConsumedQuota := task.Quota
@@ -405,20 +477,27 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	))
 
 	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
+	direct, changed, err := settleTaskFunding(task, actualQuota)
+	if err != nil {
 		logger.LogError(ctx, fmt.Sprintf("差额结算资金调整失败 task %s: %s", task.TaskID, err.Error()))
+		return
+	}
+	if !changed {
+		task.Quota = actualQuota
 		return
 	}
 
 	// 调整令牌额度
 	// 受限子 Key 只走一次 hold 释放：释放时原子留下实际消费，不叠加 taskAdjustTokenQuota。
-	if !strictCap {
+	if !direct && !strictCap {
 		taskAdjustTokenQuota(ctx, task, quotaDelta)
 	}
 
 	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
+	if !direct {
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, fmt.Sprintf("差额结算回写 quota 失败 task %s: %s", task.TaskID, err.Error()))
+		}
 	}
 	if strictCap {
 		settleStrictTaskTokenQuota(task, actualQuota)
