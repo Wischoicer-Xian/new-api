@@ -1,0 +1,23 @@
+# WAC-101/102 命名 lint：staticcheck ST1003（MixedCaps、缩写词大小写）。
+# checks 只列 ST1003：`all - …` 的减法写法会漏掉没列进减法表的检查
+# （wischoicer-billing R1 实证：ST1001/ST1006/ST1008/ST1017/S1006 等仍被保留）。
+# 新增违规只在相对基线的新增行上报（存量不做行内注解）；
+# max-same-issues / max-issues-per-linter 显式归零——默认同类最多 3 条会把
+# 新增问题藏起来，导致「新增 0 条」的假结论。
+# CI（.github/workflows/lint.yml）对每个 PR 用
+# `--new-from-rev="$(git merge-base origin/develop HEAD)"` 显式传基线，
+# 纯上游同步 PR 同样运行，无任何按提交消息/作者/路径的跳过逻辑。
+# 版本配套：golangci-lint v2.16.0（与 go.mod 的 go 1.26.12 配套）；升级时同步 lint.yml。
+version: "2"
+linters:
+  default: none
+  enable:
+    - staticcheck
+  settings:
+    staticcheck:
+      checks:
+        - "ST1003"
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  new-from-rev: origin/develop
