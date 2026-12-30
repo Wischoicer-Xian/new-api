@@ -75,8 +75,6 @@ func TestWACConditionalGatesAreForced(t *testing.T) {
 		"LegacySsoPatDisabled":               true,
 		"WischoicerSsoEnabled":               true,
 		"WischoicerWalletRechargeEnabled":    true,
-		"WischoicerUnifiedRechargeEnabled":   true,
-		"WischoicerLegacyOrderRoutesEnabled": true,
 		"WischoicerBillingInternalEnabled":   true,
 	}
 	for _, entry := range entries {

@@ -22,8 +22,8 @@ const (
 	// pinnedExceptionEntries / pinnedExceptionItems 是接入时的真实条目数与
 	// 去重违规项数（RFC v3：登记真实数量，不假设初始为空）。清单只减不增；
 	// 收缩时更新这两个数并在 PR 里说明，新增一律禁止。
-	pinnedExceptionEntries = 134
-	pinnedExceptionItems   = 561
+	pinnedExceptionEntries = 123
+	pinnedExceptionItems   = 537
 )
 
 // loadOwnFaceShapes 装载上游对照并提取全部自有面路由的形状。

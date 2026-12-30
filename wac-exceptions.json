@@ -720,75 +720,6 @@
   "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
  },
  {
-  "endpoint": "GET /api/wallet/recharges",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].$nested",
-   "response:map[success,data].data.items.$nested",
-   "response:map[success,data].data.nextCursor.$nested",
-   "response:map[success,message].$nested",
-   "response:map[success,message].message.$nested"
-  ],
-  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges",
-  "rules": [
-   "WAC-302"
-  ],
-  "items": [
-   "response:map[success,data].success",
-   "response:map[success,message].success"
-  ],
-  "reason": "存量 success/message/data 信封（工作台收银台（workstation-web 经 BFF/网关，#123 契约），common.ApiSuccess* 或等价 gin.H）；调用方依赖，去信封是破坏性兼容变更，走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges",
-  "rules": [
-   "WAC-401"
-  ],
-  "items": [
-   "error:map[success,message].code",
-   "error:map[success,message].success"
-  ],
-  "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/:orderNo",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,message].$nested",
-   "response:map[success,message].message.$nested"
-  ],
-  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/:orderNo",
-  "rules": [
-   "WAC-302"
-  ],
-  "items": [
-   "response:map[success,data].success",
-   "response:map[success,message].success"
-  ],
-  "reason": "存量 success/message/data 信封（工作台收银台（workstation-web 经 BFF/网关，#123 契约），common.ApiSuccess* 或等价 gin.H）；调用方依赖，去信封是破坏性兼容变更，走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/:orderNo",
-  "rules": [
-   "WAC-401"
-  ],
-  "items": [
-   "error:map[success,message].code",
-   "error:map[success,message].success"
-  ],
-  "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
   "endpoint": "GET /api/wallet/recharges/:orderNo/credit",
   "rules": [
    "WAC-302"
@@ -825,27 +756,6 @@
   ],
   "items": [
    "error:map[success,code,message].success"
-  ],
-  "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/promotion",
-  "rules": [
-   "WAC-302"
-  ],
-  "items": [
-   "response:map[success,data].success"
-  ],
-  "reason": "存量 success/message/data 信封（工作台收银台（workstation-web 经 BFF/网关，#123 契约），common.ApiSuccess* 或等价 gin.H）；调用方依赖，去信封是破坏性兼容变更，走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/promotion",
-  "rules": [
-   "WAC-401"
-  ],
-  "items": [
-   "error:map[success,message].code",
-   "error:map[success,message].success"
   ],
   "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
  },
@@ -1557,39 +1467,6 @@
    "error:map[success,message,code].success"
   ],
   "reason": "存量错误体非平铺 code/message（官网/工作台旧访问令牌链路（存量前端））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "POST /api/wallet/recharges",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,message].$nested",
-   "response:map[success,message].message.$nested"
-  ],
-  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
- },
- {
-  "endpoint": "POST /api/wallet/recharges",
-  "rules": [
-   "WAC-302"
-  ],
-  "items": [
-   "response:map[success,data].success",
-   "response:map[success,message].success"
-  ],
-  "reason": "存量 success/message/data 信封（工作台收银台（workstation-web 经 BFF/网关，#123 契约），common.ApiSuccess* 或等价 gin.H）；调用方依赖，去信封是破坏性兼容变更，走 WAC-502。"
- },
- {
-  "endpoint": "POST /api/wallet/recharges",
-  "rules": [
-   "WAC-401"
-  ],
-  "items": [
-   "error:map[success,message].code",
-   "error:map[success,message].success"
-  ],
-  "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
  },
  {
   "endpoint": "POST /api/wallet/unified-recharges/:orderNo/payment-attempts",

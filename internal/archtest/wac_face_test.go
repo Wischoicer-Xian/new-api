@@ -80,16 +80,12 @@ func forceWischoicerConditionals(t *testing.T, legacySsoPatDisabled bool) {
 	common.LegacySsoPatDisabled = legacySsoPatDisabled
 	common.WischoicerSsoEnabled = true
 	common.WischoicerWalletRechargeEnabled = true
-	common.WischoicerUnifiedRechargeEnabled = true
-	common.WischoicerLegacyOrderRoutesEnabled = true
 	common.WischoicerBillingInternalEnabled = true
 	t.Cleanup(func() {
 		common.WischoicerSubscriptionGrantEnabled = false
 		common.LegacySsoPatDisabled = false
 		common.WischoicerSsoEnabled = false
 		common.WischoicerWalletRechargeEnabled = false
-		common.WischoicerUnifiedRechargeEnabled = false
-		common.WischoicerLegacyOrderRoutesEnabled = false
 		common.WischoicerBillingInternalEnabled = false
 	})
 }
