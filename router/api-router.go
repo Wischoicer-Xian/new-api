@@ -52,6 +52,16 @@ func SetApiRouter(router *gin.Engine) {
 	ssoRouter.POST("/internal/wischoicer/identity", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.ProvisionWischoicer)
 	// #115 存量企业主拆分迁移：停用自建普通 Key 并清理个人认证渠道，仅内部身份令牌可调用。
 	ssoRouter.POST("/internal/wischoicer/identity/enterprise-detach", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.DetachEnterprisePersonalCredentials)
+	// WIS-1086（RFC v4）T10 原子主体转换：PUT 幂等推进 PERSONAL/ENTERPRISE 阶段，
+	// GET 只读对账。挂在根级新组（不经 /api 网关代理，api_auth_rule 不动），前置
+	// 中间件与 ssoRouter 对齐，NoStore 在鉴权之前（401 JSON 也带 no-store）。
+	managedIdentities := router.Group("/internal/wischoicer/managed-identities/:cloudId")
+	managedIdentities.Use(middleware.RouteTag("api"))
+	managedIdentities.Use(gzip.Gzip(gzip.DefaultCompression))
+	managedIdentities.Use(middleware.BodyStorageCleanup())
+	managedIdentities.Use(middleware.AnonymousRequestBodyLimit())
+	managedIdentities.PUT("/migration", middleware.NoStore(), middleware.WischoicerIdentityAuthJSON(), controller.PutManagedIdentityMigration)
+	managedIdentities.GET("/migration", middleware.NoStore(), middleware.WischoicerIdentityAuthJSON(), controller.GetManagedIdentityMigration)
 	// #31 企业专用 Scoped PAT：供 wischoicer-user 为主账号自动签发、轮换、撤销固定属性的
 	// PAT。三元组核验归属；只认独立服务令牌。NoStore 在鉴权中间件之前，401 也带 no-store。
 	ssoRouter.POST("/internal/wischoicer/identity/scoped-pat/ensure", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.EnsureEnterprisePAT)

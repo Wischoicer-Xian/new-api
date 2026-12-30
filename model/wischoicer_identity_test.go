@@ -1,17 +1,23 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
@@ -954,4 +960,856 @@ func TestResolveWischoicerNaturalPersonID(t *testing.T) {
 		_, err := ResolveWischoicerNaturalPersonID(uid)
 		assert.ErrorIs(t, err, ErrWischoicerNaturalPersonMapping, "user %d must fail closed", uid)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// WIS-1086（RFC v4）T10 原子主体转换：SQLite 单写者语义下的阶段机、幂等、
+// pinned 边界与剥离原子性。三库（MySQL / PostgreSQL 行锁与并发时序）在
+// wischoicer_identity_migration_integration_test.go 用真实引擎验证。
+// ---------------------------------------------------------------------------
+
+// migrationUserAccessToken 是迁移夹具专用的 user_access_tokens 形状：去掉
+// TokenHash 的匿名 uniqueIndex。MySQL 的 AutoMigrate 对单列唯一索引会在
+// reconcile 阶段按并不存在的 uni_ 约束名做 DROP（1091，仓内既有结论见
+// migrateEnterprisePATPurpose 与 migration_dialector.go 注释）；迁移链路只需
+// 要「按 user_id 删行」，索引形状无关。
+type migrationUserAccessToken struct {
+	ID        int    `json:"id" gorm:"primaryKey;column:id"`
+	UserID    int    `json:"-" gorm:"index;column:user_id"`
+	Name      string `json:"name" gorm:"type:varchar(64)"`
+	TokenHash string `json:"token_ref" gorm:"type:varchar(64);index"`
+	ExpiresAt int64  `json:"expires_at" gorm:"type:bigint;index"`
+	CreatedAt int64  `json:"created_at" gorm:"type:bigint"`
+}
+
+func (migrationUserAccessToken) TableName() string { return "user_access_tokens" }
+
+// migrationPasskeyCredential / migrationAuthFlow 同理：detach 对这两张表只按
+// user_id 删行，把匿名 uniqueIndex 降级为普通索引以避开 uni_ 假名 DROP。
+type migrationPasskeyCredential struct {
+	ID              int     `json:"id" gorm:"primaryKey"`
+	UserID          int     `json:"user_id" gorm:"index;not null"`
+	RPID            *string `json:"rp_id" gorm:"column:rp_id;type:varchar(253)"`
+	CredentialID    string  `json:"credential_id" gorm:"type:varchar(512);index;not null"`
+	PublicKey       string  `json:"public_key" gorm:"type:text;not null"`
+	AttestationType string  `json:"attestation_type" gorm:"type:varchar(255)"`
+	AAGUID          string  `json:"aaguid" gorm:"type:varchar(512)"`
+	SignCount       uint32  `json:"sign_count" gorm:"default:0"`
+	CloneWarning    bool    `json:"clone_warning"`
+	UserPresent     bool    `json:"user_present"`
+	UserVerified    bool    `json:"user_verified"`
+	BackupEligible  bool    `json:"backup_eligible"`
+	BackupState     bool    `json:"backup_state"`
+	Transports      string  `json:"transports" gorm:"type:text"`
+}
+
+func (migrationPasskeyCredential) TableName() string { return "passkey_credentials" }
+
+type migrationAuthFlow struct {
+	ID         int64      `json:"id" gorm:"primaryKey;column:id"`
+	TokenHash  string     `json:"-" gorm:"type:char(64);not null;index"`
+	Purpose    string     `json:"purpose" gorm:"type:varchar(32);not null;index:idx_auth_flow_purpose_expiry"`
+	Provider   string     `json:"provider" gorm:"type:varchar(64)"`
+	Intent     string     `json:"intent" gorm:"type:varchar(16)"`
+	UserID     int        `json:"user_id" gorm:"index;column:user_id"`
+	SessionID  string     `json:"session_id" gorm:"type:varchar(64);index;column:session_id"`
+	Payload    string     `json:"-" gorm:"type:text"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  time.Time  `json:"expires_at" gorm:"not null;index:idx_auth_flow_purpose_expiry"`
+	ConsumedAt *time.Time `json:"consumed_at" gorm:"index"`
+}
+
+func (migrationAuthFlow) TableName() string { return "auth_flows" }
+
+// ensureMigrationTables 补齐迁移链路触及的全部表：身份三元组、阶段行与
+// detach 清理的凭据 / 会话表。users / tokens / 身份表已由共享夹具或集成
+// setup 建好时跳过——对已建表重复 AutoMigrate 会让 MySQL 按并不存在的
+// uni_ 约束名 DROP 唯一索引（1091，见 migrationUserAccessToken 注释）。
+func ensureMigrationTables(t *testing.T) {
+	t.Helper()
+	// detach 清理触及的表逐个建：同一批 AutoMigrate 里既有新表又有旧表时，
+	// GORM 的列 reconcile 会对新表刚建的唯一索引按 uni_ 假名做 DROP（1091）；
+	// 逐表调用每个都是「全新建表、无 reconcile」，实测在 MySQL 上全部通过。
+	for _, m := range []any{
+		&migrationUserAccessToken{}, &UserOAuthBinding{}, &ExternalIdentityClaim{},
+		&migrationPasskeyCredential{}, &TwoFABackupCode{}, &TwoFA{}, &UserSession{}, &migrationAuthFlow{},
+	} {
+		require.NoError(t, DB.AutoMigrate(m))
+	}
+	for _, m := range []any{&User{}, &Token{}, &WischoicerIdentity{}, &WischoicerIdentityTransition{}} {
+		if !DB.Migrator().HasTable(m) {
+			require.NoError(t, DB.AutoMigrate(m))
+		}
+	}
+}
+
+func provisionMigrationFixture(t *testing.T, cloud, name string) (*Token, *User) {
+	t.Helper()
+	ensureMigrationTables(t)
+	token, err := ProvisionWischoicer(cloud, name, "migration-password", ManagedGroup, false)
+	require.NoError(t, err)
+	var user User
+	require.NoError(t, DB.First(&user, token.UserId).Error)
+	t.Cleanup(func() {
+		DB.Where("cloud_id = ?", cloud).Delete(&WischoicerIdentity{})
+		DB.Where("cloud_id = ?", cloud).Delete(&WischoicerIdentityTransition{})
+		DB.Unscoped().Where("user_id = ?", token.UserId).Delete(&Token{})
+		DB.Unscoped().Where("id = ?", token.UserId).Delete(&User{})
+		DB.Unscoped().Where("user_id = ?", token.UserId).Delete(&UserSession{})
+		DB.Unscoped().Where("user_id = ?", token.UserId).Delete(&UserAccessToken{})
+	})
+	return token, &user
+}
+
+func migrationSelfKey(t *testing.T, userID int, group string, mutate func(*Token)) Token {
+	t.Helper()
+	token := Token{UserId: userID, Key: fmt.Sprintf("sk-mig-%d-%s", time.Now().UnixNano(), group),
+		Status: common.TokenStatusEnabled,
+		Name:   "migration-fixture", UnlimitedQuota: true, ExpiredTime: -1, Group: group,
+		CreatedTime: common.GetTimestamp(), AccessedTime: common.GetTimestamp()}
+	if mutate != nil {
+		mutate(&token)
+	}
+	require.NoError(t, DB.Create(&token).Error)
+	t.Cleanup(func() { DB.Unscoped().Where("id = ?", token.Id).Delete(&Token{}) })
+	return token
+}
+
+func nameForMigrationKey(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("%d", common.GetTimestamp())
+}
+
+func TestManagedIdentityMigrationPersonalThenEnterprise(t *testing.T) {
+	const cloud = "aaa1234567890bbb"
+	_, user := provisionMigrationFixture(t, cloud, "migration-lifecycle")
+
+	// —— 首次个人转换：phase 与批准目标组不符必须拒绝（userGroup 空串 ≠ default）。
+	versionBefore := user.AuthVersion
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000000", TransitionPhasePersonal, "")
+	require.ErrorIs(t, err, ErrInvalidIdentity, "phase 与批准目标组不符必须拒绝")
+	require.Nil(t, result)
+
+	// 正确的个人转换载荷（tokenId 用身份行的系统 Key）。
+	result, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000001", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	require.True(t, result.IsChanged)
+	require.Equal(t, TransitionPersonalTargetGroup, result.TargetGroup)
+	require.Equal(t, ManagedGroup, result.PreviousGroup)
+	require.Greater(t, result.AuthVersion, versionBefore, "实际改组必须升版")
+
+	var afterUser User
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterUser.Group)
+	var afterIdentity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&afterIdentity).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterIdentity.UserGroup)
+	var record WischoicerIdentityTransition
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&record).Error)
+	require.Equal(t, TransitionPhasePersonal, record.Phase)
+	require.Equal(t, "01800000-0000-7000-8000-000000000001", record.OperationID)
+	require.Equal(t, result.AuthVersion, record.AuthVersion)
+
+	// —— 同操作同载荷重放：isChanged=false，不重复升版，两表不变。
+	replay, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000001", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	require.False(t, replay.IsChanged)
+	require.Equal(t, result.AuthVersion, replay.AuthVersion, "重放不得重复升版")
+
+	// —— 不同操作不得覆盖已确认记录；同操作异参同样拒绝。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000002", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict)
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID+1,
+		"01800000-0000-7000-8000-000000000001", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrIdentityNotFound, "三元组不符在身份行锁处 404")
+
+	// —— GET：回显阶段、最近操作与实际两表分组。
+	status, err := GetManagedIdentityMigration(cloud, identity.UserID, identity.TokenID)
+	require.NoError(t, err)
+	require.Equal(t, TransitionPhasePersonal, status.Phase)
+	require.Equal(t, "01800000-0000-7000-8000-000000000001", status.OperationID)
+	require.Equal(t, TransitionPersonalTargetGroup, status.TargetGroup)
+
+	// —— PERSONAL 阶段原子推进到 ENTERPRISE：同事务剥离 + 两表企业组 + 一次升版。
+	// 先造一把钉在当前分组（default）的自建 Key：企业分支不做 pinned 检查，剥离本身停用它。
+	pinned := migrationSelfKey(t, identity.UserID, TransitionPersonalTargetGroup, nil)
+	entVersionBefore := afterUser.AuthVersion
+	ent, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000003", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, ent.IsChanged)
+	require.True(t, ent.EnterpriseDetach)
+	require.Greater(t, ent.AuthVersion, entVersionBefore, "企业转换恰好再升一次版")
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, ManagedGroup, afterUser.Group)
+	require.Equal(t, "ent_"+cloud, afterUser.Username, "剥离改名腾出自然人用户名")
+	var pinnedAfter Token
+	require.NoError(t, DB.First(&pinnedAfter, pinned.Id).Error, "剥离停用要回读数据库断言")
+	require.Equal(t, common.TokenStatusDisabled, pinnedAfter.Status, "自建普通 Key 被剥离停用")
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&record).Error)
+	require.Equal(t, TransitionPhaseEnterprise, record.Phase)
+
+	// —— 企业终态后收到个人请求：无条件 409 STALE_PERSONAL_TRANSITION，
+	// 包括曾成功旧操作的重放。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000004", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrStalePersonalTransition)
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000001", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrStalePersonalTransition)
+
+	// —— 企业同操作重放：幂等确认，不重复剥离、不重复升版。
+	entropy := afterUser.AuthVersion
+	entReplay, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000003", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.False(t, entReplay.IsChanged)
+	require.Equal(t, entropy, entReplay.AuthVersion)
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, entropy, afterUser.AuthVersion, "企业重放版本不变")
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000005", TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "不同企业操作不得覆盖终态")
+}
+
+func TestManagedIdentityMigrationValidationAndGuards(t *testing.T) {
+	const cloud = "ccc1234567890ccc"
+	provisionMigrationFixture(t, cloud, "migration-guards")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+
+	// 只处理 T10 原始裸键：复合键一律 400。
+	for _, bad := range []string{"u:" + cloud, "e:1111111111111111", "p:ws:" + cloud, "short", "ZZZ1234567890123"} {
+		_, err := MigrateManagedIdentity(bad, identity.UserID, identity.TokenID,
+			"01800000-0000-7000-8000-000000000010", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+		require.ErrorIs(t, err, ErrInvalidIdentity, "cloud %q must be rejected", bad)
+	}
+	// operation_id：空、超长、带空白、带控制符都拒绝。
+	for _, badOp := range []string{"", strings.Repeat("x", 65), " padded", "ctrl\x01id"} {
+		_, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+			badOp, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+		require.ErrorIs(t, err, ErrInvalidIdentity)
+	}
+	// 非法三元组：0 / 负数。
+	_, err := MigrateManagedIdentity(cloud, 0, identity.TokenID,
+		"01800000-0000-7000-8000-000000000010", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrInvalidIdentity)
+	// 未知三元组 404；已撤销身份 409。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID+77,
+		"01800000-0000-7000-8000-000000000010", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrIdentityNotFound)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("revoked_at", common.GetTimestamp()).Error)
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000010", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("revoked_at", 0).Error)
+
+	// 阶段行与两表不一致（人工改组）时重放拒绝：PERSONAL 记录 + 用户被外部改回。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000011", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", identity.UserID).Update("group", "vip").Error)
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000011", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "阶段与实际数据冲突必须拒绝")
+
+	// GET 对无记录身份返回空阶段与实际分组；三元组不符 404。
+	const fresh = "ddd1234567890ddd"
+	_, freshUser := provisionMigrationFixture(t, fresh, "migration-get-fresh")
+	status, err := GetManagedIdentityMigration(fresh, freshUser.Id, func() int {
+		var row WischoicerIdentity
+		require.NoError(t, DB.Where("cloud_id = ?", fresh).First(&row).Error)
+		return row.TokenID
+	}())
+	require.NoError(t, err)
+	require.Empty(t, status.Phase)
+	require.Empty(t, status.OperationID)
+	require.Equal(t, ManagedGroup, status.PreviousGroup)
+	_, err = GetManagedIdentityMigration(fresh, freshUser.Id, 999999)
+	require.ErrorIs(t, err, ErrIdentityNotFound)
+}
+
+// TestManagedIdentityMigrationPersonalStageGuards 钉住 RFC v4 P1-1 兜底行：PERSONAL
+// 阶段只有「不同操作 ID 且三元组一致」的企业请求能原子推进——同操作 ID 换阶段是
+// 同操作异参，阶段行仍绑定重绑前旧三元组、登记阶段被写成非法值都是阶段与实际
+// 数据冲突，全部 409 且零写入。锁内复核遇到数据库读失败则原样上抛（调用方按
+// 503 重放收敛），不得折叠成 409——调用方会把 409 当成终态冲突。
+func TestManagedIdentityMigrationPersonalStageGuards(t *testing.T) {
+	const cloud = "eee1234567890eef"
+	provisionMigrationFixture(t, cloud, "mig-stage-guards")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	const personalOp = "01800000-0000-7000-8000-000000000060"
+	_, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		personalOp, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	// 钉在当前分组的自建 Key：企业推进会经剥离停用它，零写入断言据此可观察。
+	key := migrationSelfKey(t, identity.UserID, TransitionPersonalTargetGroup, nil)
+
+	type stageState struct {
+		user     User
+		identity WischoicerIdentity
+		record   WischoicerIdentityTransition
+		key      Token
+	}
+	// 被拒请求前后相关各行逐字段相同，即零写入。
+	snapshot := func() stageState {
+		var state stageState
+		require.NoError(t, DB.First(&state.user, identity.UserID).Error)
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&state.identity).Error)
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&state.record).Error)
+		require.NoError(t, DB.First(&state.key, key.Id).Error)
+		return state
+	}
+	personalState := snapshot()
+	require.Equal(t, TransitionPhasePersonal, personalState.record.Phase)
+
+	// 同操作 ID 换阶段：同操作异参，不得推进。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		personalOp, TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "同操作 ID 换阶段不得推进")
+	assert.Equal(t, personalState, snapshot(), "同操作异参必须零写入")
+
+	// 重绑：身份行换绑到另一把系统 Key，阶段行仍绑定旧三元组——阶段与实际数据
+	// 冲突，与 GET 同口径拒绝；恢复绑定后才能推进。
+	rebound := migrationSelfKey(t, identity.UserID, "", func(token *Token) {
+		token.Hidden = true
+		token.Name = "mig-rebound-system"
+	})
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("token_id", rebound.Id).Error)
+	reboundState := snapshot()
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, rebound.Id,
+		"01800000-0000-7000-8000-000000000061", TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "阶段行仍绑定重绑前旧三元组时不得推进")
+	assert.Equal(t, reboundState, snapshot(), "阶段与实际数据冲突必须零写入")
+	_, err = GetManagedIdentityMigration(cloud, identity.UserID, rebound.Id)
+	require.ErrorIs(t, err, ErrIdentityConflict, "GET 与 PUT 同口径")
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("token_id", identity.TokenID).Error)
+
+	// 登记阶段被写成非法值（人工改库 / 缺陷写入）：不得当成可确认的重放回 200。
+	require.NoError(t, DB.Model(&WischoicerIdentityTransition{}).Where("cloud_id = ?", cloud).
+		Update("phase", "BOGUS").Error)
+	corruptedState := snapshot()
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		personalOp, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "登记阶段非法不得确认重放")
+	assert.Equal(t, corruptedState, snapshot(), "登记阶段非法必须零写入")
+	require.NoError(t, DB.Model(&WischoicerIdentityTransition{}).Where("cloud_id = ?", cloud).
+		Update("phase", TransitionPhasePersonal).Error)
+
+	// 不同操作 ID 且三元组一致：照常原子推进。
+	ent, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000062", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, ent.EnterpriseDetach)
+
+	// 锁内复核遇到数据库读失败：原样上抛，不得折叠成 409。
+	const callbackName = "test:migration-system-key-read-failure"
+	enterpriseState := snapshot()
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			tx.AddError(errors.New("forced system key database read failure"))
+		}
+	}))
+	t.Cleanup(func() { DB.Callback().Query().Remove(callbackName) })
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000063", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, DB.Callback().Query().Remove(callbackName))
+	require.ErrorContains(t, err, "forced system key database read failure")
+	assert.NotErrorIs(t, err, ErrIdentityConflict, "数据库读失败不得报成终态冲突")
+	assert.NotErrorIs(t, err, ErrMigrationCachePending, "事务未提交不得报成提交后缓存未确认")
+	assert.Equal(t, enterpriseState, snapshot(), "数据库读失败必须零写入")
+}
+
+// TestManagedIdentityMigrationStageDriftRejectsEnterpriseAdvance 钉住 RFC v4
+// P1-1「阶段与实际数据冲突一律拒绝」在推进分支上的落实：已登记 PERSONAL/default
+// 后两表被外部同时改成企业组（阶段与三元组不变），两表彼此一致、Resolve 挡不住，
+// 新操作的企业请求不得在冲突的现态上剥离——409 且零写入（用户名、普通 Key、
+// PAT、会话、版本、两表与阶段行全部不变）。无阶段记录且原组已是企业组的首次剥离
+// 不受影响，见 TestManagedIdentityMigrationEnterpriseFirstDetachEvenInTargetGroup。
+func TestManagedIdentityMigrationStageDriftRejectsEnterpriseAdvance(t *testing.T) {
+	const cloud = "eee1234567890efa"
+	provisionMigrationFixture(t, cloud, "mig-stage-drift")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	_, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000070", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	migrationSelfKey(t, identity.UserID, TransitionPersonalTargetGroup, nil)
+	pat := migrationUserAccessToken{UserID: identity.UserID, Name: "mig-stage-drift-pat",
+		TokenHash: "mig-stage-drift-pat-" + cloud, ExpiresAt: common.GetTimestamp() + 3600,
+		CreatedAt: common.GetTimestamp()}
+	require.NoError(t, DB.Create(&pat).Error)
+	session := newTestUserSession("mig-stage-drift-session", identity.UserID, time.Now().Unix())
+	require.NoError(t, DB.Create(session).Error)
+
+	type driftState struct {
+		user     User
+		identity WischoicerIdentity
+		record   WischoicerIdentityTransition
+		keys     []Token
+		pats     []migrationUserAccessToken
+		session  UserSession
+	}
+	snapshot := func() driftState {
+		var state driftState
+		require.NoError(t, DB.First(&state.user, identity.UserID).Error)
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&state.identity).Error)
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&state.record).Error)
+		require.NoError(t, DB.Where("user_id = ?", identity.UserID).Order("id ASC").Find(&state.keys).Error)
+		require.NoError(t, DB.Where("user_id = ?", identity.UserID).Order("id ASC").Find(&state.pats).Error)
+		require.NoError(t, DB.Where("sid = ?", session.SID).First(&state.session).Error)
+		return state
+	}
+
+	// 外部把两张业务表同时改成企业组：与已登记的 PERSONAL/default 冲突。
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", identity.UserID).Update("group", ManagedGroup).Error)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("user_group", ManagedGroup).Error)
+	drifted := snapshot()
+	require.Equal(t, ManagedGroup, drifted.user.Group)
+	require.Equal(t, ManagedGroup, drifted.identity.UserGroup)
+	require.Equal(t, TransitionPhasePersonal, drifted.record.Phase)
+	require.Len(t, drifted.pats, 1)
+
+	const enterpriseOp = "01800000-0000-7000-8000-000000000071"
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		enterpriseOp, TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "阶段与实际数据冲突时不得推进，更不得剥离")
+	assert.Equal(t, drifted, snapshot(),
+		"冲突拒绝必须零写入：用户名、普通 Key、PAT、会话、版本、两表与阶段行都不变")
+
+	// 两表恢复为登记目标后，同一操作重放照常原子推进（正常推进正例）。
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", identity.UserID).
+		Update("group", TransitionPersonalTargetGroup).Error)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("user_group", TransitionPersonalTargetGroup).Error)
+	ent, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		enterpriseOp, TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, ent.EnterpriseDetach)
+	var advancedUser User
+	require.NoError(t, DB.First(&advancedUser, identity.UserID).Error)
+	require.Equal(t, "ent_"+cloud, advancedUser.Username)
+	var advancedRecord WischoicerIdentityTransition
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&advancedRecord).Error)
+	require.Equal(t, TransitionPhaseEnterprise, advancedRecord.Phase)
+	require.Equal(t, enterpriseOp, advancedRecord.OperationID)
+	// 反过来证明上面的零写入断言盯的是剥离真会动的东西：推进时 PAT 与会话才被清掉。
+	var remaining int64
+	require.NoError(t, DB.Model(&migrationUserAccessToken{}).Where("user_id = ?", identity.UserID).
+		Count(&remaining).Error)
+	require.Zero(t, remaining, "推进时个人访问令牌才被删除")
+	require.ErrorIs(t, DB.Where("sid = ?", session.SID).First(&UserSession{}).Error,
+		gorm.ErrRecordNotFound, "推进时会话才被清除")
+}
+
+func TestManagedIdentityMigrationPinnedBoundary(t *testing.T) {
+	const cloud = "eee1234567890eee"
+	provisionMigrationFixture(t, cloud, "migration-pinned")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+
+	// 阻断集：可用自建 Key 钉在当前分组（知言云策）。
+	blocker := migrationSelfKey(t, identity.UserID, ManagedGroup, nil)
+	_, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000020", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.Error(t, err)
+	var pinned *PinnedTokenGroupError
+	require.ErrorAs(t, err, &pinned)
+	require.Len(t, pinned.Details, 1)
+	require.Equal(t, strconv.Itoa(blocker.Id), pinned.Details[0].TokenID)
+	require.Equal(t, ManagedGroup, pinned.Details[0].UserGroup)
+	// 零写入：两表与阶段行都不变。
+	var midUser User
+	require.NoError(t, DB.First(&midUser, identity.UserID).Error)
+	require.Equal(t, ManagedGroup, midUser.Group)
+	var count int64
+	require.NoError(t, DB.Model(&WischoicerIdentityTransition{}).Where("cloud_id = ?", cloud).Count(&count).Error)
+	require.Zero(t, count, "pinned 拒绝不落阶段行")
+
+	// 停用 blocker 后再验证不阻断集逐项放过：过期、停用、hidden、异组、空分组、软删。
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", blocker.Id).
+		Update("status", common.TokenStatusDisabled).Error)
+	migrationSelfKey(t, identity.UserID, ManagedGroup, func(k *Token) { k.ExpiredTime = common.GetTimestamp() - 10 })
+	migrationSelfKey(t, identity.UserID, ManagedGroup, func(k *Token) { k.Status = common.TokenStatusDisabled })
+	migrationSelfKey(t, identity.UserID, ManagedGroup, func(k *Token) { k.Hidden = true })
+	migrationSelfKey(t, identity.UserID, "other-group", nil)
+	migrationSelfKey(t, identity.UserID, "", nil)
+	softDeleted := migrationSelfKey(t, identity.UserID, ManagedGroup, nil)
+	require.NoError(t, DB.Delete(&Token{}, softDeleted.Id).Error)
+
+	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000021", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err, "以上 Key 都不构成阻断")
+	require.True(t, result.IsChanged)
+}
+
+// forcedRedisFailureHook 让「任一字符串参数以 keyPrefix 开头」的 Redis 命令直接
+// 失败并短路（不会到达 miniredis），其余命令照常执行。用于精确强制某一条提交
+// 后缓存链路失败："user:" 命中用户认证缓存发布（writeUserCache 的 Eval 首键
+// user:<id>；栅栏键以 auth: 开头不受影响），"token:" 命中令牌缓存失效，
+// "auth:session:" 命中会话拒绝栅栏（即撤会话）。
+type forcedRedisFailureHook struct {
+	keyPrefix string
+	enabled   atomic.Bool
+	attempts  atomic.Int32
+}
+
+func (hook *forcedRedisFailureHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	if !hook.enabled.Load() {
+		return ctx, nil
+	}
+	for _, arg := range cmd.Args() {
+		if value, ok := arg.(string); ok && strings.HasPrefix(value, hook.keyPrefix) {
+			hook.attempts.Add(1)
+			return ctx, fmt.Errorf("test: forced redis failure for %q keys", hook.keyPrefix)
+		}
+	}
+	return ctx, nil
+}
+
+func (*forcedRedisFailureHook) AfterProcess(context.Context, redis.Cmder) error {
+	return nil
+}
+
+func (*forcedRedisFailureHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (*forcedRedisFailureHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
+	return nil
+}
+
+// forceRedisCommandFailure 在 miniredis 上挂 forcedRedisFailureHook：命中
+// keyPrefix 的命令立即失败，其余命令由 miniredis 真实执行（含 Lua）。
+// enabled 置 false 即模拟链路恢复，attempts 记录被拦截的命令数。
+func forceRedisCommandFailure(t *testing.T, keyPrefix string) (*miniredis.Miniredis, *forcedRedisFailureHook) {
+	t.Helper()
+	server := useUserCacheMiniRedis(t)
+	hook := &forcedRedisFailureHook{keyPrefix: keyPrefix}
+	hook.enabled.Store(true)
+	common.RDB.AddHook(hook)
+	return server, hook
+}
+
+// TestManagedIdentityMigrationPublishFailureStillRevokesSessions 钉住 RFC v3
+// PR-B 保留条款：提交后缓存发布未确认返回 ErrMigrationCachePending（503 语义），
+// 但库内数据已提交、变组时的会话撤销已独立执行；同操作重放补发布且不重复升版、
+// 不重撤变组后新登录的会话；链路恢复后重放真实补发布并清掉 pending 围栏。
+func TestManagedIdentityMigrationPublishFailureStillRevokesSessions(t *testing.T) {
+	const cloud = "bbb1234567890bbb"
+	const operation = "01800000-0000-7000-8000-000000000050"
+	_, user := provisionMigrationFixture(t, cloud, "migration-cachefail")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	now := time.Now().Unix()
+	oldSession := newTestUserSession("mig-publish-fail-old", identity.UserID, now)
+	oldSession.UserAuthVersion = user.AuthVersion
+	require.NoError(t, DB.Create(oldSession).Error)
+
+	server, hook := forceRedisCommandFailure(t, "user:")
+
+	// 首次个人转换：发布被强制失败 → 503 语义；库内已提交，撤会话照常执行。
+	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		operation, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrMigrationCachePending, "发布未确认必须 503 语义")
+	require.ErrorContains(t, err, "publish user auth cache", "未确认项带出底层原因")
+	require.EqualValues(t, 1, hook.attempts.Load())
+	require.True(t, result.IsChanged)
+	require.Equal(t, TransitionPersonalTargetGroup, result.IdentityGroup)
+	require.Greater(t, result.AuthVersion, user.AuthVersion)
+
+	var afterUser User
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterUser.Group, "503 时库内已变")
+	require.Equal(t, result.AuthVersion, afterUser.AuthVersion)
+	var stored UserSession
+	require.NoError(t, DB.Where("sid = ?", oldSession.SID).First(&stored).Error)
+	require.Equal(t, UserSessionStatusRevoked, stored.Status, "缓存发布报错也不跳过撤会话")
+	require.Equal(t, "wischoicer_managed_group_changed", stored.RevokedReason)
+
+	// 发布未确认期间，事务内写下的 pending 围栏仍在且领先于缓存：读路径取库内新值。
+	fenceKey := getUserAuthFenceKey(identity.UserID)
+	pending, err := server.Get(fenceKey)
+	require.NoError(t, err)
+	require.Equal(t, strconv.FormatInt(result.AuthVersion, 10), pending)
+
+	// 变组后新登录的会话：重放不得撤它。
+	newSession := newTestUserSession("mig-publish-fail-new", identity.UserID, now)
+	newSession.UserAuthVersion = result.AuthVersion
+	require.NoError(t, DB.Create(newSession).Error)
+
+	// 同操作重放：补发布仍失败 → 仍 503；不重复升版、不重复撤会话。
+	replay, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		operation, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrMigrationCachePending)
+	require.EqualValues(t, 2, hook.attempts.Load(), "重放补发布：发布被再次尝试")
+	require.False(t, replay.IsChanged)
+	require.Equal(t, result.AuthVersion, replay.AuthVersion)
+	require.Equal(t, TransitionPersonalTargetGroup, replay.IdentityGroup)
+	var storedNew UserSession
+	require.NoError(t, DB.Where("sid = ?", newSession.SID).First(&storedNew).Error)
+	require.Equal(t, UserSessionStatusActive, storedNew.Status, "重放不全撤变组后新登录的会话")
+
+	// 链路恢复后同操作重放：真实补发布成功 → 成功返回，pending 围栏清除，
+	// 版本不再增加。
+	hook.enabled.Store(false)
+	recovered, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		operation, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	require.False(t, recovered.IsChanged)
+	require.Equal(t, result.AuthVersion, recovered.AuthVersion)
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, result.AuthVersion, afterUser.AuthVersion, "重放版本不再增加")
+	require.False(t, server.Exists(fenceKey), "补发布成功后 pending 围栏被清除")
+	committed, err := server.Get(getUserAuthVersionKey(identity.UserID))
+	require.NoError(t, err)
+	require.Equal(t, strconv.FormatInt(result.AuthVersion, 10), committed)
+	require.NoError(t, DB.Where("sid = ?", newSession.SID).First(&storedNew).Error)
+	require.Equal(t, UserSessionStatusActive, storedNew.Status, "恢复后的重放同样不撤新会话")
+}
+
+// TestManagedIdentityMigrationRevokeFailureDoesNotBlock 钉住 RFC v3 保留条款
+// 的另一半：撤会话自身失败只告警，缓存发布成功时整体仍成功返回（不落 503）。
+// 残余风险按 RFC 原文钉住：旧会话记录仍显示为活动态直至过期，靠升版后的
+// 版本比对在鉴权与刷新时拒绝。
+func TestManagedIdentityMigrationRevokeFailureDoesNotBlock(t *testing.T) {
+	const cloud = "bbb1234567890ccc"
+	_, user := provisionMigrationFixture(t, cloud, "mig-revokefail")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	now := time.Now().Unix()
+	oldSession := newTestUserSession("mig-revoke-fail", identity.UserID, now)
+	oldSession.UserAuthVersion = user.AuthVersion
+	require.NoError(t, DB.Create(oldSession).Error)
+
+	_, hook := forceRedisCommandFailure(t, "auth:session:")
+
+	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000051", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err, "撤会话失败不阻断：发布成功仍成功返回")
+	require.Positive(t, hook.attempts.Load(), "撤会话确被尝试")
+	require.True(t, result.IsChanged)
+	require.Greater(t, result.AuthVersion, user.AuthVersion)
+
+	var afterUser User
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterUser.Group, "库内已提交")
+	var stored UserSession
+	require.NoError(t, DB.Where("sid = ?", oldSession.SID).First(&stored).Error)
+	require.Equal(t, UserSessionStatusActive, stored.Status, "撤会话失败时会话记录仍为活动态（RFC 记明的残余风险）")
+	require.Less(t, stored.UserAuthVersion, afterUser.AuthVersion, "旧会话版本低于用户当前版本，鉴权与刷新按版本拒绝")
+}
+
+// TestManagedIdentityMigrationTokenCacheFailureReturnsPending 钉住企业分支的
+// 令牌缓存失效按已确认的企业阶段决定、不依赖本次是否执行剥离（RFC v4：发布
+// 或令牌失效未确认返回 503，同操作重放只重验并补缓存）。令牌缓存失效持续
+// 失败时，首次转换与之后的每次同操作重放都再尝试并返回
+// ErrMigrationCachePending（503 语义）；恢复后才成功返回（200）且
+// isChanged=false。重放不重复剥离、不重复升版、不撤销变组后新登录的会话。
+func TestManagedIdentityMigrationTokenCacheFailureReturnsPending(t *testing.T) {
+	const cloud = "bbb1234567890ddd"
+	const operation = "01800000-0000-7000-8000-000000000052"
+	_, user := provisionMigrationFixture(t, cloud, "mig-tokenfail")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	var systemKey Token
+	require.NoError(t, DB.First(&systemKey, identity.TokenID).Error)
+
+	server, hook := forceRedisCommandFailure(t, "token:")
+
+	// 首次企业转换：剥离与企业终态已提交，令牌缓存失效未确认 → 503 语义。
+	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		operation, TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrMigrationCachePending)
+	require.ErrorContains(t, err, "invalidate user tokens cache", "未确认项带出底层原因")
+	require.Positive(t, hook.attempts.Load(), "令牌缓存失效确被尝试")
+	require.True(t, result.IsChanged)
+	require.True(t, result.EnterpriseDetach)
+	require.Equal(t, TransitionPhaseEnterprise, result.Phase)
+	require.Equal(t, ManagedGroup, result.IdentityGroup)
+	require.Greater(t, result.AuthVersion, user.AuthVersion)
+
+	var committed User
+	require.NoError(t, DB.First(&committed, identity.UserID).Error)
+	require.Equal(t, ManagedGroup, committed.Group, "503 时库内企业终态已提交")
+	require.Equal(t, "ent_"+cloud, committed.Username, "剥离改名已随事务提交")
+	var committedRecord WischoicerIdentityTransition
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&committedRecord).Error)
+	require.Equal(t, TransitionPhaseEnterprise, committedRecord.Phase)
+	require.Equal(t, result.AuthVersion, committedRecord.AuthVersion)
+
+	// 变组后新登录的会话：之后的重放不得撤它。
+	newSession := newTestUserSession("mig-token-fail-new", identity.UserID, time.Now().Unix())
+	newSession.UserAuthVersion = committed.AuthVersion
+	require.NoError(t, DB.Create(newSession).Error)
+
+	// 持续故障：每次同操作重放都再尝试令牌缓存失效并返回 503；零业务写。
+	for round := 1; round <= 2; round++ {
+		before := hook.attempts.Load()
+		replay, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+			operation, TransitionPhaseEnterprise, ManagedGroup)
+		require.ErrorIs(t, err, ErrMigrationCachePending, "第 %d 次重放：令牌缓存失效未确认必须仍为 503 语义", round)
+		require.Greater(t, hook.attempts.Load(), before, "第 %d 次重放：令牌缓存失效被再次尝试", round)
+		require.False(t, replay.EnterpriseDetach, "重放不重复剥离")
+		require.False(t, replay.IsChanged)
+		var after User
+		require.NoError(t, DB.First(&after, identity.UserID).Error)
+		require.Equal(t, committed.AuthVersion, after.AuthVersion, "重放不重复升版")
+		require.Equal(t, committed.Username, after.Username, "重放不重复剥离")
+		var afterRecord WischoicerIdentityTransition
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&afterRecord).Error)
+		require.Equal(t, committedRecord.OperationID, afterRecord.OperationID)
+		require.Equal(t, committedRecord.AuthVersion, afterRecord.AuthVersion)
+		require.Equal(t, committedRecord.UpdatedAt, afterRecord.UpdatedAt, "阶段行不被重写")
+		var storedNew UserSession
+		require.NoError(t, DB.Where("sid = ?", newSession.SID).First(&storedNew).Error)
+		require.Equal(t, UserSessionStatusActive, storedNew.Status, "重放不撤销变组后新登录的会话")
+	}
+
+	// 链路恢复：同操作重放补做令牌缓存失效后才成功返回（200），isChanged=false。
+	hook.enabled.Store(false)
+	recovered, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		operation, TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err, "恢复后才返回成功")
+	require.False(t, recovered.IsChanged)
+	require.False(t, recovered.EnterpriseDetach)
+	require.Equal(t, TransitionPhaseEnterprise, recovered.Phase)
+	require.Equal(t, result.AuthVersion, recovered.AuthVersion)
+	require.True(t, server.Exists(getTokenCacheFenceKey(systemKey.Key)), "恢复后的重放补做了令牌缓存失效")
+	var final User
+	require.NoError(t, DB.First(&final, identity.UserID).Error)
+	require.Equal(t, committed.AuthVersion, final.AuthVersion, "恢复后的重放不升版")
+	require.Equal(t, committed.Username, final.Username)
+	var storedNew UserSession
+	require.NoError(t, DB.Where("sid = ?", newSession.SID).First(&storedNew).Error)
+	require.Equal(t, UserSessionStatusActive, storedNew.Status, "恢复后的重放同样不撤新会话")
+}
+
+func TestManagedIdentityMigrationEnterpriseRollsBackCleanly(t *testing.T) {
+	const cloud = "fff1234567890fff"
+	provisionMigrationFixture(t, cloud, "migration-rollback")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	// 先转个人，再在阶段落库处注入失败，断言企业推进零净变化。
+	_, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000030", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+
+	selfKey := migrationSelfKey(t, identity.UserID, TransitionPersonalTargetGroup, nil)
+	var beforeUser User
+	require.NoError(t, DB.First(&beforeUser, identity.UserID).Error)
+	versionBefore := beforeUser.AuthVersion
+
+	const hook = "test:reject_transition_write"
+	transitionTable := WischoicerIdentityTransition{}.TableName()
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
+		// 阶段行 CAS 落库处注入失败（推进路径走 Updates 而非 Create）：
+		// 断言其之前的剥离、两表写入与升版全部随事务回滚。
+		if tx.Statement.Table == transitionTable {
+			tx.AddError(errors.New("test: injected phase-write failure"))
+		}
+	}))
+	t.Cleanup(func() { DB.Callback().Update().Remove(hook) })
+
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000031", TransitionPhaseEnterprise, ManagedGroup)
+	require.Error(t, err, "注入的阶段写失败必须让整笔回滚")
+
+	// 零净变化：两表分组、用户名、版本、自建 Key 状态、阶段行。
+	var afterUser User
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterUser.Group, "分组回滚")
+	require.Equal(t, beforeUser.Username, afterUser.Username, "剥离改名回滚")
+	require.Equal(t, versionBefore, afterUser.AuthVersion, "版本回滚")
+	var rolledBackKey Token
+	require.NoError(t, DB.First(&rolledBackKey, selfKey.Id).Error)
+	require.Equal(t, common.TokenStatusEnabled, rolledBackKey.Status, "剥离停用回滚（回读数据库断言）")
+	var count int64
+	require.NoError(t, DB.Model(&WischoicerIdentityTransition{}).Where("cloud_id = ?", cloud).Count(&count).Error)
+	require.Equal(t, int64(1), count, "只剩 PERSONAL 阶段行")
+	var afterIdentity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&afterIdentity).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterIdentity.UserGroup)
+
+	// 去掉注入后同操作重试收敛（user 侧恢复语义：同操作重放推进）。
+	DB.Callback().Update().Remove(hook)
+	ent, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000031", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, ent.IsChanged)
+	require.Equal(t, ManagedGroup, func() string {
+		var u User
+		require.NoError(t, DB.First(&u, identity.UserID).Error)
+		return u.Group
+	}())
+}
+
+func TestManagedIdentityMigrationEnterpriseFirstDetachEvenInTargetGroup(t *testing.T) {
+	// 即使原组已是企业组（历史漂移形态），首次企业转换也要完成剥离：
+	// 改名、停自建 Key、阶段落库、升版一样不缺。
+	const cloud = "aaa1234567890aaa"
+	_, user := provisionMigrationFixture(t, cloud, "migration-detach")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", identity.UserID).Update("group", ManagedGroup).Error)
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).Update("user_group", ManagedGroup).Error)
+
+	selfKey := migrationSelfKey(t, identity.UserID, ManagedGroup, nil)
+	versionBefore := user.AuthVersion
+	result, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000040", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, result.IsChanged, "首次剥离的凭据清理计入 isChanged")
+	require.True(t, result.EnterpriseDetach)
+	var afterUser User
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, "ent_"+cloud, afterUser.Username)
+	require.Greater(t, afterUser.AuthVersion, versionBefore)
+	var afterSelfKey Token
+	require.NoError(t, DB.First(&afterSelfKey, selfKey.Id).Error, "剥离停用要回读数据库断言")
+	require.Equal(t, common.TokenStatusDisabled, afterSelfKey.Status)
+	var record WischoicerIdentityTransition
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&record).Error)
+	require.Equal(t, TransitionPhaseEnterprise, record.Phase)
+
+	// 企业终态后的迟到个人请求（无记录直转路径同样适用）：无条件 409，状态不再变化。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000042", TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.ErrorIs(t, err, ErrStalePersonalTransition)
+	var late User
+	require.NoError(t, DB.First(&late, identity.UserID).Error)
+	require.Equal(t, afterUser.AuthVersion, late.AuthVersion, "迟到个人请求零写入")
+	require.Equal(t, "ent_"+cloud, late.Username)
+	var lateRecord WischoicerIdentityTransition
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&lateRecord).Error)
+	require.Equal(t, record, lateRecord, "阶段行不被迟到的个人请求改写")
+
+	// 原组已是企业组且没有自建 Key：剥离（改名）与升版照样发生，非重放的企业
+	// 转换一律 isChanged=true，调用方不得按「未变更」处理。
+	const plain = "aaa1234567890aab"
+	_, plainUser := provisionMigrationFixture(t, plain, "mig-detach-plain")
+	var plainIdentity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", plain).First(&plainIdentity).Error)
+	plainResult, err := MigrateManagedIdentity(plain, plainIdentity.UserID, plainIdentity.TokenID,
+		"01800000-0000-7000-8000-000000000041", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, plainResult.IsChanged, "无自建 Key、原组已是企业组时剥离仍实际执行")
+	require.True(t, plainResult.EnterpriseDetach)
+	require.Greater(t, plainResult.AuthVersion, plainUser.AuthVersion)
+	require.Equal(t, ManagedGroup, plainResult.IdentityGroup)
+	var plainAfter User
+	require.NoError(t, DB.First(&plainAfter, plainIdentity.UserID).Error)
+	require.Equal(t, "ent_"+plain, plainAfter.Username, "剥离改名照样执行")
 }

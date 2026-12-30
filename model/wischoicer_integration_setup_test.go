@@ -153,10 +153,14 @@ func setupWischoicerIntegrationDB(t *testing.T) {
 	prevLogType := common.LogDatabaseType()
 	DB, LOG_DB = db, db
 	common.SetDatabaseTypes(databaseType, databaseType)
+	// 库型切换后刷新保留字列的方言引号（commonGroupCol / commonKeyCol——
+	// SQLite 初始化成反引号，PostgreSQL 里是语法错误），清理时一并恢复。
+	initCol()
 
 	t.Cleanup(func() {
 		DB, LOG_DB = prevDB, prevLogDB
 		common.SetDatabaseTypes(prevType, prevLogType)
+		initCol()
 		if sqlDB, err := db.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
@@ -266,7 +270,7 @@ func closeSilently(db *gorm.DB) {
 // user_subscriptions, so the integration DB must migrate these for the concurrency matrix.
 // TokenQuotaAdjustment 是令牌幂等调额流水，TokenQuotaHold 是在途预占，随 Token 一起建。
 var wischoicerIntegrationModels = []any{
-	&WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{},
+	&WischoicerIdentity{}, &WischoicerIdentityTransition{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{},
 	&User{},
 	&TopUp{},
 	&WischoicerRechargeCredit{},
