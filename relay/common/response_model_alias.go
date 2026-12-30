@@ -19,7 +19,7 @@ func GetCallerModelName(c *gin.Context, info *RelayInfo) string {
 		return info.OriginModelName
 	}
 	if info != nil {
-		return info.UpstreamModelName
+		return info.GetUpstreamModelName()
 	}
 	return ""
 }

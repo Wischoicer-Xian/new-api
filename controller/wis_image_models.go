@@ -128,21 +128,21 @@ func ListWisImageModels(c *gin.Context) {
 		var candidates []*pluginruntime.LoadedPlugin
 		if canonical, ok := generation.CanonicalModel(name); ok {
 			declared = canonical
-			enabledPlugins := view.plugins[name]
-			for _, candidate := range generation.PluginsByModel(declared) {
-				if len(enabledPlugins) > 0 && !enabledPlugins[candidate.Meta.Key] {
-					continue
-				}
-				candidates = append(candidates, candidate)
-			}
 		} else if alias, ok := view.aliases[name]; ok {
 			declared = alias.Declared
 			if alias.PluginKey != "" {
 				if owner, found := generation.Get(alias.PluginKey); found {
 					candidates = append(candidates, owner)
 				}
-			} else if owner, found := generation.GetByModel(declared); found {
-				candidates = append(candidates, owner)
+			}
+		}
+		if len(candidates) == 0 {
+			enabledPlugins := view.plugins[name]
+			for _, candidate := range wisTaskPluginsDeclaringModel(generation, declared) {
+				if len(enabledPlugins) > 0 && !enabledPlugins[candidate.Meta.Key] {
+					continue
+				}
+				candidates = append(candidates, candidate)
 			}
 		}
 		if !common.IsImageGenerationModel(declared) {
@@ -179,6 +179,19 @@ func ListWisImageModels(c *gin.Context) {
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": entries})
+}
+
+func wisTaskPluginsDeclaringModel(generation *pluginruntime.RoutingGeneration, declared string) []*pluginruntime.LoadedPlugin {
+	if generation == nil {
+		return nil
+	}
+	var candidates []*pluginruntime.LoadedPlugin
+	for _, plugin := range generation.Plugins() {
+		if plugin != nil && plugin.Meta.HasTaskPart() && slices.Contains(plugin.Meta.Models, declared) {
+			candidates = append(candidates, plugin)
+		}
+	}
+	return candidates
 }
 
 // wisTaskPriceReady mirrors the task-submit pricing gate: a valid task

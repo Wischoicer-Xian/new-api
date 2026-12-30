@@ -50,6 +50,26 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 			logContent = fmt.Sprintf("%s, 计算参数：%s", logContent, strings.Join(contents, ", "))
 		}
 	}
+	other := TaskConsumptionOther(c, info, task)
+	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+		ChannelId:    info.ChannelId,
+		ModelName:    info.OriginModelName,
+		TokenName:    tokenName,
+		Quota:        info.PriceData.Quota,
+		Content:      []*common.Message{common.NewMessage(logContent)},
+		TokenId:      info.TokenId,
+		Group:        info.UsingGroup,
+		Other:        other,
+		BillingStage: common.WischoicerStageSubmit,
+	})
+	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
+	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+}
+
+// TaskConsumptionOther records the same provider, validated usage and pricing
+// snapshot for a completed task and a channel-test quote. Quoting a test must
+// not increment the user's or channel's usage counters.
+func TaskConsumptionOther(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) *model.LogOther {
 	other := model.NewLogOther()
 	other.SetPublic("is_task", true)
 	other.SetPublic("request_path", c.Request.URL.Path)
@@ -100,19 +120,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetAdmin("request_plugins", info.RequestPluginSteps)
 	}
 	appendRequestPluginRecord(info, other)
-	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-		ChannelId:    info.ChannelId,
-		ModelName:    info.OriginModelName,
-		TokenName:    tokenName,
-		Quota:        info.PriceData.Quota,
-		Content:      []*common.Message{common.NewMessage(logContent)},
-		TokenId:      info.TokenId,
-		Group:        info.UsingGroup,
-		Other:        other,
-		BillingStage: billingStage,
-	})
-	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
-	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+	if info.IsChannelTest {
+		other.SetPublic("is_channel_test", true)
+		AppendTaskPluginContextAuditInfo(c, other)
+	}
+	if info.TaskPriceSource != "" {
+		other.SetAdmin("task_price_source", info.TaskPriceSource)
+		other.SetAdmin("task_price_model", info.TaskPriceModel)
+	}
+	return other
 }
 
 // SnapshotTaskAttribution 冻结异步任务 submit 阶段的业务归因与请求链路 ID 到 task.PrivateData。

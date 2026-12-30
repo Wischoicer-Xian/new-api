@@ -37,11 +37,7 @@ func ResolveAutoTaskPluginKey() gin.HandlerFunc {
 			declared = canonical
 		}
 		var candidates []*pluginruntime.LoadedPlugin
-		for _, plugin := range generation.PluginsByModel(declared) {
-			if plugin != nil && plugin.Meta.HasTaskPart() {
-				candidates = append(candidates, plugin)
-			}
-		}
+		candidates = wisTaskPluginsDeclaringModel(generation, declared)
 		if len(candidates) == 0 {
 			if target, found := model.ResolveTaskModelAlias(generation, modelName); found {
 				if owner, ok := generation.Get(target.PluginKey); ok && owner.Meta.HasTaskPart() {
