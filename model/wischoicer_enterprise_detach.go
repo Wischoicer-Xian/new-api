@@ -22,80 +22,9 @@ func DetachEnterprisePersonalCredentials(cloudID string, userID int, tokenID int
 	if !legacyCloudIDPattern.MatchString(orgID) || userID <= 0 || tokenID <= 0 {
 		return ErrInvalidIdentity
 	}
-	targetUsername := "ent_" + orgID
-	var touchedTokens []Token
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		var owner WischoicerIdentity
-		if err := lockForUpdate(tx).Where("cloud_id = ? AND user_id = ? AND token_id = ?", cloudID, userID, tokenID).First(&owner).Error; err != nil {
-			return err
-		}
-		var user User
-		if err := tx.First(&user, userID).Error; err != nil {
-			return err
-		}
-		if user.Role != common.RoleCommonUser {
-			return ErrIdentityConflict
-		}
-		if user.Username != targetUsername {
-			var occupied int64
-			if err := tx.Unscoped().Model(&User{}).Where("username = ? AND id <> ?", targetUsername, userID).Count(&occupied).Error; err != nil {
-				return err
-			}
-			if occupied > 0 {
-				return ErrIdentityConflict
-			}
-		}
-		if err := tx.Unscoped().Select("id", commonKeyCol).
-			Where("user_id = ? AND hidden = false AND status <> ?", userID, common.TokenStatusDisabled).
-			Find(&touchedTokens).Error; err != nil {
-			return err
-		}
-		if len(touchedTokens) > 0 {
-			if err := tx.Model(&Token{}).
-				Where("user_id = ? AND hidden = false AND status <> ?", userID, common.TokenStatusDisabled).
-				Update("status", common.TokenStatusDisabled).Error; err != nil {
-				return err
-			}
-		}
-		if _, err := DeleteUserAccessTokensWithTx(tx, userID); err != nil {
-			return err
-		}
-		if err := deleteUserOAuthBindingsByUserId(tx, userID); err != nil {
-			return err
-		}
-		if err := releaseAllExternalIdentitiesWithTx(tx, userID); err != nil {
-			return err
-		}
-		for _, model := range []any{
-			&PasskeyCredential{},
-			&TwoFABackupCode{},
-			&TwoFA{},
-			&UserSession{},
-			&AuthFlow{},
-		} {
-			if err := tx.Unscoped().Where("user_id = ?", userID).Delete(model).Error; err != nil {
-				return err
-			}
-		}
-		changes := map[string]any{
-			"username":                   targetUsername,
-			"email":                      "",
-			"github_id":                  "",
-			"discord_id":                 "",
-			"oidc_id":                    "",
-			"wechat_id":                  "",
-			"telegram_id":                "",
-			"linux_do_id":                "",
-			"access_token":               nil,
-			"access_token_created_at":    nil,
-		}
-		if err := tx.Model(&User{}).Where("id = ?", userID).Updates(changes).Error; err != nil {
-			return err
-		}
-		if _, err := IncrementUserAuthVersionWithTx(tx, userID); err != nil {
-			return err
-		}
-		return nil
+		_, err := detachEnterprisePersonalCredentialsWithTx(tx, cloudID, userID, tokenID, true)
+		return err
 	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -111,4 +40,92 @@ func DetachEnterprisePersonalCredentials(cloudID string, userID int, tokenID int
 	}
 	_, _ = RevokeAllUserSessions(userID, "enterprise_personal_credentials_detached")
 	return nil
+}
+
+// detachEnterprisePersonalCredentialsWithTx 是 T10 剥离的事务体（WIS-1086 RFC v4
+// P1-2：企业剥离与置组原子提交——迁移入口在调用方事务内运行同一份步骤，禁止
+// 调用自开事务的 DetachEnterprisePersonalCredentials 旧入口）。返回本次实际
+// 停用的自建普通 Key（含既有停用态之外的命中行），供迁移结果判定 isChanged。
+// bumpAuthVersion：独立 detach 入口传 true（凭据清理本身要升版）；迁移事务传
+// false——整个企业转换只随置组升一次版（RFC v4「升一次 auth_version」）。
+func detachEnterprisePersonalCredentialsWithTx(tx *gorm.DB, cloudID string, userID int, tokenID int, bumpAuthVersion bool) ([]Token, error) {
+	orgID := strings.TrimPrefix(cloudID, "e:")
+	if !legacyCloudIDPattern.MatchString(orgID) || userID <= 0 || tokenID <= 0 {
+		return nil, ErrInvalidIdentity
+	}
+	targetUsername := "ent_" + orgID
+	var touchedTokens []Token
+	var owner WischoicerIdentity
+	if err := lockForUpdate(tx).Where("cloud_id = ? AND user_id = ? AND token_id = ?", cloudID, userID, tokenID).First(&owner).Error; err != nil {
+		return nil, err
+	}
+	var user User
+	if err := tx.First(&user, userID).Error; err != nil {
+		return nil, err
+	}
+	if user.Role != common.RoleCommonUser {
+		return nil, ErrIdentityConflict
+	}
+	if user.Username != targetUsername {
+		var occupied int64
+		if err := tx.Unscoped().Model(&User{}).Where("username = ? AND id <> ?", targetUsername, userID).Count(&occupied).Error; err != nil {
+			return nil, err
+		}
+		if occupied > 0 {
+			return nil, ErrIdentityConflict
+		}
+	}
+	if err := tx.Unscoped().Select("id", commonKeyCol).
+		Where("user_id = ? AND hidden = false AND status <> ?", userID, common.TokenStatusDisabled).
+		Find(&touchedTokens).Error; err != nil {
+		return nil, err
+	}
+	if len(touchedTokens) > 0 {
+		if err := tx.Model(&Token{}).
+			Where("user_id = ? AND hidden = false AND status <> ?", userID, common.TokenStatusDisabled).
+			Update("status", common.TokenStatusDisabled).Error; err != nil {
+			return nil, err
+		}
+	}
+	if _, err := DeleteUserAccessTokensWithTx(tx, userID); err != nil {
+		return nil, err
+	}
+	if err := deleteUserOAuthBindingsByUserId(tx, userID); err != nil {
+		return nil, err
+	}
+	if err := releaseAllExternalIdentitiesWithTx(tx, userID); err != nil {
+		return nil, err
+	}
+	for _, model := range []any{
+		&PasskeyCredential{},
+		&TwoFABackupCode{},
+		&TwoFA{},
+		&UserSession{},
+		&AuthFlow{},
+	} {
+		if err := tx.Unscoped().Where("user_id = ?", userID).Delete(model).Error; err != nil {
+			return nil, err
+		}
+	}
+	changes := map[string]any{
+		"username":                targetUsername,
+		"email":                   "",
+		"github_id":               "",
+		"discord_id":              "",
+		"oidc_id":                 "",
+		"wechat_id":               "",
+		"telegram_id":             "",
+		"linux_do_id":             "",
+		"access_token":            nil,
+		"access_token_created_at": nil,
+	}
+	if err := tx.Model(&User{}).Where("id = ?", userID).Updates(changes).Error; err != nil {
+		return nil, err
+	}
+	if bumpAuthVersion {
+		if _, err := IncrementUserAuthVersionWithTx(tx, userID); err != nil {
+			return nil, err
+		}
+	}
+	return touchedTokens, nil
 }

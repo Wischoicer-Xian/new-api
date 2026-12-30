@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -222,4 +223,243 @@ func TestWischoicerIdentityLookupRoute(t *testing.T) {
 	require.NoError(t, common.Unmarshal(revokedRec.Body.Bytes(), &revoked))
 	assert.True(t, revoked.Revoked)
 	assert.Empty(t, revoked.Key)
+}
+
+// TestManagedIdentityMigrationRoutes 钉住 WIS-1086（RFC v4）T10 迁移端点的
+// 路由层契约：401 带 JSON 平铺错误体与 no-store（JSON 版鉴权中间件）；请求 /
+// 响应 ID 走字符串域 camelCase；200 回显协议标识 T10_ATOMIC_V4；错误体只有
+// code/message（+details），无 success 信封；dashboard 凭据一律被拒。
+func TestManagedIdentityMigrationRoutes(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.User{}, &model.Token{}, &model.WischoicerIdentity{},
+		&model.WischoicerIdentityTransition{}, &model.UserSession{},
+	))
+	gin.SetMode(gin.TestMode)
+
+	const secret = "migration-route-secret-0123456789abcdef-0123456789"
+	t.Setenv("WISCHOICER_IDENTITY_TOKEN", secret)
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	const migrationPath = "/internal/wischoicer/managed-identities/aaa1234567890bbb/migration"
+
+	// 鉴权 fail-closed：无 secret / 错 secret / dashboard 凭据一律 401 JSON，
+	// 且带 no-store；错误体平铺 code/message。
+	for _, tc := range []struct {
+		name, header, value string
+	}{
+		{"missing secret", "", ""},
+		{"wrong secret", "X-Wischoicer-Identity-Token", "wrong-secret"},
+		{"dashboard credential", "Authorization", "Bearer dashboard-fixture"},
+	} {
+		t.Run("401 "+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, migrationPath, strings.NewReader(`{}`))
+			if tc.header != "" {
+				req.Header.Set(tc.header, tc.value)
+			}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+			assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+			var body struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Equal(t, "UNAUTHORIZED", body.Code)
+		})
+	}
+
+	// 经真实开户建立身份行（T10 原始裸键、托管在企业分组）。
+	identity, err := model.ProvisionWischoicer("aaa1234567890bbb", "migration-route", "migration-route-password", model.ManagedGroup, false)
+	require.NoError(t, err)
+
+	// 400：JSON 体不合法 / ID 非正整数字符串 / phase 与批准目标组不符。
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"bad json", `not json`},
+		{"non-numeric ids", `{"operationId":"op-1","userId":"abc","tokenId":"1","phase":"PERSONAL","userGroup":"default"}`},
+		{"group phase mismatch", `{"operationId":"op-1","userId":"` + strconv.Itoa(identity.UserId) + `","tokenId":"` + strconv.Itoa(identity.Id) + `","phase":"PERSONAL","userGroup":"vip"}`},
+	} {
+		t.Run("400 "+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, migrationPath, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Wischoicer-Identity-Token", secret)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			var body map[string]any
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+			assert.Equal(t, "INVALID_IDENTITY", body["code"])
+			assert.NotContains(t, body, "success", "平铺错误体不得带 success 信封")
+		})
+	}
+
+	// 200：PUT 幂等推进个人阶段，响应回显协议标识与字符串域三元组。
+	putBody, err := json.Marshal(map[string]any{
+		"operationId": "01800000-0000-7000-8000-000000000001",
+		"userId":      strconv.Itoa(identity.UserId),
+		"tokenId":     strconv.Itoa(identity.Id),
+		"phase":       "PERSONAL",
+		"userGroup":   "default",
+	})
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPut, migrationPath, strings.NewReader(string(putBody)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Wischoicer-Identity-Token", secret)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	var putResult struct {
+		Protocol    string `json:"protocol"`
+		CloudID     string `json:"cloudId"`
+		UserID      string `json:"userId"`
+		TokenID     string `json:"tokenId"`
+		Phase       string `json:"phase"`
+		OperationID string `json:"operationId"`
+		IsChanged   bool   `json:"isChanged"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &putResult))
+	assert.Equal(t, "T10_ATOMIC_V4", putResult.Protocol)
+	assert.Equal(t, "aaa1234567890bbb", putResult.CloudID)
+	assert.Equal(t, strconv.Itoa(identity.UserId), putResult.UserID, "响应 ID 与请求同域（字符串）")
+	assert.Equal(t, strconv.Itoa(identity.Id), putResult.TokenID)
+	assert.Equal(t, "PERSONAL", putResult.Phase)
+	assert.True(t, putResult.IsChanged)
+
+	// GET：同路径只读对账，回显阶段与实际两表分组。
+	getReq := httptest.NewRequest(http.MethodGet,
+		migrationPath+"?userId="+strconv.Itoa(identity.UserId)+"&tokenId="+strconv.Itoa(identity.Id), nil)
+	getReq.Header.Set("X-Wischoicer-Identity-Token", secret)
+	getRec := httptest.NewRecorder()
+	engine.ServeHTTP(getRec, getReq)
+	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
+	var getResult struct {
+		Protocol    string `json:"protocol"`
+		Phase       string `json:"phase"`
+		OperationID string `json:"operationId"`
+	}
+	require.NoError(t, common.Unmarshal(getRec.Body.Bytes(), &getResult))
+	assert.Equal(t, "T10_ATOMIC_V4", getResult.Protocol)
+	assert.Equal(t, "PERSONAL", getResult.Phase)
+	assert.Equal(t, "01800000-0000-7000-8000-000000000001", getResult.OperationID)
+
+	// 404：三元组不符（未知 tokenId），错误体平铺。
+	notFoundReq := httptest.NewRequest(http.MethodGet,
+		migrationPath+"?userId="+strconv.Itoa(identity.UserId)+"&tokenId=999999", nil)
+	notFoundReq.Header.Set("X-Wischoicer-Identity-Token", secret)
+	notFoundRec := httptest.NewRecorder()
+	engine.ServeHTTP(notFoundRec, notFoundReq)
+	assert.Equal(t, http.StatusNotFound, notFoundRec.Code, notFoundRec.Body.String())
+	var notFoundBody struct {
+		Code string `json:"code"`
+	}
+	require.NoError(t, common.Unmarshal(notFoundRec.Body.Bytes(), &notFoundBody))
+	assert.Equal(t, "IDENTITY_NOT_FOUND", notFoundBody.Code)
+}
+
+// TestManagedIdentityMigrationRouteContract 钉住 WIS-1086 PR-B 的完整
+// 状态码/错误码契约（快照的机器可解析子集之外的码形由这里逐个断言）：
+// 409 PINNED_TOKEN_GROUP（details[] 只含 tokenId/userGroup）、409
+// IDENTITY_CONFLICT（不同操作覆盖）、409 STALE_PERSONAL_TRANSITION
+// （企业终态后的个人请求，含曾成功旧操作重放）、200 重放 isChanged=false。
+func TestManagedIdentityMigrationRouteContract(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	// 企业推进的 detach 会清 user_access_tokens / OAuth 绑定 / 外部身份 /
+	// Passkey / 2FA / 认证流，表缺一张都会让整笔回滚成 503。
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.User{}, &model.Token{}, &model.WischoicerIdentity{},
+		&model.WischoicerIdentityTransition{}, &model.UserSession{}, &model.UserAccessToken{},
+		&model.UserOAuthBinding{}, &model.ExternalIdentityClaim{}, &model.PasskeyCredential{},
+		&model.TwoFABackupCode{}, &model.TwoFA{}, &model.AuthFlow{},
+	))
+	gin.SetMode(gin.TestMode)
+
+	const secret = "migration-contract-secret-0123456789abcdef-0123"
+	t.Setenv("WISCHOICER_IDENTITY_TOKEN", secret)
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	identity, err := model.ProvisionWischoicer("bbb1234567890ccc", "migration-contract", "migration-contract-password", model.ManagedGroup, false)
+	require.NoError(t, err)
+	path := "/internal/wischoicer/managed-identities/bbb1234567890ccc/migration"
+	doPut := func(body map[string]any) *httptest.ResponseRecorder {
+		payload, err := json.Marshal(body)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(string(payload)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Wischoicer-Identity-Token", secret)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+	bodyOf := func(op, phase, group string) map[string]any {
+		return map[string]any{
+			"operationId": op,
+			"userId":      strconv.Itoa(identity.UserId),
+			"tokenId":     strconv.Itoa(identity.Id),
+			"phase":       phase,
+			"userGroup":   group,
+		}
+	}
+
+	// 409 PINNED_TOKEN_GROUP：可用自建 Key 钉在当前分组，details[] 只含
+	// tokenId / userGroup，绝不含 Key。
+	pinned := model.Token{UserId: identity.UserId, Key: "sk-contract-pin-" + strconv.Itoa(identity.UserId),
+		Status: common.TokenStatusEnabled, Name: "contract-pin", UnlimitedQuota: true,
+		ExpiredTime: -1, Group: model.ManagedGroup, CreatedTime: common.GetTimestamp(), AccessedTime: common.GetTimestamp()}
+	require.NoError(t, model.DB.Create(&pinned).Error)
+	rec := doPut(bodyOf("01800000-0000-7000-8000-0000000000c1", "PERSONAL", "default"))
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	var pinnedBody struct {
+		Code    string `json:"code"`
+		Details []struct {
+			TokenID   int    `json:"tokenId"`
+			UserGroup string `json:"userGroup"`
+		} `json:"details"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &pinnedBody))
+	assert.Equal(t, "PINNED_TOKEN_GROUP", pinnedBody.Code)
+	require.Len(t, pinnedBody.Details, 1)
+	assert.Equal(t, pinned.Id, pinnedBody.Details[0].TokenID)
+	assert.Equal(t, model.ManagedGroup, pinnedBody.Details[0].UserGroup)
+
+	// 解除钉住后同操作成功；重放 isChanged=false。
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", pinned.Id).
+		Update("status", common.TokenStatusDisabled).Error)
+	rec = doPut(bodyOf("01800000-0000-7000-8000-0000000000c1", "PERSONAL", "default"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = doPut(bodyOf("01800000-0000-7000-8000-0000000000c1", "PERSONAL", "default"))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var replayResult struct {
+		IsChanged bool `json:"isChanged"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &replayResult))
+	assert.False(t, replayResult.IsChanged)
+
+	// 409 IDENTITY_CONFLICT：PERSONAL 阶段上的不同操作不得覆盖。
+	rec = doPut(bodyOf("01800000-0000-7000-8000-0000000000c2", "PERSONAL", "default"))
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	var conflictBody struct {
+		Code string `json:"code"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &conflictBody))
+	assert.Equal(t, "IDENTITY_CONFLICT", conflictBody.Code)
+
+	// 200 原子推进企业阶段；其后个人请求（含曾成功旧操作重放）一律
+	// 409 STALE_PERSONAL_TRANSITION。
+	rec = doPut(bodyOf("01800000-0000-7000-8000-0000000000c3", "ENTERPRISE", model.ManagedGroup))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, op := range []string{"01800000-0000-7000-8000-0000000000c4", "01800000-0000-7000-8000-0000000000c1"} {
+		rec = doPut(bodyOf(op, "PERSONAL", "default"))
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		var staleBody struct {
+			Code string `json:"code"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &staleBody))
+		assert.Equal(t, "STALE_PERSONAL_TRANSITION", staleBody.Code)
+	}
 }

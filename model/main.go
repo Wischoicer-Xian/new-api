@@ -405,6 +405,9 @@ func migrateDB() error {
 		&ASRStream{},
 		&ASRSegment{},
 		&WischoicerIdentity{},
+		// WIS-1086（RFC v4）：T10 主体阶段持久化，新表由 AutoMigrate 建立，
+		// cloud_id 主键唯一，终态记录不随批次或缓存过期清除。
+		&WischoicerIdentityTransition{},
 		&EpayPaymentAnomaly{},
 		&ImageTaskExecution{},
 		&TaskBillingLedger{},
