@@ -8,7 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -41,7 +41,7 @@ const (
 // TestASR8DatabaseMatrix 仅用 ASR8_MATRIX_* 接线，且不启动应用。
 // Fresh 用 ASR8_MATRIX_DSN 指向 asr8qa，Upgrade 用 ASR8_MATRIX_LEGACY_DSN 指向 asr8qa_legacy。
 // 可用 -test.run='^TestASR8DatabaseMatrix$/^Fresh$' 单跑前者。
-// 两个用例均保留自己的表和数据，复跑须换新的空库。
+// 外部隔离库保留表和数据，复跑须换空库。SQLite 使用本轮专属临时文件。
 func TestASR8DatabaseMatrix(t *testing.T) {
 	dialect := common.DatabaseType(os.Getenv("ASR8_MATRIX_DATABASE"))
 	switch dialect {
@@ -51,6 +51,9 @@ func TestASR8DatabaseMatrix(t *testing.T) {
 	default:
 		require.FailNow(t, "ASR8_MATRIX_DATABASE 仅支持 sqlite、mysql、postgres")
 	}
+	// 已开户账户只认持久映射。两个进程都不配置开户名单和转写监听。
+	t.Setenv("WISCHOICER_DIRECT_QUOTA_PRODUCT_CODES", "")
+	t.Setenv("WISCHOICER_REALTIME_ASR_CONFIG", "")
 
 	t.Run("Isolation", func(t *testing.T) {
 		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Discard})
@@ -75,8 +78,15 @@ func TestASR8DatabaseMatrix(t *testing.T) {
 	t.Run("Fresh", func(t *testing.T) {
 		asr8MatrixUseDB(t, dialect, "ASR8_MATRIX_DSN", "asr8qa")
 		asr8MatrixMigrate(t)
+		indexes := asr8MatrixIndexSnapshot(t, &DirectQuotaAccount{}, &DirectOperation{})
 		asr8MatrixMigrate(t)
+		assert.ElementsMatch(t, indexes, asr8MatrixIndexSnapshot(t, &DirectQuotaAccount{}, &DirectOperation{}))
 		asr8MatrixMigrateDependencies(t)
+		// 两种队列模式共用新库，业务用例只使用已就绪的图片任务表。
+		require.NoError(t, DB.AutoMigrate(&Task{}, &ImageTaskExecution{}, &TaskBillingLedger{}, &ChannelRevision{}))
+		if dialect == common.DatabaseTypeMySQL {
+			t.Run("V13_IdentityIndexes", testASR8IdentityIndexes)
+		}
 
 		t.Run("Direct", func(t *testing.T) {
 			asr8MatrixBalanceCases(t, 0)
@@ -109,37 +119,94 @@ func TestASR8DatabaseMatrix(t *testing.T) {
 		t.Run("Redis", func(t *testing.T) {
 			asr8MatrixUseRedis(t)
 			asr8MatrixBalanceCases(t, 5)
+			t.Run("Workers", func(t *testing.T) { asr8TestWorkers(t, dialect, 100) })
 		})
 		// 投递读取同一套已结主账，既要覆盖发音分路，也要排除未发音、拒绝、组号。
 		t.Run("Projection", asr8MatrixProjection)
-		if dialect != common.DatabaseTypeSQLite {
-			t.Run("Workers", func(t *testing.T) { asr8TestWorkers(t, dialect) })
-		}
+		t.Run("Workers", func(t *testing.T) {
+			asr8TestWorkers(t, dialect, 20)
+			if dialect != common.DatabaseTypeSQLite {
+				asr8MatrixTimedWrites(t)
+				asr8MatrixMixed(t)
+			}
+		})
 	})
 	t.Run("Upgrade", func(t *testing.T) {
 		asr8MatrixUseDB(t, dialect, "ASR8_MATRIX_LEGACY_DSN", "asr8qa_legacy")
-		asr8MatrixMigrateDependencies(t)
-		legacy := asr8MatrixAccount(t, 0, 137, 211)
+		// V13 仅重建共享服务上线前的映射表，不制造本产品的历史账户。
+		asr8MatrixMigrateSharedTables(t, &asr8MatrixPriorIdentity{})
+		require.False(t, DB.Migrator().HasColumn(&WischoicerIdentity{}, "QuotaWriteMode"))
+		legacy := asr8MatrixManagedAccount(t, 0, 137, 211, "")
 		require.NoError(t, DB.Exec("CREATE INDEX idx_asr8qa_legacy_channel ON channels (status, name)").Error)
 		legacyRows := asr8MatrixReadOwner(t, legacy)
-		legacyIndexes := asr8MatrixIndexSnapshot(t, &User{}, &Token{}, &WischoicerIdentity{}, &Channel{})
+		require.Empty(t, legacyRows.identity.QuotaWriteMode)
+		legacyRows.identity.QuotaWriteMode = QuotaWriteInherit
+		legacySchema := asr8MatrixSchema(t)
+		shared := asr8MatrixSharedModels(&WischoicerIdentity{})
+		legacyIndexes := asr8MatrixIndexSnapshot(t, shared...)
 
 		asr8MatrixMigrate(t)
+		schema := asr8MatrixSchema(t)
+		legacySchema["wischoicer_identities"] = append(legacySchema["wischoicer_identities"], "quota_write_mode")
+		slices.Sort(legacySchema["wischoicer_identities"])
+		for _, name := range []string{"direct_quota_accounts", "direct_operations", "realtime_asr_groups", "realtime_asr_streams", "realtime_asr_segments"} {
+			require.NotContains(t, legacySchema, name)
+			require.NotEmpty(t, schema[name])
+			legacySchema[name] = schema[name]
+		}
+		require.Equal(t, legacySchema, schema, "共享表仅增加模式列，另建即时归属、即时原单和三张转写表")
+		var markers int64
+		require.NoError(t, DB.Model(&DirectQuotaAccount{}).Count(&markers).Error)
+		require.Zero(t, markers, "不得为原有共享账户补写即时归属")
+		require.Equal(t, legacyRows, asr8MatrixReadOwner(t, legacy))
 		active := asr8MatrixBilling(t, 1)
+		activeRows := asr8MatrixReadOwner(t, active)
 		before := asr8MatrixReadLedger(t, active)
 		require.Len(t, before.streams, 2)
 		require.Len(t, before.segments, 2)
 		require.NoError(t, DB.Exec("CREATE INDEX idx_asr8qa_history ON realtime_asr_streams (closed_at, id)").Error)
-		indexes := asr8MatrixIndexSnapshot(t, &ASRGroup{}, &ASRStream{}, &ASRSegment{})
+		indexes := asr8MatrixIndexSnapshot(t, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{}, &ASRStream{}, &ASRSegment{})
 		asr8MatrixMigrate(t)
+		require.Equal(t, schema, asr8MatrixSchema(t))
+		// 用上一个共享服务模型再次启动并读写，模拟回退时忽略新增列。
+		require.NoError(t, DB.AutoMigrate(&asr8MatrixPriorIdentity{}))
+		var prior asr8MatrixPriorIdentity
+		require.NoError(t, DB.Take(&prior, "user_id = ?", legacy.OwnerID).Error)
+		assert.Equal(t, legacyRows.identity.CloudID, prior.CloudID)
+		assert.Equal(t, legacy.TokenID, prior.TokenID)
+		afterRollback := asr8MatrixManagedAccount(t, 2, 109, 119, "")
+		require.Equal(t, QuotaWriteInherit, asr8MatrixReadOwner(t, afterRollback).identity.QuotaWriteMode)
+		require.Equal(t, schema, asr8MatrixSchema(t))
+		require.Equal(t, activeRows, asr8MatrixReadOwner(t, active))
+		require.Error(t, DB.Model(&WischoicerIdentity{}).Where("user_id = ?", legacy.OwnerID).
+			UpdateColumn("quota_write_mode", nil).Error, "模式列不可写入 NULL")
+		for _, row := range []asr8MatrixPriorIdentity{
+			{CloudID: prior.CloudID, UserID: 8900, TokenID: 18900},
+			{CloudID: "e:0000000000008900", UserID: prior.UserID, TokenID: 18900},
+			{CloudID: "e:0000000000008900", UserID: 8900, TokenID: prior.TokenID},
+		} {
+			require.True(t, isWischoicerDuplicateKeyErr(DB.Create(&row).Error), "原有托管唯一约束必须保留")
+		}
 
 		// 仅夹具额外创建的两个历史索引要求保留原名。
 		assert.True(t, DB.Migrator().HasIndex(&Channel{}, "idx_asr8qa_legacy_channel"))
 		assert.True(t, DB.Migrator().HasIndex(&ASRStream{}, "idx_asr8qa_history"))
 		assert.Equal(t, legacyRows, asr8MatrixReadOwner(t, legacy))
-		assert.ElementsMatch(t, legacyIndexes, asr8MatrixIndexSnapshot(t, &User{}, &Token{}, &WischoicerIdentity{}, &Channel{}))
+		assert.ElementsMatch(t, legacyIndexes, asr8MatrixIndexSnapshot(t, shared...))
 		assert.Equal(t, before, asr8MatrixReadLedger(t, active))
-		assert.ElementsMatch(t, indexes, asr8MatrixIndexSnapshot(t, &ASRGroup{}, &ASRStream{}, &ASRSegment{}))
+		assert.ElementsMatch(t, indexes, asr8MatrixIndexSnapshot(t, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{}, &ASRStream{}, &ASRSegment{}))
+		var accounts []DirectQuotaAccount
+		require.NoError(t, DB.Find(&accounts).Error)
+		require.Equal(t, []DirectQuotaAccount{{UserID: active.OwnerID}}, accounts, "重启和共享服务回退不得改变即时标记")
+		for _, index := range []struct {
+			model any
+			name  string
+		}{
+			{&ASRGroup{}, "idx_asr_lease"}, {&ASRGroup{}, "idx_asr_owner"},
+			{&ASRStream{}, "idx_asr_project"}, {&ASRSegment{}, "idx_asr_period"},
+		} {
+			assert.True(t, DB.Migrator().HasIndex(index.model, index.name), "缺少 %s", index.name)
+		}
 
 		// 每次只制造一项冲突，防止其他唯一键掩盖索引丢失。
 		g, s, p := before.group, before.streams[0], before.segments[0]
@@ -148,6 +215,7 @@ func TestASR8DatabaseMatrix(t *testing.T) {
 			conflict string
 			row      any
 		}{
+			{"即时账户", &DirectQuotaAccount{UserID: active.OwnerID}},
 			{"组号", &ASRGroup{GroupRequestID: g.GroupRequestID, OwnerID: g.OwnerID, ProductCode: g.ProductCode, OperationID: "other", RunID: "other"}},
 			{"操作号", &ASRGroup{GroupRequestID: other, OwnerID: g.OwnerID, ProductCode: g.ProductCode, OperationID: g.OperationID, RunID: "other"}},
 			{"同场代次", &ASRGroup{GroupRequestID: other, OwnerID: g.OwnerID, ProductCode: g.ProductCode, OperationID: "other", RunID: g.RunID, Epoch: g.Epoch}},
@@ -418,7 +486,7 @@ func asr8MatrixProjection(t *testing.T) {
 			require.NoError(t, res.Error)
 			require.EqualValues(t, 2, res.RowsAffected)
 		}
-		require.NoError(t, ProjectASRLogs(ctx, 64))
+		require.NoError(t, ProjectASRLogs(ctx, 200))
 		var projected []consumption
 		require.NoError(t, LOG_DB.Model(&Log{}).Where("type = ?", LogTypeConsume).
 			Select("request_id", "quota", "user_id", "token_id", "channel_id").Find(&projected).Error)
@@ -488,6 +556,10 @@ func asr8MatrixUseLogDB(t *testing.T) {
 }
 
 func asr8MatrixUseDB(t *testing.T, dialect common.DatabaseType, dsnEnv, name string) {
+	t.Helper()
+	if dialect == common.DatabaseTypeSQLite {
+		t.Setenv("ASR8_MATRIX_SQLITE_PATH", filepath.Join(t.TempDir(), name+".sqlite"))
+	}
 	asr8MatrixConnect(t, dialect, dsnEnv, name, "")
 }
 
@@ -497,10 +569,24 @@ func asr8MatrixConnect(t *testing.T, dialect common.DatabaseType, dsnEnv, name, 
 	var identify, objects string
 	switch dialect {
 	case common.DatabaseTypeSQLite:
-		driver = sqliteDialector{sqlite.Dialector{DSN: ":memory:"}}
-		identify = "SELECT 'memory', sqlite_version()"
+		path := os.Getenv("ASR8_MATRIX_SQLITE_PATH")
+		require.True(t, filepath.IsAbs(path) && filepath.Base(path) == name+".sqlite")
+		options := url.Values{
+			"mode": {"rwc"}, "_pragma": {"busy_timeout(5000)"}, "_txlock": {"immediate"},
+		}
+		if workerMarker != "" {
+			options.Set("mode", "rw") // 子进程只接入已核空且有本次标记的临时库。
+			info, err := os.Lstat(path)
+			require.NoError(t, err)
+			require.True(t, info.Mode().IsRegular())
+		} else {
+			options.Add("_pragma", "journal_mode(WAL)")
+		}
+		// 两个进程各持一条连接。SQLite 在 BEGIN 就排队，避免读后升级写锁造成 BUSY。
+		dsn := url.URL{Scheme: "file", Path: path, RawQuery: options.Encode()}
+		driver = sqliteDialector{sqlite.Dialector{DSN: dsn.String()}}
+		identify = "SELECT '" + name + "', sqlite_version()"
 		objects = asr8MatrixSQLiteObjects
-		name = "memory"
 	case common.DatabaseTypeMySQL:
 		dsn := os.Getenv(dsnEnv)
 		require.NotEmpty(t, dsn, "设置 %s 指向空的 %s 数据库", dsnEnv, name)
@@ -561,9 +647,15 @@ func asr8MatrixConnect(t *testing.T, dialect common.DatabaseType, dsnEnv, name, 
 		var actual, version string
 		require.NoError(t, db.Raw(identify).Row().Scan(&actual, &version))
 		require.Equal(t, "asr8qa", actual)
-		var n int64
-		require.NoError(t, db.Model(&ASRGroup{}).Where("group_request_id=? AND owner_id=? AND state=?", workerMarker, 8010, "pending").Count(&n).Error)
-		require.EqualValues(t, 1, n)
+		var marker ASRGroup
+		require.NoError(t, db.Where("group_request_id=? AND owner_id=? AND state=? AND product_code=?",
+			workerMarker, os.Getenv("ASR8_MATRIX_WORKER_OWNER"), "pending", "lcqa").Take(&marker).Error)
+		require.Equal(t, workerMarker, marker.GroupRequestID)
+		require.True(t, marker.OwnerID >= 8000 && marker.OwnerID < 9000)
+		require.Equal(t, marker.OwnerID+10000, marker.TokenID)
+		direct, err := directQuotaForAccount(db, marker.OwnerID, marker.TokenID)
+		require.NoError(t, err)
+		require.True(t, direct)
 	}
 	if dialect == common.DatabaseTypePostgreSQL {
 		var schema string
@@ -621,38 +713,137 @@ func asr8MatrixCheckDB(ctx context.Context, db *gorm.DB, name, identify, objects
 	return version, nil
 }
 
+// 仅在已经核实为空的隔离库中构造同名错误索引。每次都先确认拒绝，
+// 再移除测试索引，让主库自动迁移重新建立准确的唯一约束。
+func testASR8IdentityIndexes(t *testing.T) {
+	const name = "idx_wischoicer_identities_user_id"
+	for _, definition := range []string{
+		"CREATE INDEX idx_wischoicer_identities_user_id ON wischoicer_identities(user_id)",
+		"CREATE UNIQUE INDEX idx_wischoicer_identities_user_id ON wischoicer_identities(user_id,token_id)",
+		"CREATE UNIQUE INDEX idx_wischoicer_identities_user_id ON wischoicer_identities(token_id)",
+	} {
+		require.NoError(t, DB.Migrator().DropIndex(&WischoicerIdentity{}, name))
+		require.NoError(t, DB.Exec(definition).Error)
+		require.ErrorContains(t, DB.AutoMigrate(&WischoicerIdentity{}), "unexpected managed identity index definition")
+		require.True(t, DB.Migrator().HasIndex(&WischoicerIdentity{}, name))
+		require.NoError(t, DB.Migrator().DropIndex(&WischoicerIdentity{}, name))
+		require.NoError(t, DB.AutoMigrate(&WischoicerIdentity{}))
+		require.True(t, DB.Migrator().HasIndex(&WischoicerIdentity{}, name))
+		require.NoError(t, DB.AutoMigrate(&WischoicerIdentity{}))
+	}
+}
+
 func asr8MatrixMigrate(t *testing.T) {
 	t.Helper()
-	require.NoError(t, DB.AutoMigrate(&ASRGroup{}, &ASRStream{}, &ASRSegment{}))
-	for _, table := range []string{"realtime_asr_groups", "realtime_asr_streams", "realtime_asr_segments"} {
+	require.NoError(t, migrateWischoicerIdentityCompat(DB))
+	require.NoError(t, DB.AutoMigrate(&DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{}, &ASRStream{}, &ASRSegment{}, &WischoicerIdentity{}))
+	require.True(t, DB.Migrator().HasColumn(&WischoicerIdentity{}, "QuotaWriteMode"))
+	for _, table := range []string{"direct_quota_accounts", "direct_operations", "realtime_asr_groups", "realtime_asr_streams", "realtime_asr_segments"} {
 		require.True(t, DB.Migrator().HasTable(table), "缺少 %s", table)
+	}
+	for _, index := range []string{"uq_direct_op", "uq_direct_request", "idx_direct_due", "idx_direct_period", "idx_direct_log"} {
+		require.True(t, DB.Migrator().HasIndex(&DirectOperation{}, index), "缺少 %s", index)
 	}
 }
 
 func asr8MatrixMigrateDependencies(t *testing.T) {
 	t.Helper()
-	require.NoError(t, DB.AutoMigrate(
-		&User{}, &Token{}, &WischoicerIdentity{}, &Channel{}, &SubscriptionPlan{},
+	asr8MatrixMigrateSharedTables(t, &WischoicerIdentity{})
+}
+
+func asr8MatrixMigrateSharedTables(t *testing.T, mapping any) {
+	t.Helper()
+	require.NoError(t, DB.AutoMigrate(asr8MatrixSharedModels(mapping)...))
+}
+
+func asr8MatrixSharedModels(mapping any) []any {
+	return []any{
+		&User{}, &Token{}, mapping, &Channel{}, &SubscriptionPlan{}, &TokenQuotaHold{},
 		&UserSubscription{}, &WischoicerRechargeCredit{}, &Log{}, &QuotaData{},
-	))
+	}
+}
+
+// 共享库在新增 quota_write_mode 之前的映射结构。
+type asr8MatrixPriorIdentity struct {
+	CloudID   string `gorm:"type:varchar(64);primaryKey"`
+	UserID    int    `gorm:"not null;uniqueIndex"`
+	TokenID   int    `gorm:"not null;uniqueIndex"`
+	UserGroup string `gorm:"type:varchar(64)"`
+	CreatedAt int64
+	RevokedAt int64 `gorm:"not null;default:0"`
+}
+
+func (asr8MatrixPriorIdentity) TableName() string { return "wischoicer_identities" }
+
+func asr8MatrixSchema(t *testing.T) map[string][]string {
+	t.Helper()
+	tables, err := DB.Migrator().GetTables()
+	require.NoError(t, err)
+	schema := make(map[string][]string, len(tables))
+	for _, table := range tables {
+		columns, err := DB.Migrator().ColumnTypes(table)
+		require.NoError(t, err)
+		for _, column := range columns {
+			schema[table] = append(schema[table], column.Name())
+		}
+		slices.Sort(schema[table])
+	}
+	return schema
 }
 
 func asr8MatrixAccount(t *testing.T, fixture, wallet, limit int) ASRConfig {
 	t.Helper()
+	return asr8MatrixManagedAccount(t, fixture, wallet, limit, QuotaWriteDirect)
+}
+
+func asr8MatrixManagedAccount(t *testing.T, fixture, wallet, limit int, mode string) ASRConfig {
+	t.Helper()
 	id := 8000 + fixture
 	label := fmt.Sprintf("asr8qa-%d", id)
-	user := User{Id: id, Username: label, AffCode: label, Group: "asr", Quota: wallet, Status: common.UserStatusEnabled}
+	user := User{Id: id, Username: label, AffCode: label, Group: "asr", Quota: wallet, Status: common.UserStatusEnabled, Role: common.RoleCommonUser, AuthVersion: 1}
 	token := Token{
-		Id: id + 10000, UserId: id, Key: label, Name: label, Group: "asr",
+		Id: id + 10000, UserId: id, Key: label, Name: label, Hidden: true,
 		Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: limit,
 	}
 	channel := Channel{Id: id + 20000, Name: label, Group: "asr", Models: asr8MatrixModel, Status: common.ChannelStatusEnabled}
+	// 对照组使用共享服务的企业映射，展示分组与直接户完全相同。
+	subject := fmt.Sprintf("%016x", 0x0123456789abcdef+int64(fixture))
 	identity := WischoicerIdentity{
-		CloudID: fmt.Sprintf("p:lcqa:%016x", 0x0123456789abcdef+int64(fixture)),
-		UserID:  user.Id, TokenID: token.Id, UserGroup: "asr",
+		CloudID: "e:" + subject, QuotaWriteMode: mode,
+		UserID: user.Id, TokenID: token.Id, UserGroup: "asr",
 	}
-	for _, row := range []any{&user, &token, &channel, &identity} {
-		require.NoError(t, DB.Create(row).Error)
+	if mode == QuotaWriteDirect {
+		identity.CloudID = "p:lcqa:" + subject
+	}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		for _, row := range []any{&user, &token, &channel} {
+			if err := tx.Create(row).Error; err != nil {
+				return err
+			}
+		}
+		if mode == "" {
+			return tx.Create(&asr8MatrixPriorIdentity{
+				CloudID: identity.CloudID, UserID: user.Id, TokenID: token.Id, UserGroup: user.Group,
+			}).Error
+		}
+		if err := tx.Create(&identity).Error; err != nil {
+			return err
+		}
+		if mode == QuotaWriteDirect {
+			return tx.Create(&DirectQuotaAccount{UserID: user.Id}).Error
+		}
+		return nil
+	}))
+	if mode != "" {
+		var saved WischoicerIdentity
+		require.NoError(t, DB.Take(&saved, "user_id = ?", user.Id).Error)
+		require.Equal(t, mode, saved.QuotaWriteMode)
+		require.Equal(t, mode == QuotaWriteDirect, saved.UsesDirectQuota())
+		_, _, err := saved.Resolve(DB)
+		require.NoError(t, err)
+		direct, err := directQuotaForAccount(DB, user.Id, token.Id)
+		require.NoError(t, err)
+		require.Equal(t, mode == QuotaWriteDirect, direct)
 	}
 	return ASRConfig{
 		OwnerID: user.Id, TokenID: token.Id, ChannelID: channel.Id, GroupRequestID: common.NewRequestId(),
@@ -747,6 +938,11 @@ func asr8MatrixIndexSnapshot(t *testing.T, models ...any) []asr8MatrixIndex {
 
 func asr8MatrixUseRedis(t *testing.T) {
 	t.Helper()
+	asr8MatrixConnectRedis(t, "")
+}
+
+func asr8MatrixConnectRedis(t *testing.T, marker string) {
+	t.Helper()
 	addr := os.Getenv("ASR8_MATRIX_REDIS_ADDR")
 	external := addr != ""
 	if external {
@@ -760,7 +956,11 @@ func asr8MatrixUseRedis(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, client.Close()) })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if external {
+	if marker != "" {
+		value, err := client.Get(ctx, "asr8qa:worker:"+marker).Result()
+		require.NoError(t, err)
+		require.Equal(t, marker, value, "子进程只能接入父进程已验证的专用 Redis")
+	} else if external {
 		info, err := client.Info(ctx, "keyspace").Result()
 		require.NoError(t, err)
 		require.Equal(t, "# Keyspace", strings.TrimSpace(info), "Redis 必须是专用空实例")
@@ -773,10 +973,16 @@ func asr8MatrixUseRedis(t *testing.T) {
 			}
 		}
 	}
-	oldRedis, oldClient := common.RedisEnabled, common.RDB
+	// 测试进程默认各自随机生成缓存签名材料。仅为合成数据指定同一个测试值。
+	oldRedis, oldClient, oldKey := common.RedisEnabled, common.RDB, common.CryptoSecret
+	oldFrequency := common.SyncFrequency
+	common.SyncFrequency = 60
+	common.CryptoSecret = "asr8qa-shared-synthetic-cache"
 	common.RedisEnabled, common.RDB = true, client
 	t.Cleanup(func() {
 		common.RedisEnabled, common.RDB = oldRedis, oldClient
+		common.SyncFrequency = oldFrequency
+		common.CryptoSecret = oldKey
 	})
 }
 
@@ -793,6 +999,8 @@ func asr8MatrixPrimeCache(t *testing.T, cfg ASRConfig, staleDelta int) {
 	require.NoError(t, err)
 	token, err := cacheGetTokenByKey(rows.token.Key)
 	require.NoError(t, err)
+	require.True(t, token.Hidden, "托管令牌从缓存读回时必须保留隐藏标记")
+	require.Empty(t, token.Group)
 	assert.Equal(t, rows.user.Quota, user.Quota)
 	assert.Equal(t, rows.token.RemainQuota, token.RemainQuota)
 }
@@ -875,83 +1083,6 @@ func asr8MatrixRaceTransactions(t *testing.T, left, right func(context.Context) 
 		}
 	}
 	return results[0], results[1]
-}
-
-// 子进程复用矩阵的测试账号和私有数据库，不运行网关，不连接真实服务。
-// 崩溃点位于第二组样本已发、但还没向主库报告的位置。
-func TestASR8MatrixWorker(t *testing.T) {
-	marker := os.Getenv("ASR8_MATRIX_WORKER")
-	if marker == "" {
-		t.Skip("由矩阵父进程创建")
-	}
-	dialect := common.DatabaseType(os.Getenv("ASR8_MATRIX_DATABASE"))
-	require.True(t, dialect == common.DatabaseTypeMySQL || dialect == common.DatabaseTypePostgreSQL)
-	asr8MatrixConnect(t, dialect, "ASR8_MATRIX_DSN", "asr8qa", marker)
-	ctx := t.Context()
-	var g ASRGroup
-	require.NoError(t, DB.Where("group_request_id=?", marker).Take(&g).Error)
-	cfg := ASRConfig{OwnerID: g.OwnerID, TokenID: g.TokenID, ChannelID: g.OwnerID + 20000, ProductCode: g.ProductCode, Group: "asr", Model: asr8MatrixModel, PriceVersion: "asr8qa", Quote: asrTestQuote(110), QuotaPerSecond: 110, UnitSamples: asr8MatrixUnitSamples, GroupRequestID: marker}
-	st := &ASRStore{cfg: cfg, fence: g.Fence}
-	_, err := st.Open(ctx, asr8MatrixIntent("worker"))
-	require.NoError(t, err)
-	_, err = asrActivateFixture(ctx, st)
-	require.NoError(t, err)
-	require.NoError(t, st.Checkpoint(ctx, map[string]int64{"host": 16000, "guest": 16000}))
-	// 保持进程存活，供另一个实例核对旧许可和未决预占。
-	fmt.Println("asr8-checkpoint-ready")
-	time.Sleep(20 * time.Second)
-	require.FailNow(t, "worker was not terminated")
-}
-
-func asr8TestWorkers(t *testing.T, dialect common.DatabaseType) {
-	cfg := asr8MatrixAccount(t, 10, 1100, 1100)
-	ctx := t.Context()
-	st := NewASRStore(cfg)
-	require.NoError(t, st.Begin(ctx))
-	binary, err := os.Executable()
-	require.NoError(t, err)
-	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestASR8MatrixWorker$", "-test.timeout=30s")
-	cmd.Env = []string{"ASR8_MATRIX_DATABASE=" + string(dialect), "ASR8_MATRIX_DSN=" + os.Getenv("ASR8_MATRIX_DSN"), "ASR8_MATRIX_WORKER=" + cfg.GroupRequestID}
-	require.NoError(t, cmd.Start())
-	defer func() {
-		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}()
-	require.Eventually(t, func() bool {
-		rec, e := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
-		return e == nil && len(rec.Streams) == 2 && rec.Streams[0].Charged == 110 && rec.Streams[1].Charged == 110
-	}, 10*time.Second, 20*time.Millisecond)
-	other := cfg
-	other.GroupRequestID = common.NewRequestId()
-	second := NewASRStore(other)
-	require.NoError(t, second.Begin(ctx))
-	_, err = second.Open(ctx, asr8MatrixIntent("other"))
-	require.ErrorIs(t, err, ErrASRConflict)
-	asr8MatrixAssertRemaining(t, cfg, 0, 0)
-	require.NoError(t, cmd.Process.Kill())
-	require.Error(t, cmd.Wait())
-	// 提前检查不能占用其它进程的租期，测试只推进这一行的到期时间。
-	require.NoError(t, ReapASR(ctx, 50))
-	asr8MatrixAssertRemaining(t, cfg, 0, 0)
-	require.NoError(t, DB.Model(&ASRGroup{}).Where("group_request_id=?", cfg.GroupRequestID).Update("lease_until", 1).Error)
-	require.NoError(t, ReapASR(ctx, 50))
-	require.NoError(t, ReapASR(ctx, 50))
-	asr8MatrixAssertRemaining(t, cfg, 880, 880)
-	rec, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
-	require.NoError(t, err)
-	require.True(t, rec.Final)
-	_, err = second.Open(ctx, asr8MatrixIntent("other"))
-	require.NoError(t, err)
-	_, err = asrActivateFixture(ctx, second)
-	require.NoError(t, err)
-	require.NoError(t, second.Seal(ctx, nil, "STOPPED"))
-	require.NoError(t, second.Close(ctx, nil, "STOPPED"))
-	asr8MatrixAssertRemaining(t, cfg, 880, 880)
-	t.Log("separate worker terminated after 16000 confirmed samples per lane, charged=220 released=880")
-	asr8MatrixTimedWrites(t)
-	asr8MatrixMixed(t)
 }
 
 func asr8MatrixTimedWrites(t *testing.T) {
