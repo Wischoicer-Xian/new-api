@@ -846,3 +846,121 @@ func TestLaneStopsOnDisableCloseOrReadDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestDurationUsageRequiresNonNegativeInteger(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		want      durationUsage
+	}{
+		{"显式零秒", `{"usage":{"duration":0}}`, durationUsage{valid: true}},
+		{"精确保留大整数", `{"usage":{"duration":9223372036854775807}}`, durationUsage{seconds: math.MaxInt64, valid: true}},
+		{"整数溢出", `{"usage":{"duration":9223372036854775808}}`, durationUsage{outOfRange: true}},
+		{"缺失用量", `{}`, durationUsage{}},
+		{"空用量", `{"usage":{}}`, durationUsage{}},
+		{"null", `{"usage":{"duration":null}}`, durationUsage{}},
+		{"负数", `{"usage":{"duration":-1}}`, durationUsage{}},
+		{"小数", `{"usage":{"duration":2.5}}`, durationUsage{}},
+		{"小数表示的整秒", `{"usage":{"duration":2.0}}`, durationUsage{}},
+		{"字符串", `{"usage":{"duration":"2"}}`, durationUsage{}},
+		{"重复用量字段", `{"usage":{"duration":1},"usage":{"duration":2}}`, durationUsage{}},
+		{"重复秒数字段", `{"usage":{"duration":1,"duration":2}}`, durationUsage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, readDurationUsage([]byte(tc.raw)))
+		})
+	}
+}
+
+func TestLaneCumulativeMeter(t *testing.T) {
+	final := func(item string, seconds int) frame {
+		return frame{"type": finalText, "item_id": item, "transcript": "模拟", "usage": frame{"duration": seconds}}
+	}
+	for _, tc := range []struct {
+		name       string
+		events     []frame
+		end        frame
+		disconnect bool
+		seconds    int64
+		complete   bool
+		outOfRange bool
+	}{
+		{name: "八秒内早说", events: []frame{final("a", 2)}, seconds: 2, complete: true},
+		{name: "八秒末尾才说", events: []frame{final("a", 8)}, seconds: 8, complete: true},
+		{name: "两段只取最后累计", events: []frame{final("a", 2), final("b", 5)}, seconds: 5, complete: true},
+		{name: "三段累计且旧定稿重放", events: []frame{final("a", 1), final("b", 2), final("c", 3), final("a", 1)}, seconds: 3, complete: true},
+		{name: "同一秒可有多条定稿", events: []frame{final("a", 1), final("b", 1)}, seconds: 1, complete: true},
+		{name: "定稿明确返回零秒", events: []frame{final("a", 0)}, complete: true},
+		{name: "重放秒数冲突", events: []frame{final("a", 2), final("b", 5), final("a", 3)}, seconds: 5},
+		{name: "新定稿累计倒退", events: []frame{final("a", 5), final("b", 2)}, seconds: 5},
+		{name: "纯静音"},
+		{name: "任一定稿缺用量", events: []frame{
+			{"type": finalText, "item_id": "a", "transcript": "模拟"}, final("b", 5),
+		}, seconds: 5},
+		{name: "定稿用量超出整数范围", events: []frame{
+			{"type": finalText, "item_id": "a", "transcript": "模拟", "usage": common.RawMessage(`{"duration":9223372036854775808}`)},
+		}, outOfRange: true},
+		{name: "已有最后一段语音但无定稿", events: []frame{
+			final("a", 2), {"type": speechStarted, "item_id": "b", "audio_start_ms": 7000},
+		}, seconds: 2},
+		{name: "已提交的音频未定稿", events: []frame{
+			final("a", 2), {"type": audioCommitted, "item_id": "b"},
+		}, seconds: 2},
+		{name: "已创建的音频条目未定稿", events: []frame{
+			final("a", 2), {"type": "conversation.item.created", "item": frame{"id": "b", "content": []frame{{"type": "input_audio"}}}},
+		}, seconds: 2},
+		{name: "只有尾段临时转写", events: []frame{
+			final("a", 2), {"type": partialText, "item_id": "b", "text": "模拟"},
+		}, seconds: 2},
+		{name: "有用量但会话未确认结束", events: []frame{final("a", 2)}, disconnect: true, seconds: 2},
+		{name: "结束确认的会话不一致", events: []frame{final("a", 2)},
+			end: frame{"type": finished, "session": frame{"id": "other_mock"}}, seconds: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newMockProvider(t, func(ws *websocket.Conn, _ *http.Request) {
+				if !confirmMockSession(t, ws) || readProviderCommand(t, ws, finish) == nil {
+					return
+				}
+				for _, event := range tc.events {
+					if !sendMockEvent(t, ws, event) {
+						return
+					}
+				}
+				if tc.disconnect {
+					assert.NoError(t, ws.WriteControl(websocket.CloseMessage,
+						websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second)))
+					return
+				}
+				end := tc.end
+				if end == nil {
+					end = frame{"type": finished}
+				}
+				if sendMockEvent(t, ws, end) {
+					expectProviderPeerClosed(t, ws)
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), mockTimeout)
+			defer cancel()
+			lane, err := Dial(ctx, cfg, "host", mockRequest)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, lane.Close()) })
+			require.NoError(t, lane.Finish(ctx))
+			for _, event := range tc.events {
+				if event["type"] == finalText || event["type"] == partialText {
+					_, err := lane.Receive(ctx)
+					require.NoError(t, err)
+				}
+			}
+			_, err = lane.Receive(ctx)
+			if tc.disconnect {
+				require.EqualError(t, err, upstreamUnavailable)
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
+			metered, ok := lane.(asrlive.MeteredLane)
+			require.True(t, ok)
+			assert.Equal(t, asrlive.Meter{
+				RequestID: mockRequest, Seconds: tc.seconds, Complete: tc.complete, OutOfRange: tc.outOfRange,
+			}, metered.Meter())
+		})
+	}
+}

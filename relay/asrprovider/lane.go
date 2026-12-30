@@ -31,14 +31,15 @@ const (
 )
 
 const (
-	appendAudio   = "input_audio_buffer.append"
-	finish        = "session.finish"
-	finished      = "session.finished"
-	speechStarted = "input_audio_buffer.speech_started"
-	speechStopped = "input_audio_buffer.speech_stopped"
-	partialText   = "conversation.item.input_audio_transcription.text"
-	finalText     = "conversation.item.input_audio_transcription.completed"
-	failedText    = "conversation.item.input_audio_transcription.failed"
+	appendAudio    = "input_audio_buffer.append"
+	finish         = "session.finish"
+	finished       = "session.finished"
+	speechStarted  = "input_audio_buffer.speech_started"
+	speechStopped  = "input_audio_buffer.speech_stopped"
+	audioCommitted = "input_audio_buffer.committed"
+	partialText    = "conversation.item.input_audio_transcription.text"
+	finalText      = "conversation.item.input_audio_transcription.completed"
+	failedText     = "conversation.item.input_audio_transcription.failed"
 )
 
 type vad struct {
@@ -84,15 +85,17 @@ type upstreamError struct {
 }
 
 type serverEvent struct {
-	Type         string         `json:"type"`
-	Session      *sessionState  `json:"session"`
-	ItemID       string         `json:"item_id"`
-	AudioStartMS *int64         `json:"audio_start_ms"`
-	AudioEndMS   *int64         `json:"audio_end_ms"`
-	Error        *upstreamError `json:"error"`
-	Text         *string        `json:"text"`
-	Stash        *string        `json:"stash"`
-	Transcript   *string        `json:"transcript"`
+	Type         string            `json:"type"`
+	Session      *sessionState     `json:"session"`
+	ItemID       string            `json:"item_id"`
+	AudioStartMS *int64            `json:"audio_start_ms"`
+	AudioEndMS   *int64            `json:"audio_end_ms"`
+	Error        *upstreamError    `json:"error"`
+	Text         *string           `json:"text"`
+	Stash        *string           `json:"stash"`
+	Transcript   *string           `json:"transcript"`
+	Item         common.RawMessage `json:"item"`
+	usage        durationUsage
 }
 
 // speechBound 是单个 item 的语音区间，单位为该路样本，末点不含。
@@ -102,16 +105,20 @@ type speechBound struct {
 }
 
 type lane struct {
+	requestID     string
+	sessionID     string
 	ws            *websocket.Conn
 	reader        chan struct{}
 	writer        chan struct{}
 	seq           uint64 // 准备阶段或持有 writer 时修改。
 	stopping      atomic.Bool
 	finishStarted atomic.Bool
+	finishWritten bool // 持有 writer 时写入，所有 Lane 操作结束后读取。
 
 	// 以下两项只由持有 reader 的协程修改，按插入顺序淘汰最旧 item。
 	speechBounds     map[string]speechBound
 	speechBoundOrder []string
+	usage            cumulativeUsage // 持有 reader 时写入，所有 Lane 操作结束后读取。
 
 	mu          sync.Mutex
 	transport   net.Conn
@@ -122,6 +129,7 @@ type lane struct {
 }
 
 var _ asrlive.Lane = (*lane)(nil)
+var _ asrlive.MeteredLane = (*lane)(nil)
 
 func (l *lane) Send(ctx context.Context, pcm []byte) error {
 	if len(pcm) == 0 || len(pcm)%2 != 0 || len(pcm) > maxPCMBytes {
@@ -156,6 +164,7 @@ func (l *lane) Receive(ctx context.Context) (asrlive.Transcript, error) {
 			if !validOpaqueID(event.ItemID) || (event.Text == nil && event.Stash == nil) {
 				return asrlive.Transcript{}, l.shutdown(errUpstreamProtocol)
 			}
+			l.usage.observe(event.ItemID)
 			var text string
 			if event.Text != nil {
 				text = *event.Text
@@ -169,11 +178,15 @@ func (l *lane) Receive(ctx context.Context) (asrlive.Transcript, error) {
 			if !validOpaqueID(event.ItemID) || event.Transcript == nil {
 				return asrlive.Transcript{}, l.shutdown(errUpstreamProtocol)
 			}
+			l.usage.final(event.ItemID, event.usage)
 			bound := l.speechBounds[event.ItemID]
 			return asrlive.Transcript{ItemID: event.ItemID, Text: *event.Transcript, Final: true, StartSample: bound.start, EndSample: bound.end}, nil
 		case finished:
 			if !l.finishStarted.Load() {
 				return asrlive.Transcript{}, l.shutdown(errUpstreamProtocol)
+			}
+			if event.Error != nil || event.Session != nil && event.Session.ID != "" && event.Session.ID != l.sessionID {
+				l.usage.invalid = true
 			}
 			_ = l.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(100*time.Millisecond))
 			return asrlive.Transcript{}, l.shutdown(io.EOF)
@@ -183,6 +196,13 @@ func (l *lane) Receive(ctx context.Context) (asrlive.Transcript, error) {
 			if !l.cacheVAD(event) {
 				return asrlive.Transcript{}, l.shutdown(errUpstreamProtocol)
 			}
+			l.usage.observe(event.ItemID)
+		case audioCommitted:
+			l.usage.observe(event.ItemID)
+		case "conversation.item.created":
+			l.usage.observeCreatedItem(event.Item)
+		case "input_audio_buffer.cleared":
+			l.usage.invalid = true
 		}
 		// 其余非转写事件不改变已缓存的语音边界，音频追加没有逐包确认。
 	}
@@ -277,6 +297,7 @@ func (l *lane) Finish(ctx context.Context) error {
 	if err := l.write(ctx, clientEvent{Type: finish}); err != nil {
 		return l.shutdown(err)
 	}
+	l.finishWritten = true
 	l.mu.Lock()
 	if l.reason == nil {
 		l.finishTimer = time.AfterFunc(finishTimeout, func() { l.shutdown(errUpstreamUnavailable) })
@@ -350,6 +371,9 @@ func (l *lane) read(ctx context.Context) (serverEvent, error) {
 			return serverEvent{}, l.shutdown(errUpstreamProtocol)
 		}
 		return serverEvent{}, l.shutdown(upstreamErrorCode(code))
+	}
+	if event.Type == finalText {
+		event.usage = readDurationUsage(data)
 	}
 	return event, nil
 }

@@ -86,31 +86,21 @@ func (a *asrAccount) sources(tx *gorm.DB, now int64) ([]asrFunding, error) {
 	return funds, nil
 }
 
-// 单个物理流的金额转换集中在 common，累计进位不逐帧重置。
-func asrCost(n, rate, tail int64, hold bool) (int64, error) {
-	if n < 0 || rate <= 0 || rate >= common.MaxQuota/5 || tail < 0 || tail >= asrHz {
+// 每条上游连接独立从零计时。先算绝对秒位置，再取差值，不能逐帧或按资金段分别向上取整。
+func asrSeconds(samples int64) int64 {
+	if samples <= 0 {
+		return 0
+	}
+	return 1 + (samples-1)/asrHz
+}
+
+func asrIntervalCost(start, end, rate int64) (int64, error) {
+	if start < 0 || end < start || rate <= 0 || rate >= common.MaxQuota/5 {
 		return 0, ErrASRInvalid
 	}
-	if n == 0 {
-		return 0, nil
-	}
-	// 先用十进制计算，损坏的样本数也不能在额度检查前溢出。
-	value := decimal.NewFromInt(n).Mul(decimal.NewFromInt(rate)).Add(decimal.NewFromInt(tail)).Div(decimal.NewFromInt(asrHz))
-	if hold {
-		value = value.Ceil()
-	}
-	q, clamp := common.QuotaFromDecimalChecked(value)
-	if clamp != nil {
-		return 0, clamp
-	}
-	result := int64(q)
-	if tail >= asrHz/2 {
-		result--
-	}
-	if result < 0 {
-		return 0, ErrASRInvalid
-	}
-	return result, nil
+	n := asrSeconds(end) - asrSeconds(start)
+	q, err := common.QuotaFromDecimalStrict(decimal.NewFromInt(n).Mul(decimal.NewFromInt(rate)))
+	return int64(q), err
 }
 
 func (a *asrAccount) apply(tx *gorm.DB, amounts map[int]int64, periods map[int]int64, now int64) error {

@@ -240,15 +240,17 @@ func TestDirectDeletionProtectsASROnlyWhileFundsOutstanding(t *testing.T) {
 	_, err = AdminDeleteUserSubscription(other.Id)
 	require.NoError(t, err)
 
-	// 已付完的原订阅可删除。同组后续钱包尚有余额待退，账户本身仍须保留。
+	// 实发进度不能替代终值。原订阅仍可能收到退款，关单后才能删除。
 	_, err = st.Grant(ctx, g.GrantSeq, map[string]int64{"host": 16000, "guest": 16000})
 	require.NoError(t, err)
 	sent := map[string]int64{"host": 32000, "guest": 32000}
 	require.NoError(t, st.Checkpoint(ctx, sent))
 	_, err = AdminDeleteUserSubscription(sub.Id)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrDirectDeletionPending)
 	requireDirectAccountProtected(t, cfg.OwnerID)
 	require.NoError(t, st.Close(ctx, sent, "STOPPED"))
+	_, err = AdminDeleteUserSubscription(sub.Id)
+	require.NoError(t, err)
 	assert.Equal(t, 2200, getUserQuotaFromDB(t, cfg.OwnerID))
 	_, err = DeleteUserById(cfg.OwnerID)
 	require.NoError(t, err)
@@ -305,8 +307,8 @@ func TestDirectDeletionASRSealWaitsForCloseAndPublication(t *testing.T) {
 	require.False(t, before.Final)
 	require.Len(t, before.Streams, 2)
 	for _, line := range before.Streams {
-		assert.Zero(t, line.Pending)
-		assert.EqualValues(t, 11, line.Charged)
+		assert.EqualValues(t, 550, line.Pending)
+		assert.Zero(t, line.Charged+line.Released)
 	}
 	requireHardDeleteDeferred(t, cfg.OwnerID)
 	// 禁用不影响已封口的组完成关单。
@@ -315,12 +317,19 @@ func TestDirectDeletionASRSealWaitsForCloseAndPublication(t *testing.T) {
 	after, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
 	require.NoError(t, err)
 	require.True(t, after.Final)
-	assert.Equal(t, before.Streams, after.Streams)
+	require.Len(t, after.Streams, len(before.Streams))
+	for i, line := range after.Streams {
+		assert.Equal(t, before.Streams[i].RequestID, line.RequestID)
+		assert.Equal(t, before.Streams[i].ConfirmedSamples, line.ConfirmedSamples)
+		assert.Zero(t, line.Pending)
+		assert.EqualValues(t, 110, line.Charged)
+		assert.EqualValues(t, 440, line.Released)
+	}
 	requireHardDeleteDeferred(t, cfg.OwnerID)
 	require.NoError(t, ProjectASRLogs(ctx, 1))
 	requireHardDeleteDeferred(t, cfg.OwnerID)
 	require.NoError(t, ProjectASRLogs(ctx, 10))
-	assert.Equal(t, 1078, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 880, getUserQuotaFromDB(t, cfg.OwnerID))
 	for _, line := range after.Streams {
 		logs, err := GetBillingLogsByRequestID(line.RequestID)
 		require.NoError(t, err)

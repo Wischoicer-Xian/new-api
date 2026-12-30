@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -67,6 +68,33 @@ func validASRFields(value any) bool {
 	return true
 }
 
+// 按 HTTP 响应的 JSON 类型校验，防止零秒和 false 被省略后由 Go 零值掩盖。
+func validASRBilling(stream map[string]any, final bool) bool {
+	seconds, secondsOK := stream["billedSeconds"].(float64)
+	rate, rateOK := stream["quotaPerSecond"].(float64)
+	review, reviewOK := stream["needsReview"].(bool)
+	if !secondsOK || seconds < 0 || seconds >= 1<<63 || math.Trunc(seconds) != seconds ||
+		!rateOK || rate <= 0 || rate >= 1<<63 || math.Trunc(rate) != rate || !reviewOK {
+		return false
+	}
+	basis, exists := stream["billingBasis"]
+	if !exists || basis == "" {
+		return !final
+	}
+	switch basis {
+	case "provider_duration":
+		return seconds > 0 && !review
+	case "sent_upper_bound":
+		return seconds > 0 && review && stream["pending"] == float64(0)
+	case "zero_frames":
+		return seconds == 0
+	case "review_hold":
+		pending, _ := stream["pending"].(float64)
+		return !final && review && pending > 0
+	}
+	return false
+}
+
 func validASRHTTP(status int, body map[string]any) bool {
 	if !validASRFields(body) {
 		return false
@@ -77,9 +105,19 @@ func validASRHTTP(status int, body map[string]any) bool {
 				return false
 			}
 		}
-		_, id := body["requestId"].(string)
-		_, streams := body["streams"].([]any)
-		return id && streams
+		id, _ := body["requestId"].(string)
+		final, ok := body["final"].(bool)
+		streams, hasStreams := body["streams"].([]any)
+		if id == "" || !ok || !hasStreams {
+			return false
+		}
+		for _, item := range streams {
+			stream, ok := item.(map[string]any)
+			if !ok || !validASRBilling(stream, final) {
+				return false
+			}
+		}
+		return true
 	}
 	code, _ := body["code"].(string)
 	msg, _ := body["message"].(string)
@@ -110,20 +148,28 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"GET /internal/realtime-asr/sessions", "GET /internal/realtime-asr/receipts/:requestId"}, names)
 	id := common.NewRequestId()
-	group := model.ASRGroup{GroupRequestID: id, OwnerID: gateway.Policy.OwnerID, TokenID: gateway.Policy.TokenID, ProductCode: "lcqa", RunID: "run", OperationID: "op", State: "closed", Revision: 2}
+	group := model.ASRGroup{GroupRequestID: id, OwnerID: gateway.Policy.OwnerID, TokenID: gateway.Policy.TokenID, ProductCode: gateway.Policy.ProductCode, RunID: "run", OperationID: "op", State: "closed", Revision: 2}
 	require.NoError(t, model.DB.Create(&group).Error)
-	line := model.ASRStream{GroupID: group.ID, Source: "host", RequestID: "asr-" + id, State: "closed", ClosedAt: 1000}
+	line := model.ASRStream{
+		GroupID: group.ID, Source: "host", RequestID: "asr-" + id, State: "closed", ClosedAt: 1000,
+		AuthorizedEnd: 80000, Reserved: 550, Released: 550, BillingBasis: "zero_frames", QuotaPerSecond: gateway.QuotaPerSecond,
+	}
 	require.NoError(t, model.DB.Create(&line).Error)
-	require.NoError(t, model.DB.Create(&model.ASRSegment{StreamID: line.ID, SegmentSeq: 1, FundingType: "wallet"}).Error)
+	require.NoError(t, model.DB.Create(&model.ASRSegment{
+		StreamID: line.ID, SegmentSeq: 1, FundingType: "wallet", State: "closed", SettledAt: line.ClosedAt,
+		AuthorizedEnd: line.AuthorizedEnd, Reserved: line.Reserved, Released: line.Released,
+	}).Error)
 	for _, tc := range []struct {
 		path   string
 		status int
 		code   string
 	}{
 		{"receipts/" + id, 200, ""},
+		{"receipts/" + line.RequestID, 200, ""},
 		{"receipts/" + id + "?cursor=1&revision=2", 200, ""},
 		{"receipts/" + id + "?cursor=1&revision=3", 409, "CONFLICT"},
 		{"receipts/" + id + "?bad_key=1", 400, "INVALID_ARGUMENT"},
+		{"receipts/" + id + "?cursor=1&revision=2&billedSeconds=0", 400, "INVALID_ARGUMENT"},
 		{"receipts/missing", 404, "NOT_FOUND"},
 		// 带凭证但未升级。建流前应直接返回带状态码的 JSON。
 		{"sessions?model=" + qaASRModel, 400, "INVALID_ARGUMENT"},
@@ -139,14 +185,24 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 		require.Equal(t, tc.status, rec.Code, tc.path)
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 		var body map[string]any
 		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
-		assert.True(t, validASRHTTP(rec.Code, body), tc.path)
+		require.True(t, validASRHTTP(rec.Code, body), tc.path)
 		if tc.code != "" {
 			assert.Equal(t, tc.code, body["code"])
 		} else {
-			assert.Equal(t, id, body["requestId"])
-			assert.NotEmpty(t, body["streams"])
+			assert.Equal(t, strings.TrimPrefix(req.URL.Path, "/internal/realtime-asr/receipts/"), body["requestId"])
+			assert.Equal(t, id, body["groupRequestId"])
+			assert.Equal(t, true, body["final"])
+			streams := body["streams"].([]any)
+			require.Len(t, streams, 1)
+			stream := streams[0].(map[string]any)
+			assert.Equal(t, line.RequestID, stream["requestId"])
+			assert.Equal(t, "zero_frames", stream["billingBasis"])
+			assert.Equal(t, float64(0), stream["billedSeconds"])
+			assert.Equal(t, float64(110), stream["quotaPerSecond"])
+			assert.Equal(t, false, stream["needsReview"])
 			if !strings.Contains(tc.path, "?") {
 				assert.NotEmpty(t, body["segments"])
 			}
@@ -177,6 +233,9 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 		rec := httptest.NewRecorder()
 		readOnly.ServeHTTP(rec, req)
 		assert.Equal(t, tc.status, rec.Code)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+		assert.True(t, validASRHTTP(rec.Code, body), tc.path)
 	}
 }
 
@@ -191,10 +250,51 @@ func TestWACRealtimeASRRejectsInvalidContractSamples(t *testing.T) {
 			assert.False(t, asrFieldName.MatchString(name))
 		}
 	}
-	for _, key := range []string{"success", "data", "message", "code"} {
-		assert.False(t, validASRHTTP(200, map[string]any{"requestId": "1", "streams": []any{}, key: true}))
+	stream := map[string]any{
+		"billingBasis": "provider_duration", "billedSeconds": float64(1),
+		"quotaPerSecond": float64(110), "needsReview": false, "pending": float64(0),
 	}
-	assert.False(t, validASRHTTP(200, map[string]any{"requestId": "1", "streams": []any{map[string]any{"bad_key": 1}}}))
+	body := map[string]any{"requestId": "1", "final": true, "streams": []any{stream}}
+	require.True(t, validASRHTTP(200, body))
+	for _, key := range []string{"success", "data", "message", "code"} {
+		body[key] = true
+		assert.False(t, validASRHTTP(200, body), key)
+		delete(body, key)
+	}
+	stream["bad_key"] = 1
+	assert.False(t, validASRHTTP(200, body))
+	delete(stream, "bad_key")
+	for _, tc := range []struct {
+		key     string
+		invalid any
+	}{
+		{"billingBasis", "timestamp"},
+		{"billedSeconds", 0.5},
+		{"billedSeconds", float64(-1)},
+		{"quotaPerSecond", "110"},
+		{"needsReview", "false"},
+	} {
+		original := stream[tc.key]
+		delete(stream, tc.key)
+		assert.False(t, validASRHTTP(200, body), tc.key)
+		stream[tc.key] = tc.invalid
+		assert.False(t, validASRHTTP(200, body), tc.key)
+		stream[tc.key] = original
+	}
+	// 正常封口后的高报按实发上界结清。只有崩溃尾段无法确认时才有冻结差额。
+	stream["billingBasis"], stream["needsReview"], stream["billedSeconds"] = "sent_upper_bound", true, float64(2)
+	assert.True(t, validASRHTTP(200, body))
+	stream["pending"] = float64(110)
+	assert.False(t, validASRHTTP(200, body))
+	stream["billingBasis"] = "review_hold"
+	assert.False(t, validASRHTTP(200, body))
+	body["final"] = false
+	assert.True(t, validASRHTTP(200, body))
+	stream["pending"] = float64(0)
+	assert.False(t, validASRHTTP(200, body))
+	delete(stream, "billingBasis")
+	stream["billedSeconds"], stream["needsReview"] = float64(0), false
+	assert.True(t, validASRHTTP(200, body))
 	assert.False(t, validASRHTTP(404, map[string]any{"code": "not_found", "message": "missing"}))
 	assert.False(t, validASRHTTP(403, map[string]any{"code": "FORBIDDEN", "message": "denied", "debug": "internal"}))
 	assert.False(t, validASRHTTP(200, map[string]any{"code": "INVALID_ARGUMENT", "message": "invalid"}))

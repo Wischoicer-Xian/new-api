@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,11 +38,19 @@ const qaASRModel = "qwen3-asr-flash-realtime"
 type asrQA struct {
 	readyDelay   atomic.Int64
 	received     chan struct{}
+	tail         func(samples int, send func(map[string]any) error)
 	server       *httptest.Server
 	frames       atomic.Int64
 	services     atomic.Int64
 	owner, token int
 	hdr          http.Header
+}
+
+func asrFinal(item string, duration int) map[string]any {
+	return map[string]any{
+		"type": "conversation.item.input_audio_transcription.completed", "item_id": item,
+		"transcript": "虚构试读", "usage": map[string]any{"duration": duration},
+	}
 }
 
 func (a *asrQA) provider(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +74,7 @@ func (a *asrQA) provider(w http.ResponseWriter, r *http.Request) {
 	if send(map[string]any{"type": "session.created", "session": session}) != nil {
 		return
 	}
+	samples := 0
 	for {
 		_, b, e := ws.ReadMessage()
 		if e != nil {
@@ -87,14 +97,21 @@ func (a *asrQA) provider(w http.ResponseWriter, r *http.Request) {
 			if e != nil || len(pcm) == 0 {
 				return
 			}
+			samples += len(pcm) / 2
 			a.frames.Add(int64(len(pcm) / 2))
 			select {
 			case a.received <- struct{}{}:
 			default:
 			}
 		case "session.finish":
-			_ = send(map[string]any{"type": "conversation.item.input_audio_transcription.completed", "item_id": "qa-item", "transcript": "虚构试读"})
-			_ = send(map[string]any{"type": "session.finished"})
+			if a.tail != nil {
+				a.tail(samples, send)
+				return
+			}
+			if samples > 0 && send(asrFinal("qa-item", (samples+15999)/16000)) != nil {
+				return
+			}
+			_ = send(map[string]any{"type": "session.finished", "session": session})
 			return
 		default:
 			return
@@ -150,7 +167,14 @@ func asrMockService(t *testing.T, quota int) *asrQA {
 
 func asrMockServiceWithBatch(t *testing.T, quota int, batch bool) *asrQA {
 	t.Helper()
-	a := &asrQA{received: make(chan struct{}, 2)}
+	a := &asrQA{}
+	a.start(t, quota, batch)
+	return a
+}
+
+func (a *asrQA) start(t *testing.T, quota int, batch bool) {
+	t.Helper()
+	a.received = make(chan struct{}, 2)
 	target := httptest.NewTLSServer(http.HandlerFunc(a.provider))
 	t.Cleanup(target.Close)
 	ca := x509.NewCertPool()
@@ -163,9 +187,17 @@ func asrMockServiceWithBatch(t *testing.T, quota int, batch bool) *asrQA {
 	engine := gin.New()
 	engine.Use(middleware.RequestId())
 	registerASR(engine, g)
-	a.server = httptest.NewServer(engine)
-	t.Cleanup(a.server.Close)
-	return a
+	// WebSocket 升级后由处理器持有连接，等它退出再恢复全局测试库。
+	var handlers sync.WaitGroup
+	a.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		engine.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		a.server.Close()
+		handlers.Wait()
+	})
 }
 
 // 入站 WebSocket 只走内存管道，复用真实握手、鉴权、开组和确认路径。
@@ -249,6 +281,191 @@ func TestRealtimeASRBatchRevokedBeforeReserve(t *testing.T) {
 	}
 }
 
+type asrTestSession struct {
+	t     *testing.T
+	qa    *asrQA
+	ws    *websocket.Conn
+	group string
+	ids   map[string]string
+}
+
+func (a *asrQA) openPair(t *testing.T, op string) *asrTestSession {
+	t.Helper()
+	dialer := websocket.Dialer{Subprotocols: []string{"wischoicer.asr.v1"}, HandshakeTimeout: 3 * time.Second}
+	target := "ws" + strings.TrimPrefix(a.server.URL, "http") + "/internal/realtime-asr/sessions?model=" + qaASRModel
+	ws, res, err := dialer.DialContext(t.Context(), target, a.hdr)
+	if res != nil {
+		defer res.Body.Close()
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { ws.Close() })
+	require.Equal(t, http.StatusSwitchingProtocols, res.StatusCode)
+	require.NoError(t, ws.SetReadDeadline(time.Now().Add(10*time.Second)))
+	require.Len(t, res.Header.Values(common.RequestIdKey), 1)
+	s := &asrTestSession{t: t, qa: a, ws: ws, group: res.Header.Get(common.RequestIdKey), ids: make(map[string]string)}
+	require.NotEmpty(t, s.group)
+	s.send(map[string]any{
+		"type": "open", "operationId": op, "runId": "qa-run", "epoch": 1, "sources": []string{"host", "guest"},
+		"model": qaASRModel, "format": "pcm", "sampleRate": 16000, "channels": 1,
+	})
+	opened := s.read("opened")
+	require.Equal(t, s.group, opened["groupRequestId"])
+	streams, ok := opened["streams"].([]any)
+	require.True(t, ok)
+	require.Len(t, streams, 2)
+	for _, item := range streams {
+		stream, ok := item.(map[string]any)
+		require.True(t, ok)
+		source, _ := stream["source"].(string)
+		s.ids[source], _ = stream["requestId"].(string)
+	}
+	require.NotEmpty(t, s.ids["host"])
+	require.NotEmpty(t, s.ids["guest"])
+	require.NotEqual(t, s.ids["host"], s.ids["guest"])
+	assert.Zero(t, a.services.Load())
+	s.send(map[string]any{"type": "acknowledge", "groupRequestId": s.group, "epoch": 1, "streams": streams})
+	return s
+}
+
+func (s *asrTestSession) send(v map[string]any) {
+	s.t.Helper()
+	raw, err := common.Marshal(v)
+	require.NoError(s.t, err)
+	require.NoError(s.t, s.ws.WriteMessage(websocket.TextMessage, raw))
+}
+
+func (s *asrTestSession) read(kind string) map[string]any {
+	s.t.Helper()
+	typ, raw, err := s.ws.ReadMessage()
+	require.NoError(s.t, err)
+	require.Equal(s.t, websocket.TextMessage, typ)
+	var event map[string]any
+	require.NoError(s.t, common.Unmarshal(raw, &event))
+	require.Equal(s.t, kind, event["type"], "%v", event)
+	assert.True(s.t, validASRFields(event))
+	return event
+}
+
+func (s *asrTestSession) grant(seq, through int) {
+	s.t.Helper()
+	grant := s.read("grant")
+	require.EqualValues(s.t, seq, grant["grantSeq"])
+	assert.EqualValues(s.t, 2, s.qa.services.Load())
+	streams, ok := grant["streams"].([]any)
+	require.True(s.t, ok)
+	require.Len(s.t, streams, 2)
+	var sources []string
+	for _, item := range streams {
+		stream, ok := item.(map[string]any)
+		require.True(s.t, ok)
+		source, _ := stream["source"].(string)
+		sources = append(sources, source)
+		assert.Equal(s.t, s.ids[source], stream["requestId"])
+		assert.EqualValues(s.t, through, stream["throughSample"])
+	}
+	assert.ElementsMatch(s.t, []string{"host", "guest"}, sources)
+}
+
+// 两路都实际到达虚构上游后，才能触发续用或停发。
+func (s *asrTestSession) sendPair(seq, start, host, guest int) {
+	s.t.Helper()
+	samples := [2]int{host, guest}
+	for i, src := range []string{"host", "guest"} {
+		s.send(map[string]any{
+			"type": "audio", "version": 1, "source": src, "epoch": 1, "seq": seq,
+			"startSample": start, "audio": make([]byte, 2*samples[i]),
+		})
+	}
+	for range 2 {
+		select {
+		case <-s.qa.received:
+		case <-time.After(3 * time.Second):
+			require.FailNow(s.t, "上游未收到完整的双路输入")
+		}
+	}
+}
+
+// 两路按 200 ms 一帧供音，避免跨秒用例触发突发流量上限。
+func (s *asrTestSession) sendSeconds(seconds int) {
+	s.t.Helper()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for i := range 5 * seconds {
+		s.sendPair(i+1, i*3200, 3200, 3200)
+		<-tick.C
+	}
+}
+
+func (s *asrTestSession) lookup(id string) model.ASRReceipt {
+	s.t.Helper()
+	req, err := http.NewRequestWithContext(s.t.Context(), http.MethodGet, s.qa.server.URL+"/internal/realtime-asr/receipts/"+id, nil)
+	require.NoError(s.t, err)
+	req.Header = s.qa.hdr.Clone()
+	req.Header.Set("Cache-Control", "no-cache")
+	response, err := s.qa.server.Client().Do(req)
+	require.NoError(s.t, err)
+	defer response.Body.Close()
+	require.Equal(s.t, http.StatusOK, response.StatusCode)
+	assert.Equal(s.t, "no-store", response.Header.Get("Cache-Control"))
+	var raw common.RawMessage
+	require.NoError(s.t, common.DecodeJson(response.Body, &raw))
+	var body map[string]any
+	require.NoError(s.t, common.Unmarshal(raw, &body))
+	assert.True(s.t, validASRHTTP(response.StatusCode, body), "原单响应不符合接口约定")
+	var receipt model.ASRReceipt
+	require.NoError(s.t, common.Unmarshal(raw, &receipt))
+	assert.Equal(s.t, id, receipt.RequestID)
+	assert.Equal(s.t, s.group, receipt.GroupRequestID)
+	return receipt
+}
+
+// 组单和分路原单重复查询应给出同一修订、同一计量和相同的资金明细。
+func (s *asrTestSession) checkReceipts() model.ASRReceipt {
+	s.t.Helper()
+	receipt := s.lookup(s.group)
+	require.Len(s.t, receipt.Streams, 2)
+	assert.NotEqual(s.t, receipt.Streams[0].Source, receipt.Streams[1].Source)
+	for _, stream := range receipt.Streams {
+		require.Equal(s.t, s.ids[stream.Source], stream.RequestID)
+		assert.EqualValues(s.t, 110, stream.QuotaPerSecond)
+		assert.Equal(s.t, stream.Reserved, stream.Charged+stream.Released+stream.Pending)
+		assert.Equal(s.t, stream.Charged, stream.BilledSeconds*stream.QuotaPerSecond)
+		assert.Zero(s.t, stream.Uncovered)
+		single := s.lookup(stream.RequestID)
+		assert.Equal(s.t, receipt.Revision, single.Revision)
+		assert.Equal(s.t, receipt.Final, single.Final)
+		assert.Equal(s.t, []model.ASRReceiptStream{stream}, single.Streams)
+		var reserved, charged, released int64
+		for _, part := range single.Segments {
+			assert.Contains(s.t, receipt.Segments, part)
+			assert.Equal(s.t, stream.RequestID, part.RequestID)
+			assert.Equal(s.t, stream.Source, part.Source)
+			reserved += part.Reserved
+			charged += part.Charged
+			released += part.Released
+		}
+		assert.Equal(s.t, stream.Reserved, reserved)
+		assert.Equal(s.t, stream.Charged, charged)
+		assert.Equal(s.t, stream.Released, released)
+		assert.Equal(s.t, single, s.lookup(stream.RequestID))
+	}
+	assert.Equal(s.t, receipt, s.lookup(s.group))
+	return receipt
+}
+
+// 在途资金从钱包和令牌同时扣留，关单后两者的净消费才一致。
+func (a *asrQA) checkFunds(t *testing.T, wallet, tokenQuota, charged, pending int) {
+	t.Helper()
+	var user model.User
+	var token model.Token
+	require.NoError(t, model.DB.First(&user, a.owner).Error)
+	require.NoError(t, model.DB.First(&token, a.token).Error)
+	assert.Equal(t, wallet-charged-pending, user.Quota)
+	assert.Equal(t, tokenQuota-charged-pending, token.RemainQuota)
+	assert.Equal(t, charged, user.UsedQuota)
+	assert.Equal(t, charged+pending, token.UsedQuota)
+}
+
 func TestRealtimeASREndToEnd(t *testing.T) {
 	testRealtimeASREndToEnd(t, false)
 }
@@ -261,128 +478,260 @@ func testRealtimeASREndToEnd(t *testing.T, batch bool) {
 	t.Helper()
 	quota := 1100
 	if batch {
-		// 首次双路预留 1100，剩余 22 恰好允许每路再续一个 100 毫秒计量单位。
-		quota += 22
+		// 续用把窗口从 5 秒推到 5.1 秒，每路必须再担保完整的第 6 秒。
+		quota += 220
 	}
 	a := asrMockServiceWithBatch(t, quota, batch)
-	ws, res, err := (&websocket.Dialer{Subprotocols: []string{"wischoicer.asr.v1"}}).Dial("ws"+strings.TrimPrefix(a.server.URL, "http")+"/internal/realtime-asr/sessions?model="+qaASRModel, a.hdr)
-	if res != nil {
-		defer res.Body.Close()
-		t.Log("upgrade", res.StatusCode)
-	}
-	require.NoError(t, err)
-	defer ws.Close()
-	require.NoError(t, ws.SetReadDeadline(time.Now().Add(10*time.Second)))
-	group := res.Header.Get(common.RequestIdKey)
-	require.Len(t, res.Header.Values(common.RequestIdKey), 1)
-	require.NotEmpty(t, group)
-	send := func(v any) {
-		b, err := common.Marshal(v)
-		require.NoError(t, err)
-		require.NoError(t, ws.WriteMessage(websocket.TextMessage, b))
-	}
-	read := func() map[string]any {
-		_, b, e := ws.ReadMessage()
-		require.NoError(t, e)
-		var v map[string]any
-		require.NoError(t, common.Unmarshal(b, &v))
-		return v
-	}
-	send(map[string]any{"type": "open", "operationId": "test-op", "runId": "qa-run", "epoch": 1, "sources": []string{"host", "guest"}, "model": qaASRModel, "format": "pcm", "sampleRate": 16000, "channels": 1})
-	opened := read()
-	require.Equal(t, "opened", opened["type"], "%v", opened)
-	require.Equal(t, group, opened["groupRequestId"])
-	require.Len(t, opened["streams"], 2)
-	assert.Zero(t, a.services.Load())
-	send(map[string]any{"type": "acknowledge", "groupRequestId": group, "epoch": 1, "streams": opened["streams"]})
-	grant := read()
-	require.Equal(t, "grant", grant["type"], "%v", grant)
-	require.EqualValues(t, 1, grant["grantSeq"])
-	assert.EqualValues(t, 2, a.services.Load())
-	lookup := func() model.ASRReceipt {
-		req, err := http.NewRequest(http.MethodGet, a.server.URL+"/internal/realtime-asr/receipts/"+group, nil)
-		require.NoError(t, err)
-		req.Header = a.hdr.Clone()
-		req.Header.Set("Cache-Control", "no-cache")
-		response, err := a.server.Client().Do(req)
-		require.NoError(t, err)
-		defer response.Body.Close()
-		require.Equal(t, 200, response.StatusCode)
-		var result model.ASRReceipt
-		require.NoError(t, common.DecodeJson(response.Body, &result))
-		return result
-	}
-	first := lookup()
+	s := a.openPair(t, "test-op")
+	s.grant(1, 80000)
+	first := s.lookup(s.group)
 	assert.False(t, first.Final)
 	require.Len(t, first.Streams, 2)
-	for _, s := range first.Streams {
-		assert.EqualValues(t, 550, s.Reserved)
+	for _, stream := range first.Streams {
+		assert.EqualValues(t, 550, stream.Reserved)
+		assert.EqualValues(t, 550, stream.Pending)
+		assert.Zero(t, stream.Charged)
+		assert.Zero(t, stream.Released)
 	}
-	sendPair := func(seq int) {
-		t.Helper()
-		for _, src := range []string{"host", "guest"} {
-			send(map[string]any{"type": "audio", "version": 1, "source": src, "epoch": 1, "seq": seq, "startSample": (seq - 1) * 1600, "audio": base64.StdEncoding.EncodeToString(make([]byte, 3200))})
-		}
-		// 等待两路都实际收到本轮输入，避免续用或停止抢在尚未送出的帧之前。
-		for range 2 {
-			select {
-			case <-a.received:
-			case <-time.After(3 * time.Second):
-				require.FailNow(t, "上游未收到完整的双路输入")
-			}
-		}
-	}
-	sendPair(1)
+	a.checkFunds(t, quota, quota, 0, 1100)
+	s.sendPair(1, 0, 1600, 1600)
 	pairs := 1
 	if batch {
-		send(map[string]any{"type": "renew", "groupRequestId": group, "epoch": 1, "grantSeq": grant["grantSeq"]})
-		renewed := read()
-		require.Equal(t, "grant", renewed["type"], "%v", renewed)
-		require.EqualValues(t, 2, renewed["grantSeq"])
-		streams, ok := renewed["streams"].([]any)
-		require.True(t, ok)
-		require.Len(t, streams, 2)
-		for _, item := range streams {
-			stream, ok := item.(map[string]any)
-			require.True(t, ok)
-			assert.EqualValues(t, 81600, stream["throughSample"])
-		}
-		var user model.User
-		var token model.Token
-		require.NoError(t, model.DB.First(&user, a.owner).Error)
-		require.NoError(t, model.DB.First(&token, a.token).Error)
-		assert.Zero(t, user.Quota)
-		assert.Zero(t, token.RemainQuota)
-		sendPair(2)
+		s.send(map[string]any{"type": "renew", "groupRequestId": s.group, "epoch": 1, "grantSeq": 1})
+		s.grant(2, 81600)
+		a.checkFunds(t, quota, quota, 0, 1320)
+		s.sendPair(2, 1600, 1600, 1600)
 		pairs++
 	}
-	send(map[string]any{"type": "stop", "groupRequestId": group, "epoch": 1})
-	for {
-		e := read()
-		if e["type"] == "closed" {
-			break
-		}
-		require.NotEqual(t, "error", e["type"], "%v", e)
-	}
-	receipt := lookup()
+	s.stop()
+	assert.Equal(t, map[string][]string{"host": {"qa-item"}, "guest": {"qa-item"}}, s.readFinals(2))
+	require.Equal(t, "CLIENT_STOPPED", s.read("closed")["code"])
+	receipt := s.checkReceipts()
 	require.True(t, receipt.Final)
-	require.Len(t, receipt.Streams, 2)
 	assert.EqualValues(t, 3200*pairs, a.frames.Load())
-	for _, s := range receipt.Streams {
-		assert.EqualValues(t, 1600*pairs, s.ConfirmedSamples)
-		assert.EqualValues(t, quota/2, s.Reserved)
-		assert.EqualValues(t, 11*pairs, s.Charged)
-		assert.EqualValues(t, 539, s.Released)
-		assert.Zero(t, s.Pending)
+	for _, stream := range receipt.Streams {
+		assert.EqualValues(t, 1600*pairs, stream.ConfirmedSamples)
+		assert.EqualValues(t, quota/2, stream.Reserved)
+		assert.Equal(t, "provider_duration", stream.BillingBasis)
+		assert.EqualValues(t, 1, stream.BilledSeconds)
+		assert.False(t, stream.NeedsReview)
+		assert.EqualValues(t, 110, stream.Charged)
+		assert.EqualValues(t, quota/2-110, stream.Released)
+		assert.Zero(t, stream.Pending)
 	}
-	var user model.User
-	var token model.Token
-	require.NoError(t, model.DB.First(&user, a.owner).Error)
-	require.NoError(t, model.DB.First(&token, a.token).Error)
-	assert.Equal(t, quota-22*pairs, user.Quota)
-	assert.Equal(t, quota-22*pairs, token.RemainQuota)
-	assert.Equal(t, 22*pairs, user.UsedQuota)
-	assert.Equal(t, 22*pairs, token.UsedQuota)
+	a.checkFunds(t, quota, quota, 220, 0)
+}
+
+func (s *asrTestSession) stop() {
+	s.t.Helper()
+	s.send(map[string]any{"type": "stop", "groupRequestId": s.group, "epoch": 1})
+	require.Equal(s.t, "CLIENT_STOPPED", s.read("stopped")["code"])
+}
+
+func (s *asrTestSession) readFinals(n int) map[string][]string {
+	s.t.Helper()
+	items := make(map[string][]string)
+	for range n {
+		event := s.read("transcript")
+		source, _ := event["source"].(string)
+		require.Equal(s.t, s.ids[source], event["requestId"])
+		require.Equal(s.t, true, event["final"])
+		assert.NotContains(s.t, event, "usage")
+		id, _ := event["itemId"].(string)
+		require.NotEmpty(s.t, id)
+		items[source] = append(items[source], id)
+	}
+	return items
+}
+
+func TestRealtimeASRWaitsForFinishedAndChargesLastDurationPerStream(t *testing.T) {
+	allowFinish := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(allowFinish) })
+	defer finish()
+	a := &asrQA{tail: func(samples int, send func(map[string]any) error) {
+		// 两路故意复用相同的 item 号，用实际收到的帧长区分连接，不依赖并发拨号顺序。
+		last := 1
+		if samples == 19200 {
+			last = 2
+		}
+		if send(asrFinal("first", 1)) != nil || send(asrFinal("last", last)) != nil {
+			return
+		}
+		<-allowFinish
+		_ = send(map[string]any{"type": "session.finished"})
+	}}
+	a.start(t, 1100, false)
+	s := a.openPair(t, "qa-cumulative")
+	s.grant(1, 80000)
+	s.sendSeconds(1)
+	s.sendPair(6, 16000, 1600, 3200)
+	s.stop()
+	assert.Equal(t, map[string][]string{
+		"host": {"first", "last"}, "guest": {"first", "last"},
+	}, s.readFinals(4))
+
+	// 两路尾稿均已到达，但上游还没确认结束。此时只能封口，不能扣费或退回预占。
+	sealed := s.lookup(s.group)
+	require.False(t, sealed.Final)
+	require.Equal(t, "draining", sealed.State)
+	require.Len(t, sealed.Streams, 2)
+	samples := map[string]int64{"host": 17600, "guest": 19200}
+	for _, stream := range sealed.Streams {
+		assert.Equal(t, samples[stream.Source], stream.ConfirmedSamples)
+		assert.EqualValues(t, 550, stream.Pending)
+		assert.Zero(t, stream.Charged)
+		assert.Zero(t, stream.Released)
+		assert.Empty(t, stream.SettledAt)
+	}
+	a.checkFunds(t, 1100, 1100, 0, 1100)
+	finish()
+	require.Equal(t, "CLIENT_STOPPED", s.read("closed")["code"])
+	a.checkFunds(t, 1100, 1100, 330, 0)
+	receipt := s.checkReceipts()
+	require.True(t, receipt.Final)
+	assert.Greater(t, receipt.Revision, sealed.Revision)
+	assert.EqualValues(t, 36800, a.frames.Load())
+	seconds := map[string]int64{"host": 1, "guest": 2}
+	for _, stream := range receipt.Streams {
+		want := seconds[stream.Source]
+		assert.Equal(t, samples[stream.Source], stream.ConfirmedSamples)
+		assert.Equal(t, "provider_duration", stream.BillingBasis)
+		assert.False(t, stream.NeedsReview)
+		assert.Equal(t, want, stream.BilledSeconds)
+		assert.EqualValues(t, 550, stream.Reserved)
+		assert.Equal(t, want*110, stream.Charged)
+		assert.Equal(t, 550-want*110, stream.Released)
+		assert.Zero(t, stream.Pending)
+		assert.NotEmpty(t, stream.SettledAt)
+	}
+	a.checkFunds(t, 1100, 1100, 330, 0)
+}
+
+func TestRealtimeASRIncompleteMeterFallsBackOnlyOnAffectedStream(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstUsage    any
+		missingFinish bool
+	}{
+		{"missing-usage", nil, false},
+		{"empty-usage", map[string]any{}, false},
+		{"fractional-duration", map[string]any{"duration": 0.5}, false},
+		{"missing-finish", map[string]any{"duration": 1}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &asrQA{tail: func(samples int, send func(map[string]any) error) {
+				if samples == 1600 {
+					first := asrFinal("first", 1)
+					if tc.firstUsage == nil {
+						delete(first, "usage")
+					} else {
+						first["usage"] = tc.firstUsage
+					}
+					if send(first) != nil {
+						return
+					}
+				}
+				if send(asrFinal("last", 1)) != nil || samples == 1600 && tc.missingFinish {
+					return
+				}
+				_ = send(map[string]any{"type": "session.finished"})
+			}}
+			a.start(t, 1100, false)
+			s := a.openPair(t, "qa-incomplete")
+			s.grant(1, 80000)
+			s.sendPair(1, 0, 1600, 3200)
+			s.stop()
+			assert.Equal(t, map[string][]string{"host": {"first", "last"}, "guest": {"last"}}, s.readFinals(3))
+			code := "CLIENT_STOPPED"
+			if tc.missingFinish {
+				code = "UPSTREAM_UNAVAILABLE"
+			}
+			require.Equal(t, code, s.read("closed")["code"])
+			receipt := s.checkReceipts()
+			require.True(t, receipt.Final)
+			for _, stream := range receipt.Streams {
+				if stream.Source == "host" {
+					assert.Equal(t, "sent_upper_bound", stream.BillingBasis)
+					assert.True(t, stream.NeedsReview)
+					assert.EqualValues(t, 1600, stream.ConfirmedSamples)
+				} else {
+					assert.Equal(t, "provider_duration", stream.BillingBasis)
+					assert.False(t, stream.NeedsReview)
+					assert.EqualValues(t, 3200, stream.ConfirmedSamples)
+				}
+				assert.EqualValues(t, 1, stream.BilledSeconds)
+				assert.EqualValues(t, 110, stream.Charged)
+				assert.EqualValues(t, 440, stream.Released)
+				assert.Zero(t, stream.Pending)
+			}
+			a.checkFunds(t, 1100, 1100, 220, 0)
+		})
+	}
+}
+
+func TestRealtimeASRSealedOverreportSettlesAtSentUpperBound(t *testing.T) {
+	// 实发两秒。一条连接报三秒，另一条甚至超过五秒预留。封口已确认实发位置，
+	// 两路都要标记待核，并立即退回各自多预留的三秒。
+	var first atomic.Bool
+	a := &asrQA{tail: func(_ int, send func(map[string]any) error) {
+		duration := 3
+		if first.Swap(true) {
+			duration = 6
+		}
+		if send(asrFinal("item-"+strconv.Itoa(duration), duration)) == nil {
+			_ = send(map[string]any{"type": "session.finished"})
+		}
+	}}
+	a.start(t, 1100, false)
+	s := a.openPair(t, "qa-over-limit")
+	s.grant(1, 80000)
+	a.checkFunds(t, 1100, 1100, 0, 1100)
+	s.sendSeconds(2)
+	s.stop()
+	items := s.readFinals(2)
+	require.Len(t, items, 2)
+	assert.ElementsMatch(t, []string{"item-3", "item-6"}, append(items["host"], items["guest"]...))
+	require.Equal(t, "CLIENT_STOPPED", s.read("closed")["code"])
+	a.checkFunds(t, 1100, 1100, 440, 0)
+	receipt := s.checkReceipts()
+	require.True(t, receipt.Final)
+	assert.Equal(t, "closed", receipt.State)
+	assert.EqualValues(t, 64000, a.frames.Load())
+	for _, stream := range receipt.Streams {
+		assert.Equal(t, "sent_upper_bound", stream.BillingBasis)
+		assert.True(t, stream.NeedsReview)
+		assert.EqualValues(t, 32000, stream.ConfirmedSamples)
+		assert.EqualValues(t, 2, stream.BilledSeconds)
+		assert.EqualValues(t, 550, stream.Reserved)
+		assert.EqualValues(t, 220, stream.Charged)
+		assert.EqualValues(t, 330, stream.Released)
+		assert.Zero(t, stream.Pending)
+		assert.NotEmpty(t, stream.SettledAt)
+	}
+	a.checkFunds(t, 1100, 1100, 440, 0)
+}
+
+func TestRealtimeASRZeroFramesRefundsBothReservations(t *testing.T) {
+	a := asrMockService(t, 1100)
+	s := a.openPair(t, "qa-zero")
+	s.grant(1, 80000)
+	a.checkFunds(t, 1100, 1100, 0, 1100)
+	s.stop()
+	require.Equal(t, "CLIENT_STOPPED", s.read("closed")["code"])
+	receipt := s.checkReceipts()
+	require.True(t, receipt.Final)
+	assert.Zero(t, a.frames.Load())
+	for _, stream := range receipt.Streams {
+		assert.Equal(t, "zero_frames", stream.BillingBasis)
+		assert.False(t, stream.NeedsReview)
+		assert.Zero(t, stream.ConfirmedSamples)
+		assert.Zero(t, stream.BilledSeconds)
+		assert.EqualValues(t, 550, stream.Reserved)
+		assert.Zero(t, stream.Charged)
+		assert.EqualValues(t, 550, stream.Released)
+		assert.Zero(t, stream.Pending)
+	}
+	a.checkFunds(t, 1100, 1100, 0, 0)
 }
 
 func TestRealtimeASRProductProbe(t *testing.T) {
@@ -403,16 +752,16 @@ func TestRealtimeASRProductProbe(t *testing.T) {
 		{"dual-50", 1100, 16000, 50, 220, false, false},
 		{"dual-100", 1100, 16000, 100, 220, false, false},
 		{"dual-200", 1100, 16000, 200, 220, false, false},
-		{"device-fault", 550, 8000, 100, 55, true, false},
-		{"slow-prepare", 110, 1600, 100, 22, false, false},
-		{"renew", 4000, 99200, 100, 1364, false, false},
-		{"renew-batch", 4000, 99200, 100, 1364, false, true},
+		{"device-fault", 550, 8000, 100, 110, true, false},
+		{"slow-prepare", 220, 1600, 100, 220, false, false},
+		{"renew", 4000, 99200, 100, 1540, false, false},
+		{"renew-batch", 4000, 99200, 100, 1540, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := asrMockServiceWithBatch(t, tc.quota, tc.batch)
 			if tc.name == "slow-prepare" {
-				// 余额仅够两路各 500ms，但模拟上游的准备比它多花 300ms。
-				a.readyDelay.Store(int64(800 * time.Millisecond))
+				// 余额仅够两路各一秒，准备耗时超过一秒也不能提前消耗发送许可。
+				a.readyDelay.Store(int64(1300 * time.Millisecond))
 			}
 			args := []string{"-gateway-url", a.server.URL, "-samples", strconv.Itoa(tc.samples), "-frame-ms", strconv.Itoa(tc.frame), "-waveform", "pulse"}
 			sources := 2
@@ -438,124 +787,64 @@ func TestRealtimeASRProductProbe(t *testing.T) {
 			assert.Equal(t, "verified", receipt.ReceiptState)
 			require.Len(t, receipt.Receipts, sources+1)
 			assert.EqualValues(t, sources*tc.samples, a.frames.Load())
-			var user model.User
-			require.NoError(t, model.DB.First(&user, a.owner).Error)
-			assert.Equal(t, tc.quota-tc.charged, user.Quota)
-			assert.Equal(t, tc.charged, user.UsedQuota)
-			t.Logf("sources=%d samples=%d charged=%d receipts=%d", sources, a.frames.Load(), user.UsedQuota, len(receipt.Receipts))
+			a.checkFunds(t, tc.quota, tc.quota, tc.charged, 0)
 		})
 	}
 }
+
 func TestRealtimeASRNoFundsNoAudio(t *testing.T) {
 	a := asrMockService(t, 5000)
-	require.NoError(t, model.DB.Model(&model.User{}).Where("id=?", a.owner).Update("quota", 11).Error)
-	dial := websocket.Dialer{Subprotocols: []string{"wischoicer.asr.v1"}}
-	ws, res, err := dial.Dial("ws"+strings.TrimPrefix(a.server.URL, "http")+"/internal/realtime-asr/sessions?model="+qaASRModel, a.hdr)
-	require.NoError(t, err)
-	defer ws.Close()
-	require.NoError(t, ws.SetReadDeadline(time.Now().Add(4*time.Second)))
-	group := res.Header.Get(common.RequestIdKey)
-	require.NotEmpty(t, group)
-	send := func(v any) {
-		b, e := common.Marshal(v)
-		require.NoError(t, e)
-		require.NoError(t, ws.WriteMessage(websocket.TextMessage, b))
-	}
-	read := func() map[string]any {
-		_, b, e := ws.ReadMessage()
-		require.NoError(t, e)
-		var v map[string]any
-		require.NoError(t, common.Unmarshal(b, &v))
-		return v
-	}
-	send(map[string]any{"type": "open", "operationId": "qa-denied", "runId": "qa-run", "epoch": 1, "sources": []string{"host", "guest"}, "model": qaASRModel, "format": "pcm", "sampleRate": 16000, "channels": 1})
-	opened := read()
-	require.Equal(t, "opened", opened["type"])
-	send(map[string]any{"type": "acknowledge", "groupRequestId": group, "epoch": 1, "streams": opened["streams"]})
-	rejected := read()
-	require.Equal(t, "error", rejected["type"])
-	assert.Equal(t, "CREDITS_EXHAUSTED", rejected["code"])
-	require.Equal(t, "closed", read()["type"])
+	// 只差一个额度单位也不得给双路发出不足一秒的许可。
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id=?", a.owner).Update("quota", 219).Error)
+	s := a.openPair(t, "qa-denied")
+	assert.Equal(t, "CREDITS_EXHAUSTED", s.read("error")["code"])
+	s.read("closed")
 	assert.Zero(t, a.services.Load())
 	assert.Zero(t, a.frames.Load())
-	receipt, err := model.GetASRReceipt(t.Context(), a.owner, a.token, "lcqa", group)
-	require.NoError(t, err)
+	receipt := s.checkReceipts()
 	require.True(t, receipt.Final)
-	for _, r := range receipt.Streams {
-		assert.Zero(t, r.Reserved)
-		assert.Zero(t, r.Charged)
+	for _, stream := range receipt.Streams {
+		assert.Equal(t, "zero_frames", stream.BillingBasis)
+		assert.Zero(t, stream.BilledSeconds)
+		assert.Zero(t, stream.Reserved)
+		assert.Zero(t, stream.Charged)
+		assert.Zero(t, stream.Released)
+		assert.Zero(t, stream.Pending)
 	}
-	var owner model.User
-	require.NoError(t, model.DB.First(&owner, a.owner).Error)
-	assert.Equal(t, 11, owner.Quota)
+	a.checkFunds(t, 219, 5000, 0, 0)
 }
 
-// 两路开始发送后，最后一份许可仍然有效。拒绝续用时测试端不主动停，
-// 由网关独立收口。保证不会把无定稿误判为免费，也不把预占全部当作消耗。
+// 余额足够两路各一秒，距第二秒还差一个额度单位。拒绝续用后由网关独立停流。
+// 即使上游确认结束但没有定稿，已转发的音频仍按每路整秒上界计费。
 func TestRealtimeASRExhaustedWhileConnected(t *testing.T) {
-	a := asrMockService(t, 5000)
-	require.NoError(t, model.DB.Model(&model.User{}).Where("id=?", a.owner).Update("quota", 220).Error)
-	ws, res, err := (&websocket.Dialer{Subprotocols: []string{"wischoicer.asr.v1"}}).Dial("ws"+strings.TrimPrefix(a.server.URL, "http")+"/internal/realtime-asr/sessions?model="+qaASRModel, a.hdr)
-	require.NoError(t, err)
-	defer ws.Close()
-	require.NoError(t, ws.SetReadDeadline(time.Now().Add(4*time.Second)))
-	group := res.Header.Get(common.RequestIdKey)
-	require.NotEmpty(t, group)
-	send := func(v any) {
-		b, e := common.Marshal(v)
-		require.NoError(t, e)
-		require.NoError(t, ws.WriteMessage(websocket.TextMessage, b))
-	}
-	read := func() map[string]any {
-		_, b, e := ws.ReadMessage()
-		require.NoError(t, e)
-		var v map[string]any
-		require.NoError(t, common.Unmarshal(b, &v))
-		return v
-	}
-	send(map[string]any{"type": "open", "operationId": "qa-exhaust", "runId": "qa-run", "epoch": 1, "sources": []string{"host", "guest"}, "model": qaASRModel, "format": "pcm", "sampleRate": 16000, "channels": 1})
-	opened := read()
-	require.Equal(t, "opened", opened["type"])
-	send(map[string]any{"type": "acknowledge", "groupRequestId": group, "epoch": 1, "streams": opened["streams"]})
-	grant := read()
-	require.Equal(t, "grant", grant["type"])
+	a := &asrQA{tail: func(_ int, send func(map[string]any) error) {
+		_ = send(map[string]any{"type": "session.finished"})
+	}}
+	a.start(t, 5000, false)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id=?", a.owner).Update("quota", 439).Error)
+	s := a.openPair(t, "qa-exhaust")
+	s.grant(1, 16000)
 	start := time.Now()
-	for _, src := range []string{"host", "guest"} {
-		send(map[string]any{"type": "audio", "version": 1, "source": src, "epoch": 1, "seq": 1, "startSample": 0, "audio": base64.StdEncoding.EncodeToString(make([]byte, 3200))})
-	}
-	for range 2 {
-		select {
-		case <-a.received:
-		case <-time.After(time.Second):
-			require.FailNow(t, "missing audio")
-		}
-	}
-	send(map[string]any{"type": "renew", "groupRequestId": group, "epoch": 1, "grantSeq": grant["grantSeq"]})
-	stopped := read()
-	require.Equal(t, "stopped", stopped["type"], "%v", stopped)
+	a.checkFunds(t, 439, 5000, 0, 220)
+	s.sendPair(1, 0, 1600, 1600)
+	s.send(map[string]any{"type": "renew", "groupRequestId": s.group, "epoch": 1, "grantSeq": 1})
+	stopped := s.read("stopped")
 	require.Equal(t, "CREDITS_EXHAUSTED", stopped["code"])
-	elapsed := time.Since(start)
-	require.Less(t, elapsed, 1500*time.Millisecond)
-	for i := 0; i <= 2; i++ {
-		ev := read()
-		if ev["type"] == "closed" {
-			break
-		}
-		require.Equal(t, "transcript", ev["type"])
-		require.Less(t, i, 2)
-	}
-	receipt, err := model.GetASRReceipt(t.Context(), a.owner, a.token, "lcqa", group)
-	require.NoError(t, err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond)
+	assert.Equal(t, map[string]any{"host": float64(1600), "guest": float64(1600)}, stopped["positions"])
+	require.Equal(t, "CREDITS_EXHAUSTED", s.read("closed")["code"])
+	receipt := s.checkReceipts()
 	require.True(t, receipt.Final)
-	require.Len(t, receipt.Streams, 2)
-	for _, r := range receipt.Streams {
-		require.EqualValues(t, 110, r.Reserved)
-		require.EqualValues(t, 11, r.Charged)
-		require.EqualValues(t, 99, r.Released)
+	for _, stream := range receipt.Streams {
+		assert.Equal(t, "sent_upper_bound", stream.BillingBasis)
+		assert.True(t, stream.NeedsReview)
+		assert.EqualValues(t, 1600, stream.ConfirmedSamples)
+		assert.EqualValues(t, 1, stream.BilledSeconds)
+		assert.EqualValues(t, 110, stream.Reserved)
+		assert.EqualValues(t, 110, stream.Charged)
+		assert.Zero(t, stream.Released)
+		assert.Zero(t, stream.Pending)
 	}
 	require.EqualValues(t, 3200, a.frames.Load())
-	var owner model.User
-	require.NoError(t, model.DB.First(&owner, a.owner).Error)
-	require.Equal(t, 198, owner.Quota)
-	t.Logf("no manual stop: elapsed from grant %s, samples=3200 reserved=220 charged=22 released=198", elapsed)
+	a.checkFunds(t, 439, 5000, 220, 0)
 }

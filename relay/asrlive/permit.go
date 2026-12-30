@@ -11,6 +11,7 @@ import (
 const (
 	checkpointInterval = 800 * time.Millisecond
 	frameWait          = 800 * time.Millisecond
+	tailWait           = 100 * time.Millisecond
 	maxLaneSkew        = 3200
 )
 
@@ -147,6 +148,9 @@ func (s *session) liveWindow(now time.Time) (time.Duration, string) {
 	left := s.permit.left(now)
 	if !s.waitPeerUntil.IsZero() {
 		if wait := s.waitPeerUntil.Sub(now); wait < left {
+			if s.atLimit() {
+				return wait, s.boundaryCode()
+			}
 			return wait, sourceStalled
 		}
 	}
@@ -220,6 +224,7 @@ func (s *session) beyondSkew(m command) bool {
 func (s *session) run() error {
 	progress := make(map[string]inputProgress)
 	var held []command
+	var tailUntil time.Time
 	tick := time.NewTicker(checkpointInterval)
 	defer tick.Stop()
 	expiry := time.NewTimer(s.permit.left(s.now()))
@@ -228,8 +233,8 @@ func (s *session) run() error {
 		if s.flow.Err() != nil {
 			return context.Cause(s.flow)
 		}
-		blocked := len(held) > 0 && s.beyondSkew(held[0])
-		s.waitPeerUntil = time.Time{}
+		blocked := tailUntil.IsZero() && len(held) > 0 && s.beyondSkew(held[0])
+		s.waitPeerUntil = tailUntil
 		if blocked {
 			s.waitPeerUntil = held[0].at.Add(frameWait)
 		}
@@ -241,7 +246,8 @@ func (s *session) run() error {
 		expiry.Reset(remaining)
 
 		var m command
-		if len(held) > 0 && !blocked {
+		fromHeld := len(held) > 0 && !blocked
+		if fromHeld {
 			m = held[0]
 			held[0] = command{}
 			held = held[1:]
@@ -266,15 +272,20 @@ func (s *session) run() error {
 				continue
 			case m = <-s.commands:
 			}
-			if m.kind == "audio" {
-				if err := s.acceptAudio(m, progress); err != nil {
-					return err
-				}
-				// 只跨分路调整顺序，同一路后来的帧不能抢在等待帧之前。
-				if len(held) > 0 && m.source == held[0].source || s.beyondSkew(m) {
-					held = append(held, m)
-					continue
-				}
+		}
+		// 到达共同上限后只补对端尾帧。忽略续用和已封顶声道的后续帧。
+		if !tailUntil.IsZero() && (m.kind != "audio" || s.sent[m.source] >= s.permit.limit) {
+			s.queued.Add(-1)
+			continue
+		}
+		if !fromHeld && m.kind == "audio" {
+			if err := s.acceptAudio(m, progress); err != nil {
+				return err
+			}
+			// 只跨分路调整顺序，同一路后来的帧不能抢在等待帧之前。
+			if len(held) > 0 && m.source == held[0].source || s.beyondSkew(m) {
+				held = append(held, m)
+				continue
 			}
 		}
 		s.queued.Add(-1)
@@ -303,25 +314,15 @@ func (s *session) run() error {
 		if err := s.send(m); err != nil {
 			return err
 		}
-		if s.atLimit() {
-			// 同一上限只放行已排队的另一路尾帧，不再等待新帧或续用。
-			if len(s.sent) == 2 && s.permit.ends["host"] == s.permit.ends["guest"] {
-				for range len(s.commands) {
-					peer := <-s.commands
-					s.queued.Add(-1)
-					if peer.kind != "audio" || peer.source == m.source || s.sent[peer.source] >= s.permit.limit {
-						break
-					}
-					if err := s.acceptAudio(peer, progress); err != nil {
-						return err
-					}
-					if err := s.send(peer); err != nil {
-						return err
-					}
-				}
-			}
+		if s.sent[m.source] != s.permit.limit {
+			continue
+		}
+		if !tailUntil.IsZero() || len(s.sent) != 2 || s.permit.ends["host"] != s.permit.ends["guest"] {
 			return s.boundary()
 		}
+		// 以首路写完时的剩余许可固定一次截止点，分帧和续用均不能顺延。
+		now = s.now()
+		tailUntil = now.Add(min(tailWait, m.auth.left(now)))
 	}
 }
 
@@ -374,7 +375,9 @@ func (s *session) send(m command) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	if err := s.lanes[source].Send(ctx, m.pcm[:2*n]); err != nil {
+	lane := s.lanes[source]
+	if err := lane.Send(ctx, m.pcm[:2*n]); err != nil {
+		lane.writeFailed = true
 		if left, code = s.audioWindow(m, s.now()); errors.Is(err, context.DeadlineExceeded) && left <= 0 && code != unavailable {
 			return errors.New(code)
 		}

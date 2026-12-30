@@ -223,6 +223,11 @@ func buildASRProjectionLog(tx *gorm.DB, group ASRGroup, stream ASRStream, userna
 		"asr_group_request_id":  group.GroupRequestID,
 		"asr_source":            stream.Source,
 		"asr_confirmed_samples": stream.DurableEnd,
+		"asr_billing_basis":     stream.BillingBasis,
+		"asr_billed_seconds":    stream.BilledSeconds,
+		"asr_quota_per_second":  stream.QuotaPerSecond,
+		"asr_needs_review":      stream.NeedsReview,
+		"asr_price_version":     stream.PriceVersion,
 	})
 	if group.QuotaSaturation != "" {
 		var clamp common.QuotaClamp

@@ -44,9 +44,9 @@ func setupASRProjectionTest(t *testing.T) (*gorm.DB, ASRGroup) {
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	common.LogConsumeEnabled, common.DataExportEnabled, common.NodeName = true, true, "asr-test-node"
 
-	owner := User{Username: "asr-test-owner", Quota: 1_000, UsedQuota: 44, RequestCount: 2}
+	owner := User{Username: "asr-test-owner", Quota: 1_000, UsedQuota: 330, RequestCount: 2}
 	require.NoError(t, db.Select("Username", "Password", "Quota", "UsedQuota", "RequestCount").Create(&owner).Error)
-	token := Token{UserId: owner.Id, Name: "asr-test-token", Hidden: true, RemainQuota: 500, UsedQuota: 44}
+	token := Token{UserId: owner.Id, Name: "asr-test-token", Hidden: true, RemainQuota: 500, UsedQuota: 330}
 	require.NoError(t, db.Select("UserId", "Name", "Hidden", "RemainQuota", "UsedQuota").Create(&token).Error)
 	// 被轮换的令牌仍应保护模型名。
 	require.NoError(t, db.Delete(&token).Error)
@@ -65,7 +65,12 @@ func seedASRProjectionStream(t *testing.T, db *gorm.DB, group ASRGroup, source s
 		Model: "qwen3-asr-flash-realtime", UpstreamModel: "asr-test-mapped-model", GroupName: "asr", ChannelID: 5,
 		UpstreamID: "asr-test-upstream-" + source, State: "closed", ProjectionState: "pending",
 		CreatedAt: asrProjectionTestCloseAt - 1_000, ClosedAt: asrProjectionTestCloseAt,
-		DurableEnd: samples, AuthorizedEnd: 8_000, Reserved: 55, Charged: charge, Released: 55 - charge,
+		QuotaPerSecond: asrTestQuotaPerSecond, UnitSamples: 1_600, PriceVersion: "qa",
+		BillingBasis: "provider_duration", BilledSeconds: charge / asrTestQuotaPerSecond,
+		DurableEnd: samples, AuthorizedEnd: 48_000, Reserved: 330, Charged: charge, Released: 330 - charge,
+	}
+	if samples == 0 {
+		stream.BillingBasis = "zero_frames"
 	}
 	stream.ProjectionKey = stream.RequestID + "#request"
 	require.NoError(t, db.Create(&stream).Error)
@@ -84,12 +89,14 @@ func TestProjectASRLogsTerminalStreamsOnce(t *testing.T) {
 	var version string
 	require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
 	t.Log("SQLite", version)
-	host := seedASRProjectionStream(t, db, group, "host", 3_200, 22)
-	guest := seedASRProjectionStream(t, db, group, "guest", 1_600, 11)
+	host := seedASRProjectionStream(t, db, group, "host", 17_600, 220)
+	guest := seedASRProjectionStream(t, db, group, "guest", 1_600, 110)
+	guest.BillingBasis, guest.NeedsReview = "sent_upper_bound", true
+	require.NoError(t, db.Model(&guest).Select("billing_basis", "needs_review").Updates(&guest).Error)
 	otherGroup := ASRGroup{GroupRequestID: common.NewRequestId(), OperationID: "other", RunID: "other", OwnerID: group.OwnerID, TokenID: group.TokenID}
 	require.NoError(t, db.Create(&otherGroup).Error)
 	empty := seedASRProjectionStream(t, db, otherGroup, "host", 0, 0)
-	active := seedASRProjectionStream(t, db, otherGroup, "guest", 1_600, 11)
+	active := seedASRProjectionStream(t, db, otherGroup, "guest", 1_600, 110)
 	require.NoError(t, db.Model(&active).Update("state", "active").Error)
 
 	snapshot, err := common.Marshal(common.WischoicerAttribution{
@@ -134,6 +141,13 @@ func TestProjectASRLogsTerminalStreamsOnce(t *testing.T) {
 		other, err := common.StrToMap(log.Other)
 		require.NoError(t, err)
 		assert.Equal(t, stream.UpstreamModel, other["upstream_model_name"])
+		admin, ok := other["admin_info"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, stream.BillingBasis, admin["asr_billing_basis"])
+		assert.EqualValues(t, stream.BilledSeconds, admin["asr_billed_seconds"])
+		assert.EqualValues(t, stream.QuotaPerSecond, admin["asr_quota_per_second"])
+		assert.Equal(t, stream.NeedsReview, admin["asr_needs_review"])
+		assert.Equal(t, stream.PriceVersion, admin["asr_price_version"])
 		if i == 0 {
 			attr, ok := other["wischoicer"].(map[string]any)
 			require.True(t, ok)
@@ -145,12 +159,14 @@ func TestProjectASRLogsTerminalStreamsOnce(t *testing.T) {
 		formatUserLogs([]*Log{&log}, 0)
 		assert.NotContains(t, log.Other, stream.UpstreamModel)
 		assert.NotContains(t, log.Other, group.GroupRequestID)
+		assert.NotContains(t, log.Other, "asr_billing_basis")
+		assert.NotContains(t, log.Other, "asr_billed_seconds")
 	}
 	var stats []QuotaData
 	require.NoError(t, db.Find(&stats).Error)
 	require.Len(t, stats, 1)
 	assert.Equal(t, 5, stats[0].Count)
-	assert.Equal(t, 133, stats[0].Quota)
+	assert.Equal(t, 430, stats[0].Quota)
 	assert.Equal(t, 50, stats[0].TokenUsed)
 	require.NoError(t, db.First(&empty, empty.ID).Error)
 	assert.NotEqual(t, "pending", empty.ProjectionState)
@@ -160,27 +176,27 @@ func TestProjectASRLogsTerminalStreamsOnce(t *testing.T) {
 	var owner User
 	require.NoError(t, db.Select("quota", "used_quota", "request_count").First(&owner, group.OwnerID).Error)
 	assert.Equal(t, 1_000, owner.Quota)
-	assert.Equal(t, 44, owner.UsedQuota)
+	assert.Equal(t, 330, owner.UsedQuota)
 	assert.Equal(t, 2, owner.RequestCount)
 	var token Token
 	require.NoError(t, db.Unscoped().Select("remain_quota", "used_quota").First(&token, group.TokenID).Error)
 	assert.Equal(t, 500, token.RemainQuota)
-	assert.Equal(t, 44, token.UsedQuota)
+	assert.Equal(t, 330, token.UsedQuota)
 }
 
 func TestProjectASRLogsExportUsesSettledHours(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	stream := seedASRProjectionStream(t, db, group, "host", 3_200, 22)
+	stream := seedASRProjectionStream(t, db, group, "host", 17_600, 220)
 	hour := asrProjectionTestCloseAt / asrHour * asrHour
 	require.NoError(t, db.Model(&stream).Update("created_at", hour-100).Error)
 	require.NoError(t, db.Model(&ASRSegment{}).Where("stream_id = ?", stream.ID).Updates(map[string]any{
-		"hour_start": hour - asrHour, "charged": 11, "reserved": 11, "released": 0,
-		"authorized_end": 1_600, "confirmed_end": 1_600,
+		"hour_start": hour - asrHour, "charged": 110, "reserved": 110, "released": 0,
+		"authorized_end": 16_000, "confirmed_end": 16_000,
 	}).Error)
 	require.NoError(t, db.Create(&ASRSegment{
 		StreamID: stream.ID, SegmentSeq: 2, State: "closed", HourStart: hour,
-		StartSample: 1_600, ConfirmedEnd: 3_200, AuthorizedEnd: 8_000,
-		Reserved: 44, Charged: 11, Released: 33,
+		StartSample: 16_000, ConfirmedEnd: 17_600, AuthorizedEnd: 48_000,
+		Reserved: 220, Charged: 110, Released: 110,
 	}).Error)
 
 	require.NoError(t, ProjectASRLogs(t.Context(), 1))
@@ -188,21 +204,21 @@ func TestProjectASRLogsExportUsesSettledHours(t *testing.T) {
 	logs, err := GetBillingLogsByRequestID(stream.RequestID)
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
-	assert.Equal(t, 22, logs[0].Quota)
+	assert.Equal(t, 220, logs[0].Quota)
 	var stats []QuotaData
 	require.NoError(t, db.Order("created_at").Find(&stats).Error)
 	require.Len(t, stats, 2)
 	assert.EqualValues(t, (hour-asrHour)/1000, stats[0].CreatedAt)
-	assert.Equal(t, 11, stats[0].Quota)
+	assert.Equal(t, 110, stats[0].Quota)
 	assert.Zero(t, stats[0].Count)
 	assert.EqualValues(t, hour/1000, stats[1].CreatedAt)
-	assert.Equal(t, 11, stats[1].Quota)
+	assert.Equal(t, 110, stats[1].Quota)
 	assert.Equal(t, 1, stats[1].Count)
 }
 
 func TestProjectASRLogsStatsFailureRollsBackAndCanRetry(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	stream := seedASRProjectionStream(t, db, group, "host", 3_200, 22)
+	stream := seedASRProjectionStream(t, db, group, "host", 17_600, 220)
 	require.NoError(t, db.Exec("CREATE TRIGGER reject_asr_stats BEFORE INSERT ON quota_data BEGIN SELECT RAISE(ABORT, 'simulated export failure'); END").Error)
 	require.ErrorContains(t, ProjectASRLogs(t.Context(), 1), "simulated export failure")
 	logs, err := GetBillingLogsByRequestID(stream.RequestID)
@@ -212,8 +228,8 @@ func TestProjectASRLogsStatsFailureRollsBackAndCanRetry(t *testing.T) {
 	assert.Equal(t, "pending", stream.ProjectionState)
 	assert.Equal(t, 1, stream.RetryCount)
 	assert.Positive(t, stream.NextRetryAt)
-	assert.EqualValues(t, 22, stream.Charged)
-	assert.EqualValues(t, 33, stream.Released)
+	assert.EqualValues(t, 220, stream.Charged)
+	assert.EqualValues(t, 110, stream.Released)
 
 	require.NoError(t, db.Exec("DROP TRIGGER reject_asr_stats").Error)
 	require.NoError(t, db.Model(&stream).Update("next_retry_at", 0).Error)
@@ -222,11 +238,11 @@ func TestProjectASRLogsStatsFailureRollsBackAndCanRetry(t *testing.T) {
 	logs, err = GetBillingLogsByRequestID(stream.RequestID)
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
-	assert.Equal(t, 22, logs[0].Quota)
+	assert.Equal(t, 220, logs[0].Quota)
 	var stats QuotaData
 	require.NoError(t, db.First(&stats).Error)
 	assert.Equal(t, 1, stats.Count)
-	assert.Equal(t, 22, stats.Quota)
+	assert.Equal(t, 220, stats.Quota)
 }
 
 func loseASRTestCommitReply(t *testing.T, db *gorm.DB) (*gorm.DB, error) {
@@ -247,7 +263,7 @@ func loseASRTestCommitReply(t *testing.T, db *gorm.DB) (*gorm.DB, error) {
 
 func TestProjectASRLogsLostCommitReplyDoesNotDuplicate(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	stream := seedASRProjectionStream(t, db, group, "host", 3_200, 22)
+	stream := seedASRProjectionStream(t, db, group, "host", 17_600, 220)
 	wrapped, lostReply := loseASRTestCommitReply(t, db)
 	DB, LOG_DB = wrapped, wrapped
 	require.ErrorIs(t, ProjectASRLogs(t.Context(), 1), lostReply)
@@ -266,12 +282,12 @@ func TestProjectASRLogsLostCommitReplyDoesNotDuplicate(t *testing.T) {
 	require.NoError(t, db.Find(&stats).Error)
 	require.Len(t, stats, 1)
 	assert.Equal(t, 1, stats[0].Count)
-	assert.Equal(t, 22, stats[0].Quota)
+	assert.Equal(t, 220, stats[0].Quota)
 }
 
 func TestProjectASRLogsConflictingOriginalRequest(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	stream := seedASRProjectionStream(t, db, group, "host", 3_200, 22)
+	stream := seedASRProjectionStream(t, db, group, "host", 17_600, 220)
 	require.NoError(t, db.Create(&Log{RequestId: stream.RequestID, Type: LogTypeConsume,
 		UserId: group.OwnerID, TokenId: group.TokenID, Quota: 99}).Error)
 
@@ -285,12 +301,12 @@ func TestProjectASRLogsConflictingOriginalRequest(t *testing.T) {
 	assert.Zero(t, count)
 	require.NoError(t, db.First(&stream, stream.ID).Error)
 	assert.Equal(t, "pending", stream.ProjectionState)
-	assert.EqualValues(t, 22, stream.Charged)
+	assert.EqualValues(t, 220, stream.Charged)
 }
 
 func TestProjectASRLogsInvalidChargeDoesNotBlockOtherStream(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	invalid := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+	invalid := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 	require.NoError(t, db.Model(&invalid).Updates(map[string]any{
 		"reserved": int64(common.MaxQuota) + 1, "charged": int64(common.MaxQuota) + 1, "released": 0,
 	}).Error)
@@ -324,12 +340,12 @@ func TestProjectASRLogsUnavailable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, group := setupASRProjectionTest(t)
-			stream := seedASRProjectionStream(t, db, group, "host", 3_200, 22)
+			stream := seedASRProjectionStream(t, db, group, "host", 17_600, 220)
 			tc.config(t)
 			require.ErrorContains(t, ProjectASRLogs(t.Context(), 1), tc.err)
 			require.NoError(t, db.First(&stream, stream.ID).Error)
 			assert.Equal(t, "pending", stream.ProjectionState)
-			assert.EqualValues(t, 22, stream.Charged)
+			assert.EqualValues(t, 220, stream.Charged)
 			var count int64
 			require.NoError(t, db.Model(&Log{}).Count(&count).Error)
 			assert.Zero(t, count)
@@ -346,8 +362,8 @@ func TestProjectASRLogsSeparateDatabase(t *testing.T) {
 			// 两个独立 SQLite 内存库。切换库类型只检查分支，真实 ClickHouse 由矩阵覆盖。
 			LOG_DB = openASRProjectionTestDB(t, &Log{})
 			common.SetLogDatabaseType(dialect)
-			host := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
-			guest := seedASRProjectionStream(t, db, group, "guest", 1_600, 11)
+			host := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
+			guest := seedASRProjectionStream(t, db, group, "guest", 1_600, 110)
 			for range 2 {
 				require.NoError(t, ProjectASRLogs(t.Context(), 16))
 			}
@@ -368,7 +384,7 @@ func TestProjectASRLogsSeparateDatabase(t *testing.T) {
 			require.NoError(t, db.Find(&stats).Error)
 			require.Len(t, stats, 1)
 			assert.Equal(t, 2, stats[0].Count)
-			assert.Equal(t, 22, stats[0].Quota)
+			assert.Equal(t, 220, stats[0].Quota)
 			assert.Equal(t, common.MaskedSystemModelAlias, stats[0].ModelName)
 		})
 	}
@@ -376,7 +392,7 @@ func TestProjectASRLogsSeparateDatabase(t *testing.T) {
 
 func TestProjectASRLogsSeparateLostCommitReply(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 	logDB := openASRProjectionTestDB(t, &Log{})
 	wrapped, lostReply := loseASRTestCommitReply(t, logDB)
 	LOG_DB = wrapped
@@ -394,13 +410,13 @@ func TestProjectASRLogsSeparateLostCommitReply(t *testing.T) {
 	require.NoError(t, db.Find(&stats).Error)
 	require.Len(t, stats, 1)
 	assert.Equal(t, 1, stats[0].Count)
-	assert.Equal(t, 11, stats[0].Quota)
+	assert.Equal(t, 110, stats[0].Quota)
 }
 
 func TestProjectASRLogsConcurrentWorkersDuringSeparateWrite(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
 	LOG_DB = openASRProjectionTestDB(t, &Log{})
-	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 	// 第一实例已提交 sending，尚未开始日志库事务。第二实例应跳过本轮已认领的原单。
 	waiting, resume := make(chan struct{}), make(chan struct{})
 	var paused atomic.Bool
@@ -428,13 +444,13 @@ func TestProjectASRLogsConcurrentWorkersDuringSeparateWrite(t *testing.T) {
 	require.NoError(t, db.Find(&stats).Error)
 	require.Len(t, stats, 1)
 	assert.Equal(t, 1, stats[0].Count)
-	assert.Equal(t, 11, stats[0].Quota)
+	assert.Equal(t, 110, stats[0].Quota)
 }
 
 func TestProjectASRLogsSeparateUnconfirmedNeverResends(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
 	LOG_DB = openASRProjectionTestDB(t, &Log{})
-	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 	require.NoError(t, LOG_DB.Exec("CREATE TRIGGER reject_asr_log BEFORE INSERT ON logs BEGIN SELECT RAISE(ABORT, 'simulated write error'); END").Error)
 	require.ErrorContains(t, ProjectASRLogs(t.Context(), 1), "simulated write error")
 	require.NoError(t, LOG_DB.Exec("DROP TRIGGER reject_asr_log").Error)
@@ -442,7 +458,7 @@ func TestProjectASRLogsSeparateUnconfirmedNeverResends(t *testing.T) {
 	require.ErrorContains(t, ProjectASRLogs(t.Context(), 1), "unconfirmed")
 	require.NoError(t, db.First(&stream, stream.ID).Error)
 	assert.Equal(t, "sending", stream.ProjectionState)
-	assert.EqualValues(t, 11, stream.Charged)
+	assert.EqualValues(t, 110, stream.Charged)
 	logs, err := GetBillingLogsByRequestID(stream.RequestID)
 	require.NoError(t, err)
 	assert.Empty(t, logs)
@@ -456,7 +472,7 @@ func TestProjectASRLogsSeparateExportRecoveryRequiresOneMatchingLog(t *testing.T
 		t.Run(scenario, func(t *testing.T) {
 			db, group := setupASRProjectionTest(t)
 			LOG_DB = openASRProjectionTestDB(t, &Log{})
-			stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+			stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 			require.NoError(t, db.Exec("CREATE TRIGGER reject_asr_stats BEFORE INSERT ON quota_data BEGIN SELECT RAISE(ABORT, 'simulated export failure'); END").Error)
 			require.ErrorContains(t, ProjectASRLogs(t.Context(), 1), "simulated export failure")
 			require.NoError(t, db.Exec("DROP TRIGGER reject_asr_stats").Error)
@@ -480,7 +496,7 @@ func TestProjectASRLogsSeparateExportRecoveryRequiresOneMatchingLog(t *testing.T
 				require.NoError(t, err)
 				require.Len(t, stats, 1)
 				assert.Equal(t, 1, stats[0].Count)
-				assert.Equal(t, 11, stats[0].Quota)
+				assert.Equal(t, 110, stats[0].Quota)
 			} else {
 				require.ErrorContains(t, err, "conflict")
 				assert.Empty(t, stats)
@@ -498,7 +514,7 @@ func TestProjectASRLogsSeparateExportRecoveryRequiresOneMatchingLog(t *testing.T
 
 func TestProjectASRLogsAuditsOutOfRangeChargeWithoutPublishing(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
-	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 	const charge int64 = 9_007_199_254_740_993
 	require.NoError(t, db.Model(&stream).Updates(map[string]any{
 		"reserved": charge, "charged": charge, "released": 0,
@@ -526,8 +542,8 @@ func TestProjectASRLogsAuditsOutOfRangeChargeWithoutPublishing(t *testing.T) {
 func TestProjectASRLogsCanceledLookupDoesNotStarveLaterOriginal(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
 	LOG_DB = openASRProjectionTestDB(t, &Log{})
-	first := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
-	later := seedASRProjectionStream(t, db, group, "guest", 1_600, 11)
+	first := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
+	later := seedASRProjectionStream(t, db, group, "guest", 1_600, 110)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	require.NoError(t, LOG_DB.Callback().Query().Before("gorm:query").Register("asr_test:cancel_lookup", func(*gorm.DB) {
@@ -539,7 +555,7 @@ func TestProjectASRLogsCanceledLookupDoesNotStarveLaterOriginal(t *testing.T) {
 	logs, err := GetBillingLogsByRequestID(later.RequestID)
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
-	assert.Equal(t, 11, logs[0].Quota)
+	assert.Equal(t, 110, logs[0].Quota)
 	logs, err = GetBillingLogsByRequestID(first.RequestID)
 	require.NoError(t, err)
 	assert.Empty(t, logs)
@@ -548,7 +564,7 @@ func TestProjectASRLogsCanceledLookupDoesNotStarveLaterOriginal(t *testing.T) {
 func TestProjectASRLogsCanceledBeforeSeparateWriteDoesNotPublish(t *testing.T) {
 	db, group := setupASRProjectionTest(t)
 	LOG_DB = openASRProjectionTestDB(t, &Log{})
-	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+	stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	require.NoError(t, LOG_DB.Callback().Create().Before("gorm:begin_transaction").Register("asr_test:cancel_write", func(*gorm.DB) {
@@ -561,14 +577,14 @@ func TestProjectASRLogsCanceledBeforeSeparateWriteDoesNotPublish(t *testing.T) {
 	assert.Empty(t, logs)
 	require.NoError(t, db.First(&stream, stream.ID).Error)
 	assert.Equal(t, "sending", stream.ProjectionState)
-	assert.EqualValues(t, 11, stream.Charged)
+	assert.EqualValues(t, 110, stream.Charged)
 }
 
 func TestProjectASRLogsRequiresOriginalStreamIdentity(t *testing.T) {
 	for _, change := range []string{"nonstream request", "foreign projection key"} {
 		t.Run(change, func(t *testing.T) {
 			db, group := setupASRProjectionTest(t)
-			stream := seedASRProjectionStream(t, db, group, "host", 1_600, 11)
+			stream := seedASRProjectionStream(t, db, group, "host", 1_600, 110)
 			switch change {
 			case "nonstream request":
 				stream.RequestID = "test-handshake-group"

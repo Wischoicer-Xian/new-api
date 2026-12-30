@@ -93,28 +93,6 @@ func (s *ASRStore) recordSaturation(ctx context.Context, g *ASRGroup, clamp *com
 	logger.LogError(ctx, common.LogText("ASR quota saturation marker pending review request_id=%s", s.cfg.GroupRequestID))
 }
 
-// 同场同音源同价连续计算，资金来源只决定每个区间由谁支付。
-// 提前预留下一段时，要取上一段的授权终点。若前一段未送完，后一段不会产生实扣。
-func (l *asrLedger) tail(tx *gorm.DB, i int) (int64, error) {
-	r := l.lines[i]
-	if parts := l.parts[i]; len(parts) > 0 {
-		prev := parts[len(parts)-1]
-		return asrRemainder(prev.AuthorizedEnd-prev.StartSample, r.QuotaPerSecond, prev.FractionIn), nil
-	}
-	var last ASRSegment
-	res := tx.Table("realtime_asr_segments AS p").Select("p.fraction_out").
-		Joins("JOIN realtime_asr_streams AS s ON s.id=p.stream_id").
-		Joins("JOIN realtime_asr_groups AS g ON g.id=s.group_id").
-		Where("g.owner_id=? AND g.run_key=? AND g.product_code=? AND s.source=? AND s.price_key=? AND s.quota_per_second=? AND p.confirmed_end>p.start_sample",
-			l.g.OwnerID, l.g.RunKey, l.g.ProductCode, r.Source, r.PriceKey, r.QuotaPerSecond).
-		Order("g.epoch DESC, p.segment_seq DESC").Limit(1).Scan(&last)
-	return last.FractionOut, res.Error
-}
-
-func asrRemainder(n, rate, carry int64) int64 {
-	return (carry + (n%asrHz)*(rate%asrHz)) % asrHz
-}
-
 type asrOption struct {
 	f      asrFunding
 	part   ASRSegment
@@ -130,14 +108,10 @@ func (l *asrLedger) option(tx *gorm.DB, i int, f asrFunding) (asrOption, error) 
 			return asrOption{f, last, true}, nil
 		}
 	}
-	tail, err := l.tail(tx, i)
-	if err != nil {
-		return asrOption{}, err
-	}
 	var seq int64
 	if len(list) > 0 {
 		seq = list[len(list)-1].SegmentSeq
-	} else if err = tx.Model(&ASRSegment{}).Select("COALESCE(MAX(segment_seq),0)").Where("stream_id=?", line.ID).Scan(&seq).Error; err != nil {
+	} else if err := tx.Model(&ASRSegment{}).Select("COALESCE(MAX(segment_seq),0)").Where("stream_id=?", line.ID).Scan(&seq).Error; err != nil {
 		return asrOption{}, err
 	}
 	kind := "subscription"
@@ -147,20 +121,16 @@ func (l *asrLedger) option(tx *gorm.DB, i int, f asrFunding) (asrOption, error) 
 	return asrOption{f: f, part: ASRSegment{
 		StreamID: line.ID, SegmentSeq: seq + 1, FundingType: kind, SubscriptionID: f.id,
 		FundingPeriod: f.period, FundingUntil: f.until, StartSample: line.AuthorizedEnd,
-		ConfirmedEnd: line.AuthorizedEnd, AuthorizedEnd: line.AuthorizedEnd, FractionIn: tail,
-		FractionOut: tail, HourStart: l.now / asrHour * asrHour, State: "open", CreatedAt: l.now,
+		ConfirmedEnd: line.AuthorizedEnd, AuthorizedEnd: line.AuthorizedEnd,
+		HourStart: l.now / asrHour * asrHour, State: "open", CreatedAt: l.now,
 	}}, nil
 }
 
 func (o asrOption) amount(n, rate int64) (int64, error) {
-	cost, err := asrCost(o.part.AuthorizedEnd-o.part.StartSample+n, rate, o.part.FractionIn, true)
-	if err != nil {
-		return 0, err
-	}
-	if cost < o.part.Reserved {
+	if n < 0 || n > asrWindow {
 		return 0, ErrASRInvalid
 	}
-	return cost - o.part.Reserved, nil
+	return asrIntervalCost(o.part.AuthorizedEnd, o.part.AuthorizedEnd+n, rate)
 }
 
 // 同时计算两路能支付的完整短段，先临期来源，再在同一组合内二分最大长度。
@@ -190,7 +160,7 @@ func (l *asrLedger) plan(tx *gorm.DB, c ASRConfig, sources []asrFunding, remaini
 	// 达不到最小单位的零头不强行分成两笔。对称的双路如果都能用同一期，先平分。
 	var candidates [][]asrOption
 	for _, f := range sources {
-		if f.available <= 0 || f.until <= l.now {
+		if f.until <= l.now {
 			continue
 		}
 		row := make([]asrOption, len(l.lines))
@@ -198,6 +168,10 @@ func (l *asrLedger) plan(tx *gorm.DB, c ASRConfig, sources []asrFunding, remaini
 			o, e := l.option(tx, i, f)
 			if e != nil {
 				return nil, 0, 0, e
+			}
+			// 若许可停在已经担保的秒内，剩余部分仍属于原出资段。不能借别的资金续用已撤销的订阅。
+			if o.part.AuthorizedEnd%asrHz != 0 && !o.extend {
+				continue
 			}
 			row[i] = o
 		}
@@ -212,6 +186,10 @@ func (l *asrLedger) plan(tx *gorm.DB, c ASRConfig, sources []asrFunding, remaini
 			}
 			deadline := until
 			for _, o := range choice {
+				if o.part.StreamID == 0 {
+					deadline = l.now
+					break
+				}
 				deadline = min(deadline, o.f.until)
 			}
 			maxUnits := (min(asrWindow, (deadline-l.now)*16) - remaining) / u
@@ -230,7 +208,7 @@ func (l *asrLedger) plan(tx *gorm.DB, c ASRConfig, sources []asrFunding, remaini
 						affordable = false
 					}
 				}
-				if affordable && !token.UnlimitedQuota && combined > int64(token.RemainQuota) {
+				if affordable && combined > 0 && !token.UnlimitedQuota && combined > int64(token.RemainQuota) {
 					affordable = false
 					errReason = ErrASRToken
 				}
@@ -375,7 +353,7 @@ func (l *asrLedger) activate(tx *gorm.DB) (int64, error) {
 		if r.UpstreamID == "" || r.DurableEnd != 0 || r.AuthorizedEnd <= 0 || r.AuthorizedEnd > asrWindow || len(l.parts[i]) != 1 {
 			return 0, ErrASRRevoked
 		}
-		if err := l.rollHour(tx, l.parts[i]); err != nil {
+		if err := l.rollHour(tx, l.parts[i], r.QuotaPerSecond); err != nil {
 			return 0, err
 		}
 		deadline = min(deadline, l.now+(r.AuthorizedEnd+15)/16, l.parts[i][0].FundingUntil)
@@ -540,18 +518,8 @@ func (l *asrLedger) progress(tx *gorm.DB, sent map[string]int64, closing bool) e
 			if target == p.ConfirmedEnd && !closing {
 				continue
 			}
-			n := target - p.StartSample
-			due, err := asrCost(n, r.QuotaPerSecond, p.FractionIn, false)
-			if err != nil {
-				return err
-			}
-			if due < p.Charged || due > p.Reserved {
-				return ErrASRInvalid
-			}
-			r.Charged += due - p.Charged
-			p.Charged = due
+			// 持久化实发证据，尾稿到达前不实扣，也不提前释放。
 			p.ConfirmedEnd = target
-			p.FractionOut = asrRemainder(n, r.QuotaPerSecond, p.FractionIn)
 			p.UpdatedAt = l.now
 			p.Revision++
 			if err := tx.Model(&ASRSegment{}).Where("id=?", p.ID).Select("*").Updates(p).Error; err != nil {

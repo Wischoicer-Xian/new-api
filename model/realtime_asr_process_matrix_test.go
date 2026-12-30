@@ -372,7 +372,8 @@ func asr8MatrixCheckMode(t *testing.T, direct, other ASRConfig) {
 
 func asr8MatrixModes(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	t.Helper()
-	direct := asr8MatrixAccount(t, fixture, 100, 100)
+	const directBudget = asr8MatrixJointQuota + 100
+	direct := asr8MatrixAccount(t, fixture, directBudget, directBudget)
 	other := asr8MatrixManagedAccount(t, fixture+1, 100, 100, QuotaWriteInherit)
 	// 先模拟首笔前映射降级，再恢复原映射；阻断不能污染另一个进程的归属缓存。
 	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("user_id = ?", direct.OwnerID).UpdateColumn("quota_write_mode", QuotaWriteInherit).Error)
@@ -390,9 +391,9 @@ func asr8MatrixModes(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	}
 	asr8MatrixAssertQueue(t, child, other, wantDelta, 0)
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), other, wantDelta, 0)
-	asr8MatrixAssertRemaining(t, direct, 94, 94)
+	asr8MatrixAssertRemaining(t, direct, directBudget-6, directBudget-6)
 	asr8MatrixAssertRemaining(t, other, 94-2*wantDelta, 94-2*wantDelta)
-	asr8MatrixAssertCache(t, direct, 94, 94, 6)
+	asr8MatrixAssertCache(t, direct, directBudget-6, directBudget-6, 6)
 	asr8MatrixAssertCache(t, other, 94, 94, 6)
 	if common.BatchUpdateEnabled {
 		p.send(t, asr8MatrixCommand{Op: "flush"})
@@ -408,7 +409,7 @@ func asr8MatrixModes(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), other, wantDelta, 0)
 	require.NoError(t, drainBatch(t.Context()))
 	asr8MatrixAssertRemaining(t, other, 94, 94)
-	asr8MatrixAssertRemaining(t, direct, 94, 94)
+	asr8MatrixAssertRemaining(t, direct, directBudget-6, directBudget-6)
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), other, 0, 0)
 }
 
@@ -433,11 +434,11 @@ func asr8MatrixCompete(t *testing.T, p *asr8MatrixProcess, fixture int, order st
 	t.Helper()
 	wallet, limit, request := 100, 200, 60
 	if finite {
-		wallet, limit, request = 44, 22, 22
+		wallet, limit, request = 2*asr8MatrixJointQuota, asr8MatrixJointQuota, asr8MatrixJointQuota
 	}
 	cfg := asr8MatrixAccount(t, fixture, wallet, limit)
 	if !finite {
-		// 每路每秒 6，五秒联合上限 60，剩 40 时可共同购买 33 个 100 ms 单位。
+		// 每路每秒 6，五秒联合上限 60，剩 40 时只能双路各预留 3 秒。
 		cfg.QuotaPerSecond, cfg.Quote = 6, asrTestQuote(6)
 	}
 	if common.RedisEnabled {
@@ -487,11 +488,11 @@ func asr8MatrixCompete(t *testing.T, p *asr8MatrixProcess, fixture int, order st
 	ordinaryHeld, asrHeld, end := 0, request, int64(80000)
 	if ordinary.Wallet {
 		ordinaryHeld = request
-		asrHeld, end = 40, 52800
+		asrHeld, end = 36, 3*asr8MatrixSecondSamples
 	}
 	if finite {
 		require.Equal(t, ordinary.Token, ordinary.Wallet, "令牌失败不得再扣钱包")
-		end = asr8MatrixUnitSamples
+		end = asr8MatrixSecondSamples
 		if ordinary.Wallet {
 			asrHeld = 0
 			require.ErrorIs(t, asrErr, ErrASRToken)
@@ -544,7 +545,8 @@ func asr8MatrixCompete(t *testing.T, p *asr8MatrixProcess, fixture int, order st
 
 func asr8MatrixTokenPolicies(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	t.Helper()
-	cfg := asr8MatrixAccount(t, fixture, 44, 0)
+	const ordinary = 22
+	cfg := asr8MatrixAccount(t, fixture, ordinary+asr8MatrixJointQuota, 0)
 	require.NoError(t, DB.Model(&Token{}).Where("id = ?", cfg.TokenID).Update("unlimited_quota", true).Error)
 	if common.RedisEnabled {
 		asr8MatrixPrimeCache(t, cfg, 0)
@@ -572,22 +574,22 @@ func asr8MatrixTokenPolicies(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	require.EqualValues(t, 1, inFlight.ActiveCount)
 	require.Equal(t, 22, inFlight.InFlightQuota)
 	require.Zero(t, getTokenFromDB(t, sub.Id).RemainQuota)
-	p.send(t, asr8MatrixCommand{Op: "reserve", Account: cfg, Amount: 22})
+	p.send(t, asr8MatrixCommand{Op: "reserve", Account: cfg, Amount: ordinary})
 	p.receive(t, "armed")
 	p.proceed(t)
 	r := p.receive(t, "reserve")
 	require.True(t, r.Token && r.Wallet)
 	asr8MatrixAssertQueue(t, r, cfg, 0, 0)
-	asr8MatrixAssertRemaining(t, cfg, 22, -22)
+	asr8MatrixAssertRemaining(t, cfg, asr8MatrixJointQuota, -ordinary)
 	st, opened := asr8MatrixOpen(t, cfg)
 	grant, err := asrActivateFixture(t.Context(), st)
 	require.NoError(t, err)
-	asr8MatrixAssertGrant(t, opened, grant, 1600)
-	asr8MatrixAssertRemaining(t, cfg, 0, -44)
-	require.Equal(t, 44, asr8MatrixReadOwner(t, cfg).token.UsedQuota)
-	require.NoError(t, st.Close(t.Context(), map[string]int64{"host": 1600, "guest": 0}, "STOPPED"))
-	asr8MatrixAssertRemaining(t, cfg, 11, -33)
-	asr8MatrixAssertCache(t, cfg, 11, -33, 33)
+	asr8MatrixAssertGrant(t, opened, grant, asr8MatrixSecondSamples)
+	asr8MatrixAssertRemaining(t, cfg, 0, -ordinary-asr8MatrixJointQuota)
+	require.Equal(t, ordinary+asr8MatrixJointQuota, asr8MatrixReadOwner(t, cfg).token.UsedQuota)
+	require.NoError(t, st.Close(t.Context(), map[string]int64{"host": asr8MatrixUnitSamples, "guest": 0}, "STOPPED"))
+	asr8MatrixAssertRemaining(t, cfg, asr8MatrixSecondQuota, -ordinary-asr8MatrixSecondQuota)
+	asr8MatrixAssertCache(t, cfg, asr8MatrixSecondQuota, -ordinary-asr8MatrixSecondQuota, ordinary+asr8MatrixSecondQuota)
 	r = p.run(t, asr8MatrixCommand{Op: "release", Account: cfg, Amount: 22})
 	asr8MatrixAssertQueue(t, r, cfg, 0, 0)
 	quota, released, err := ReleaseTokenQuotaHold(hold.HoldID, TokenQuotaHoldReleasedByRefund)
@@ -601,18 +603,18 @@ func asr8MatrixTokenPolicies(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	after := getTokenFromDB(t, sub.Id)
 	require.Equal(t, 22, after.RemainQuota)
 	require.Zero(t, after.UsedQuota)
-	asr8MatrixAssertRemaining(t, cfg, 11, -33)
+	asr8MatrixAssertRemaining(t, cfg, asr8MatrixSecondQuota, -ordinary-asr8MatrixSecondQuota)
 	tk := asr8MatrixReadOwner(t, cfg).token
-	require.NoError(t, SettleWalletQuota(cfg.OwnerID, -22, &SettlementToken{ID: tk.Id, Key: tk.Key}))
-	asr8MatrixAssertRemaining(t, cfg, 33, -11)
-	require.Equal(t, 11, asr8MatrixReadOwner(t, cfg).token.UsedQuota)
-	asr8MatrixAssertCache(t, cfg, 33, -11, 11)
+	require.NoError(t, SettleWalletQuota(cfg.OwnerID, -ordinary, &SettlementToken{ID: tk.Id, Key: tk.Key}))
+	asr8MatrixAssertRemaining(t, cfg, ordinary+asr8MatrixSecondQuota, -asr8MatrixSecondQuota)
+	require.Equal(t, asr8MatrixSecondQuota, asr8MatrixReadOwner(t, cfg).token.UsedQuota)
+	asr8MatrixAssertCache(t, cfg, ordinary+asr8MatrixSecondQuota, -asr8MatrixSecondQuota, asr8MatrixSecondQuota)
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), cfg, 0, 0)
 }
 
 func asr8MatrixUnknownCommit(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	t.Helper()
-	cfg := asr8MatrixAccount(t, fixture, 22, 22)
+	cfg := asr8MatrixAccount(t, fixture, asr8MatrixJointQuota, asr8MatrixJointQuota)
 	st, _ := asr8MatrixOpen(t, cfg)
 	if common.RedisEnabled {
 		asr8MatrixPrimeCache(t, cfg, 0)
@@ -631,8 +633,8 @@ func asr8MatrixUnknownCommit(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	require.NoError(t, updates.Remove(hook))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	asr8MatrixAssertDenied(t, cfg, denied)
-	asr8MatrixAssertRemaining(t, cfg, 22, 22)
-	asr8MatrixAssertCache(t, cfg, 22, 22, 0)
+	asr8MatrixAssertRemaining(t, cfg, asr8MatrixJointQuota, asr8MatrixJointQuota)
+	asr8MatrixAssertCache(t, cfg, asr8MatrixJointQuota, asr8MatrixJointQuota, 0)
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), cfg, 0, 0)
 
 	// 同一组确认回滚后才重试。这次 COMMIT 成功，但调用方收不到确认。
@@ -650,7 +652,7 @@ func asr8MatrixUnknownCommit(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	require.Equal(t, "preparing", ledger.group.State)
 	require.Len(t, ledger.segments, 2)
 	for _, part := range ledger.segments {
-		require.EqualValues(t, 11, part.Reserved)
+		require.EqualValues(t, asr8MatrixSecondQuota, part.Reserved)
 		require.Zero(t, part.Charged+part.Released)
 	}
 	// 已停止新增权限的账户，原单仍必须可按凭据归属回收。
@@ -666,26 +668,26 @@ func asr8MatrixUnknownCommit(t *testing.T, p *asr8MatrixProcess, fixture int) {
 	recovered := asr8MatrixReadLedger(t, cfg)
 	require.Equal(t, "closed", recovered.group.State)
 	require.Equal(t, "LEASE_EXPIRED", recovered.group.StopReason)
-	asr8MatrixAssertRemaining(t, cfg, 22, 22)
+	asr8MatrixAssertRemaining(t, cfg, asr8MatrixJointQuota, asr8MatrixJointQuota)
 	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
 	require.Equal(t, recovered, asr8MatrixReadLedger(t, cfg))
-	asr8MatrixAssertRemaining(t, cfg, 22, 22)
+	asr8MatrixAssertRemaining(t, cfg, asr8MatrixJointQuota, asr8MatrixJointQuota)
 	receipt, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
 	require.NoError(t, err)
 	require.True(t, receipt.Final)
 	require.Len(t, receipt.Streams, 2)
 	for _, line := range receipt.Streams {
-		require.EqualValues(t, 11, line.Released)
+		require.EqualValues(t, asr8MatrixSecondQuota, line.Released)
 		require.Zero(t, line.Charged+line.Pending+line.Uncovered)
 	}
 	if common.RedisEnabled {
 		user, err := GetUserCache(cfg.OwnerID)
 		require.NoError(t, err)
-		require.Equal(t, 22, user.Quota)
+		require.Equal(t, asr8MatrixJointQuota, user.Quota)
 		tk, err := GetTokenByKey(asr8MatrixReadOwner(t, cfg).token.Key, false)
 		require.NoError(t, err)
-		require.Equal(t, 22, tk.RemainQuota)
-		asr8MatrixAssertCache(t, cfg, 22, 22, 0)
+		require.Equal(t, asr8MatrixJointQuota, tk.RemainQuota)
+		asr8MatrixAssertCache(t, cfg, asr8MatrixJointQuota, asr8MatrixJointQuota, 0)
 	}
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), cfg, 0, 0)
 }
@@ -909,7 +911,9 @@ func asr8MatrixSharedRedis(t *testing.T, p *asr8MatrixProcess, fixture int, hot 
 func asr8MatrixRecover(t *testing.T, p *asr8MatrixProcess, fixture int, crash bool) {
 	t.Helper()
 	ctx := t.Context()
-	cfg := asr8MatrixAccount(t, fixture, 1100, 1100)
+	const fullHold = 5 * asr8MatrixJointQuota
+	const budget = 2 * fullHold
+	cfg := asr8MatrixAccount(t, fixture, budget, budget)
 	if common.RedisEnabled {
 		asr8MatrixPrimeCache(t, cfg, 0)
 	}
@@ -921,11 +925,10 @@ func asr8MatrixRecover(t *testing.T, p *asr8MatrixProcess, fixture int, crash bo
 	for _, line := range before.streams {
 		require.EqualValues(t, 16000, line.DurableEnd)
 		require.EqualValues(t, 550, line.Reserved)
-		require.EqualValues(t, 110, line.Charged)
-		require.Zero(t, line.Released)
+		require.Zero(t, line.Charged+line.Released)
 	}
-	asr8MatrixAssertRemaining(t, cfg, 0, 0)
-	asr8MatrixAssertCache(t, cfg, 0, 0, 1100)
+	asr8MatrixAssertRemaining(t, cfg, budget-fullHold, budget-fullHold)
+	asr8MatrixAssertCache(t, cfg, budget-fullHold, budget-fullHold, fullHold)
 	other := cfg
 	other.GroupRequestID = common.NewRequestId()
 	second := NewASRStore(other)
@@ -938,7 +941,7 @@ func asr8MatrixRecover(t *testing.T, p *asr8MatrixProcess, fixture int, crash bo
 	}
 	require.NoError(t, ReapASR(ctx, 50))
 	require.Equal(t, before, asr8MatrixReadLedger(t, cfg), "租约未到期时不得抢占")
-	asr8MatrixAssertRemaining(t, cfg, 0, 0)
+	asr8MatrixAssertRemaining(t, cfg, budget-fullHold, budget-fullHold)
 	require.NoError(t, DB.Model(&ASRGroup{}).Where("id = ?", before.group.ID).UpdateColumn("lease_until", 1).Error)
 	if crash {
 		require.NoError(t, ReapASR(ctx, 50))
@@ -959,37 +962,52 @@ func asr8MatrixRecover(t *testing.T, p *asr8MatrixProcess, fixture int, crash bo
 		require.True(t, claimed)
 	}
 	require.NoError(t, ReapASR(ctx, 50))
-	asr8MatrixAssertRemaining(t, cfg, 880, 880)
-	asr8MatrixAssertCache(t, cfg, 880, 880, 220)
 	ledger := asr8MatrixReadLedger(t, cfg)
-	require.Equal(t, "closed", ledger.group.State)
+	pendingPerStream := 0
 	if crash {
+		pendingPerStream = asr8MatrixSecondQuota
+		require.Equal(t, "review_hold", ledger.group.State)
 		require.Equal(t, "LEASE_EXPIRED", ledger.group.StopReason)
 	} else {
+		require.Equal(t, "closed", ledger.group.State)
 		require.Equal(t, "STOPPED", ledger.group.StopReason)
-	}
-	require.Len(t, ledger.segments, 2)
-	for _, part := range ledger.segments {
-		require.Equal(t, "closed", part.State)
-		require.EqualValues(t, 550, part.Reserved)
-		require.EqualValues(t, 110, part.Charged)
-		require.EqualValues(t, 440, part.Released)
-		require.Zero(t, part.Uncovered)
 	}
 	rec, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
 	require.NoError(t, err)
-	require.True(t, rec.Final)
+	require.Equal(t, !crash, rec.Final)
 	require.Len(t, rec.Streams, 2)
 	for _, line := range rec.Streams {
 		one, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, line.RequestID)
 		require.NoError(t, err)
-		require.True(t, one.Final)
+		require.Equal(t, rec.Final, one.Final)
 		require.Equal(t, []ASRReceiptStream{line}, one.Streams)
 		require.EqualValues(t, 16000, line.ConfirmedSamples)
-		require.EqualValues(t, 110, line.Charged)
-		require.EqualValues(t, 440, line.Released)
-		require.Zero(t, line.Pending+line.Uncovered)
+		require.EqualValues(t, 1, line.BilledSeconds)
+		require.EqualValues(t, asr8MatrixSecondQuota, line.Charged)
+		require.EqualValues(t, fullHold/2, line.Reserved)
+		require.Equal(t, line.Reserved, line.Charged+line.Released+line.Pending)
+		require.Zero(t, line.Uncovered)
+		require.True(t, line.NeedsReview)
+		require.EqualValues(t, pendingPerStream, line.Pending, "只有活动进程退出时才保留未确认的一秒")
+		require.EqualValues(t, fullHold/2-asr8MatrixSecondQuota-pendingPerStream, line.Released)
 	}
+	require.Len(t, ledger.segments, 2)
+	for _, part := range ledger.segments {
+		require.EqualValues(t, fullHold/2, part.Reserved)
+		require.EqualValues(t, asr8MatrixSecondQuota, part.Charged)
+		require.EqualValues(t, fullHold/2-asr8MatrixSecondQuota-pendingPerStream, part.Released)
+		require.Zero(t, part.Uncovered)
+		if crash {
+			require.Equal(t, "open", part.State)
+			require.Zero(t, part.SettledAt)
+		} else {
+			require.Equal(t, "closed", part.State)
+		}
+	}
+	held := asr8MatrixJointQuota + 2*pendingPerStream
+	balance := budget - held
+	asr8MatrixAssertRemaining(t, cfg, balance, balance)
+	asr8MatrixAssertCache(t, cfg, balance, balance, held)
 	// 错误代次和迟到的进度不能覆盖已结位置。原代次重复关单必须幂等。
 	wrong := NewASRStore(cfg)
 	require.ErrorIs(t, wrong.Close(ctx, nil, "STOPPED"), ErrASRConflict)
@@ -998,47 +1016,57 @@ func asr8MatrixRecover(t *testing.T, p *asr8MatrixProcess, fixture int, crash bo
 	require.NoError(t, old.Close(ctx, nil, "STOPPED"))
 	require.Equal(t, ledger, asr8MatrixReadLedger(t, cfg))
 	owner := asr8MatrixReadOwner(t, cfg)
-	require.Equal(t, 220, owner.user.UsedQuota)
-	require.Equal(t, 2, owner.user.RequestCount)
-	require.Equal(t, 220, owner.token.UsedQuota)
-	require.EqualValues(t, 220, owner.channel.UsedQuota)
+	require.Equal(t, held, owner.token.UsedQuota)
+	if crash {
+		require.Zero(t, owner.user.UsedQuota)
+		require.Zero(t, owner.user.RequestCount)
+		require.Zero(t, owner.channel.UsedQuota)
+	} else {
+		require.Equal(t, asr8MatrixJointQuota, owner.user.UsedQuota)
+		require.Equal(t, 2, owner.user.RequestCount)
+		require.EqualValues(t, asr8MatrixJointQuota, owner.channel.UsedQuota)
+	}
 	_, err = second.Open(ctx, asr8MatrixIntent("other"))
 	require.NoError(t, err)
 	_, err = asrActivateFixture(ctx, second)
 	require.NoError(t, err)
 	require.NoError(t, second.Seal(ctx, nil, "STOPPED"))
 	require.NoError(t, second.Close(ctx, nil, "STOPPED"))
-	asr8MatrixAssertRemaining(t, cfg, 880, 880)
+	asr8MatrixAssertRemaining(t, cfg, balance, balance)
 	asr8MatrixAssertQueue(t, asr8MatrixQueue(), cfg, 0, 0)
-	if !common.RedisEnabled {
+	if crash && !common.RedisEnabled {
+		// 待核尾段不可作为最终原单投递，重复回收与投递都不动余额。
+		require.NoError(t, ProjectASRLogs(ctx, 200))
+		var count int64
+		require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ?", cfg.OwnerID).Count(&count).Error)
+		require.Zero(t, count)
+	} else if !common.RedisEnabled {
 		// Redis 分支的分路由随后的独立日志库矩阵统一核对。此处验证同库重投。
-		if !crash {
-			// 同库日志写入超时令投递事务回滚，已结主账保持原值。
-			const hook = "asr8qa:log_write_timeout"
-			creates := LOG_DB.Callback().Create()
-			require.NoError(t, creates.Before("gorm:create").Register(hook, func(tx *gorm.DB) {
-				if log, ok := tx.Statement.Dest.(*Log); ok && log.UserId == cfg.OwnerID {
-					tx.AddError(context.DeadlineExceeded)
-				}
-			}))
-			err = ProjectASRLogs(ctx, 200)
-			require.NoError(t, creates.Remove(hook))
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Equal(t, owner.user.Quota, asr8MatrixReadOwner(t, cfg).user.Quota)
-			for _, line := range asr8MatrixReadLedger(t, cfg).streams {
-				require.Equal(t, "pending", line.ProjectionState)
-				require.Equal(t, 1, line.RetryCount)
-				require.Positive(t, line.NextRetryAt)
+		// 同库日志写入超时令投递事务回滚，已结主账保持原值。
+		const hook = "asr8qa:log_write_timeout"
+		creates := LOG_DB.Callback().Create()
+		require.NoError(t, creates.Before("gorm:create").Register(hook, func(tx *gorm.DB) {
+			if log, ok := tx.Statement.Dest.(*Log); ok && log.UserId == cfg.OwnerID {
+				tx.AddError(context.DeadlineExceeded)
 			}
-			var count int64
-			require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ?", cfg.OwnerID).Count(&count).Error)
-			require.Zero(t, count)
-			require.NoError(t, DB.Model(&ASRStream{}).Where("group_id = ?", ledger.group.ID).
-				UpdateColumn("next_retry_at", 0).Error)
-			asr8MatrixAssertQueue(t, p.run(t, asr8MatrixCommand{Op: "project"}), cfg, 0, 0)
-			require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND type = ?", cfg.OwnerID, LogTypeConsume).Count(&count).Error)
-			require.EqualValues(t, 2, count, "子进程接手后须已投递两张原单")
+		}))
+		err = ProjectASRLogs(ctx, 200)
+		require.NoError(t, creates.Remove(hook))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, owner.user.Quota, asr8MatrixReadOwner(t, cfg).user.Quota)
+		for _, line := range asr8MatrixReadLedger(t, cfg).streams {
+			require.Equal(t, "pending", line.ProjectionState)
+			require.Equal(t, 1, line.RetryCount)
+			require.Positive(t, line.NextRetryAt)
 		}
+		var count int64
+		require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ?", cfg.OwnerID).Count(&count).Error)
+		require.Zero(t, count)
+		require.NoError(t, DB.Model(&ASRStream{}).Where("group_id = ?", ledger.group.ID).
+			UpdateColumn("next_retry_at", 0).Error)
+		asr8MatrixAssertQueue(t, p.run(t, asr8MatrixCommand{Op: "project"}), cfg, 0, 0)
+		require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND type = ?", cfg.OwnerID, LogTypeConsume).Count(&count).Error)
+		require.EqualValues(t, 2, count, "子进程接手后须已投递两张原单")
 		for range 2 {
 			require.NoError(t, ProjectASRLogs(ctx, 200))
 		}
@@ -1054,7 +1082,7 @@ func asr8MatrixRecover(t *testing.T, p *asr8MatrixProcess, fixture int, crash bo
 			Where("user_id = ?", cfg.OwnerID).Scan(&totals).Error)
 		assert.EqualValues(t, 2, totals.Calls)
 		assert.EqualValues(t, 220, totals.Quota)
-		asr8MatrixAssertRemaining(t, cfg, 880, 880)
 	}
-	t.Logf("进程退出=%t，两路各确认 16000 样本，实扣 220，释放 880", crash)
+	asr8MatrixAssertRemaining(t, cfg, balance, balance)
+	t.Logf("进程退出=%t，两路各确认 16000 样本，实扣 %d，待核 %d，释放 %d", crash, asr8MatrixJointQuota, 2*pendingPerStream, fullHold-held)
 }

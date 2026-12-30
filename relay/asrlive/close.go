@@ -12,38 +12,60 @@ import (
 type result struct {
 	ref
 	Transcript
-	err error
+}
+
+type sessionLane struct {
+	Lane
+	eofAt       time.Time // 由接收协程写入。
+	finishAt    time.Time // 由收尾协程写入。
+	finishOK    bool
+	writeFailed bool // 由会话主协程写入。
 }
 
 func (s *session) receive(ctx context.Context, r ref) {
-	for {
-		tr, err := s.lanes[r.Source].Receive(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if err == nil && (!opaqueID.MatchString(tr.ItemID) || len(tr.Text) > 64<<10 || !utf8.ValidString(tr.Text)) {
-			err = errors.New(upstreamProtocol)
-		}
-		if err != nil && s.flow.Err() == nil {
-			s.halt(laneFailure(err))
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case s.events <- result{r, tr, err}:
+	lane := s.lanes[r.Source]
+	var end error
+	for end == nil {
+		tr, err := lane.Receive(ctx)
+		switch {
+		case ctx.Err() != nil:
+			end = ctx.Err()
+		case err != nil:
+			end = err
+		case !opaqueID.MatchString(tr.ItemID) || len(tr.Text) > 64<<10 || !utf8.ValidString(tr.Text):
+			end = errors.New(upstreamProtocol)
 		default:
-			s.halt(errors.New(unavailable))
-			return
-		}
-		if err != nil {
-			return
+			select {
+			case <-ctx.Done():
+				end = ctx.Err()
+			case s.events <- result{r, tr}:
+			default:
+				end = errors.New(unavailable)
+				s.halt(end)
+			}
 		}
 	}
+	if errors.Is(end, io.EOF) {
+		lane.eofAt = time.Now()
+	}
+	if s.flow.Err() == nil {
+		s.halt(laneFailure(end))
+	}
+	if !lane.eofAt.IsZero() {
+		end = nil
+	}
+	s.reportDrainEnd(end)
 }
-func (s *session) transcript(r result, limit time.Time) error {
-	if r.err != nil {
-		return laneFailure(r.err)
+
+func (s *session) reportDrainEnd(err error) {
+	if err != nil && err.Error() == "ACCESS_REVOKED" {
+		s.drainRevoked.Store(true)
 	}
+	// 结束通知与转写分开入队，转写积压也不会丢失收尾状态。
+	s.drainEnds <- err
+}
+
+func (s *session) transcript(r result, limit time.Time) error {
 	v := event{"type": "transcript", "source": r.Source, "requestId": r.RequestID, "epoch": s.epoch, "itemId": r.ItemID, "text": r.Text, "final": r.Final}
 	if r.StartSample != nil {
 		v["startSample"] = *r.StartSample
@@ -54,41 +76,81 @@ func (s *session) transcript(r result, limit time.Time) error {
 	return s.writeBy(v, limit)
 }
 
-// 正常停发后只保留读端，逐路等到上游确认结束或共同超时。
-func (s *session) drain() error {
+// 停发后等每路结束或共同超时。一路失败或客户端写入失败时仍收取其他路的终态。
+func (s *session) drain(forward bool) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(s.parent, 1500*time.Millisecond)
 	defer cancel()
 	limit, _ := ctx.Deadline()
-	finished := make(chan error, len(s.lanes))
 	for _, l := range s.lanes {
-		s.workers.Go(func() { finished <- l.Finish(ctx) })
+		s.workers.Go(func() {
+			l.finishAt = time.Now()
+			err := l.Finish(ctx)
+			l.finishOK = err == nil && ctx.Err() == nil && time.Now().Before(limit)
+			s.reportDrainEnd(err)
+		})
 	}
 	pending := 2 * len(s.lanes)
-	for pending > 0 {
+	var failure error
+	for pending > 0 || len(s.events) > 0 {
 		var err error
 		select {
 		case <-ctx.Done():
-		case finishErr := <-finished:
-			if finishErr != nil {
-				err = laneFailure(finishErr)
-			}
+		case end := <-s.drainEnds:
 			pending--
+			if end != nil {
+				err = laneFailure(end)
+			}
 		case r := <-s.events:
-			if errors.Is(r.err, io.EOF) {
-				pending--
-			} else {
+			// 撤销后继续等上游计量，停止向客户端转发尾稿。
+			if forward && !s.drainRevoked.Load() && ctx.Err() == nil {
 				err = s.transcript(r, limit)
+				forward = err == nil
 			}
 		}
 		if ctx.Err() != nil {
-			// 本地收尾窗口用完可以结束结算，保留原停发原因。
-			return context.Cause(s.parent)
+			// 收尾窗口用完时保留已收到的终态。单纯超时沿用原停发原因。
+			if failure == nil {
+				failure = context.Cause(s.parent)
+			}
+			break
 		}
-		if err != nil {
-			return err
+		if failure == nil {
+			failure = err
 		}
 	}
-	return nil
+	if s.drainRevoked.Load() {
+		return limit, errors.New("ACCESS_REVOKED")
+	}
+	return limit, failure
+}
+
+func (s *session) finalMeters(drainLimit time.Time) map[string]Meter {
+	meters := make(map[string]Meter, len(s.lanes))
+	for _, r := range s.refs {
+		l := s.lanes[r.Source]
+		if l == nil {
+			continue
+		}
+		metered, ok := l.Lane.(MeteredLane)
+		if !ok {
+			continue
+		}
+		meter := metered.Meter()
+		if meter.RequestID != r.RequestID {
+			continue
+		}
+		// 上游按整秒计量，以已成功发送的样本向上取整为上限。
+		sent := s.sent[r.Source]
+		maxSeconds := sent / sampleRate
+		if sent%sampleRate != 0 {
+			maxSeconds++
+		}
+		meter.OutOfRange = meter.OutOfRange || meter.Seconds > maxSeconds
+		meter.Complete = meter.Complete && !meter.OutOfRange && meter.Seconds >= 0 && !l.writeFailed &&
+			l.finishOK && !l.eofAt.Before(l.finishAt) && !l.eofAt.After(drainLimit)
+		meters[r.Source] = meter
+	}
+	return meters
 }
 
 func (s *session) terminalEvent(kind, code string) event {
@@ -127,7 +189,10 @@ func (s *session) shutdown(cause error) error {
 	}
 	active := s.phase.Load() == live
 	graceful := code == stopped || code == exhausted || code == tokenLimit || code == grantExpired
+	upstreamFailed := code == upstreamUnavailable || code == upstreamProtocol || code == upstreamAuth ||
+		code == upstreamPayment || code == upstreamRateLimited
 	var failure error
+	var drainLimit time.Time
 	if code != stopped {
 		failure = errors.New(code)
 		if !active || !graceful {
@@ -148,8 +213,11 @@ func (s *session) shutdown(cause error) error {
 		}
 		if err := s.write(s.terminalEvent("stopped", stoppedCode)); err != nil {
 			failure = err
-		} else if active && graceful {
-			if err := s.drain(); err != nil {
+		} else if active && (graceful || upstreamFailed) {
+			// 活跃时某路上游先出错，仍尝试收齐另一路的计量。错误停发后不转发转写。
+			var err error
+			drainLimit, err = s.drain(graceful)
+			if err != nil && graceful {
 				failure = err
 				if (code != exhausted && code != tokenLimit) || publicCode(err) == "ACCESS_REVOKED" {
 					code = publicCode(err)
@@ -166,7 +234,12 @@ func (s *session) shutdown(cause error) error {
 	s.workers.Wait()
 	if s.opened {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(s.parent), 3*time.Second)
-		err := s.store.Close(ctx, maps.Clone(s.sent), code)
+		var err error
+		if metered, ok := s.store.(MeteredStore); ok {
+			err = metered.CloseMetered(ctx, maps.Clone(s.sent), code, s.finalMeters(drainLimit))
+		} else {
+			err = s.store.Close(ctx, maps.Clone(s.sent), code)
+		}
 		cancel()
 		if err != nil {
 			_ = s.writeError(settlementPending)
