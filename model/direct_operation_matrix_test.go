@@ -1120,8 +1120,75 @@ func testDirectOperationMixedLoad(t *testing.T) {
 		asr8MatrixAssertCache(t, account.cfg, budget-legacySpent, budget-legacySpent, legacySpent)
 		asr8MatrixAssertQueue(t, asr8MatrixQueue(), account.cfg, 0, 0)
 	}
-	directOperationMatrixAssertFunds(t, orphan, budget-22, budget-22, 22, 22, 2)
-	require.Equal(t, "LEASE_EXPIRED", asr8MatrixReadLedger(t, orphan).group.StopReason)
+	checkMixedLoadASRRecovery(t, orphan, budget)
+	if t.Failed() {
+		return
+	}
 	t.Logf("资金核对通过 已结回答=%d 已退回答=%d 已回收转写组=1 存量请求=%d", roomCount*answersPerRoom,
 		roomCount, legacyCount*legacyRequests)
+}
+
+// 两路各有 100 毫秒的实发证据，确认下一检查点前退出。先核对原单与冻结，
+// 再用不同的证据分别释放、结清。账户已结统计只在相应分路终结时增加一次。
+func checkMixedLoadASRRecovery(t *testing.T, cfg ASRConfig, budget int) {
+	t.Helper()
+	ctx := t.Context()
+	rate := int(cfg.QuotaPerSecond)
+	const sent int64 = 1600
+	read := func() ASRReceipt {
+		r, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+		require.NoError(t, err)
+		require.Len(t, r.Streams, 2)
+		return r
+	}
+	funds := func(used, billed, calls int) {
+		directOperationMatrixAssertFunds(t, cfg, budget-used, budget-used, used, billed, calls)
+		asr8MatrixAssertCache(t, cfg, budget-used, budget-used, used)
+	}
+	before := read()
+	require.False(t, before.Final)
+	require.Equal(t, asrReviewHold, before.State)
+	require.Equal(t, "LEASE_EXPIRED", asr8MatrixReadLedger(t, cfg).group.StopReason)
+	for _, line := range before.Streams {
+		require.Equal(t, asrReviewHold, line.BillingBasis)
+		require.True(t, line.NeedsReview)
+		require.Equal(t, sent, line.ConfirmedSamples)
+		require.EqualValues(t, 5*rate, line.Reserved)
+		require.EqualValues(t, rate, line.Charged)
+		require.EqualValues(t, rate, line.Pending)
+		require.EqualValues(t, 3*rate, line.Released)
+		require.Zero(t, line.Uncovered)
+	}
+	funds(4*rate, 0, 0)
+	admin, _ := directReviewFixture(t, DirectOperation{UserID: cfg.OwnerID})
+	for i, line := range before.Streams {
+		approved := sent
+		if i == 1 {
+			approved = asrHz + 1
+		}
+		proof := sha256.Sum256([]byte(fmt.Sprintf("fixture/%s/%d", line.RequestID, approved)))
+		decision := ASRReviewDecision{OwnerID: cfg.OwnerID, TokenID: cfg.TokenID, GroupRequestID: cfg.GroupRequestID,
+			RequestID: line.RequestID, ConfirmedSamples: sent, PossibleSamples: sent + asrHz, SentSamples: approved, EvidenceDigest: fmt.Sprintf("%x", proof)}
+		require.NoError(t, ResolveReviewedASRStream(ctx, admin, decision))
+		result := read()
+		done := result.Streams[i]
+		require.Equal(t, line.RequestID, done.RequestID)
+		require.Equal(t, approved, done.ConfirmedSamples)
+		require.Zero(t, done.Pending)
+		require.Zero(t, done.Uncovered)
+		require.EqualValues(t, (i+1)*rate, done.Charged)
+		require.EqualValues(t, (4-i)*rate, done.Released)
+		require.Equal(t, i == 1, result.Final)
+		if i == 0 {
+			require.Equal(t, before.Streams[1], result.Streams[1])
+		} else {
+			require.Equal(t, "closed", result.State)
+		}
+		require.NoError(t, ResolveReviewedASRStream(ctx, admin, decision))
+		decision.SentSamples++
+		require.ErrorIs(t, ResolveReviewedASRStream(ctx, admin, decision), ErrASRConflict)
+		require.NoError(t, ReapASR(ctx, 10))
+		require.Equal(t, result, read())
+		funds(3*rate, (1+2*i)*rate, 1+i)
+	}
 }
