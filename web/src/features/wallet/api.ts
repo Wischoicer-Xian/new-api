@@ -42,7 +42,6 @@ import type {
   WaffoPancakePaymentRequest,
   WaffoPancakePaymentResponse,
   WischoicerCreateRechargeRequest,
-  WischoicerRechargePromotionResponse,
 } from './types'
 
 // ============================================================================
@@ -259,12 +258,10 @@ export async function completeOrder(
 // the hook can map the server's already-safe user messages; polling/recovery
 // requests pass `disableDuplicate` to bypass GET de-duplication.
 //
-// #244: the legacy order routes (POST/GET /api/wallet/recharges,
-// GET /api/wallet/recharges/:orderNo) are REMOVED by default (server switch
-// WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED, default OFF). The legacy POST stays
-// here ONLY for the explicit compat mode the capabilities endpoint reports
-// (unifiedAvailable:false + legacyAvailable:true); listing and detail reads
-// go through the new read-only recharge-history routes below.
+// C-RBR-003: the legacy order routes (POST/GET /api/wallet/recharges,
+// GET /api/wallet/recharges/:orderNo) and GET /api/wallet/recharges/promotion
+// are permanently removed — never called here. Only unified order endpoints
+// plus the read-only capabilities and recharge-history routes are used.
 //
 // Every call in this section resolves {status, body} (`callWischoicerWallet`,
 // status 0 when no response arrived) and never rejects on an HTTP error: the
@@ -274,31 +271,8 @@ export async function completeOrder(
 // ============================================================================
 
 /**
- * Create (or idempotently re-fetch) a legacy WeChat Native recharge order.
- * #244: ONLY called in explicit legacy compat mode (capabilities report
- * unifiedAvailable:false AND legacyAvailable:true). Never a fallback.
- *
- * Resolves `{status, body}` on every HTTP outcome like the other wallet
- * calls: the caller must tell an authoritative refusal (4xx — the server
- * states no order exists under the request key) from an unknown result
- * (timeout / network / 5xx — the order may already be persisted), and the
- * HTTP status is the only carrier of that distinction on this envelope.
- * Only a non-HTTP failure rejects.
- */
-export async function createWischoicerRecharge(
-  request: WischoicerCreateRechargeRequest
-): Promise<WischoicerWalletCall> {
-  return callWischoicerWallet(() =>
-    api.post('/api/wallet/recharges', request, {
-      skipBusinessError: true,
-      skipErrorHandler: true,
-    } as Record<string, unknown>)
-  )
-}
-
-/**
  * Read the recharge ordering capabilities (#244,
- * GET /api/wallet/recharge-capabilities): `unifiedAvailable` / `legacyAvailable`.
+ * GET /api/wallet/recharge-capabilities): `unifiedAvailable` (legacyAvailable ignored).
  * The hook must fail closed on anything but a 200 success envelope, so this
  * resolves {status, body} like the unified calls — it never throws on HTTP
  * error statuses. Never cached (no-store on the server; `disableDuplicate`
@@ -343,10 +317,9 @@ export async function listWischoicerRechargeHistory(
 }
 
 /**
- * Read a single recharge order from the new history detail endpoint (#244,
- * GET /api/wallet/recharge-history/:orderNo) — the replacement for the removed
- * legacy order GET, used for legacy-origin order recovery and polling. The
- * detail carries `codeUrl` for a still-valid legacy pending order.
+ * Read a single recharge order from the read-only history detail endpoint
+ * (GET /api/wallet/recharge-history/:orderNo), used for history and recovery
+ * of pre-existing orders. The detail carries `codeUrl` if still valid.
  */
 export async function getWischoicerRechargeHistoryDetail(
   orderNo: string
@@ -360,27 +333,12 @@ export async function getWischoicerRechargeHistoryDetail(
   )
 }
 
-/**
- * Read the current recharge promotion config (read-only, fail-closed). A
- * non-success response means pricing is unavailable: callers must disable
- * ordering rather than assume a default discount.
- */
-export async function getWischoicerRechargePromotion(): Promise<WischoicerRechargePromotionResponse> {
-  const res = await api.get('/api/wallet/recharges/promotion', {
-    skipBusinessError: true,
-    skipErrorHandler: true,
-    disableDuplicate: true,
-  } as Record<string, unknown>)
-  return res.data
-}
-
 // ============================================================================
 // Wischoicer unified checkout (#125) — `/api/wallet/unified-recharges*`.
 //
 // The unified façade speaks the flat WAC protocol (no success/data envelope),
 // and the hook must distinguish HTTP 404 (façade unmounted) from business
-// errors. #244: a 404 or ANY other unified failure is final — the legacy POST
-// is never a fallback. So these calls resolve BOTH success and failure into a
+// errors. A 404 or ANY other unified failure is final — there is no other chain. So these calls resolve BOTH success and failure into a
 // plain {status, body} result instead of throwing.
 // ============================================================================
 
@@ -418,8 +376,8 @@ async function callWischoicerWallet(
 
 /**
  * Create (or idempotently re-fetch) a unified-checkout recharge order. 201 =
- * order resource object; every other status (incl. 404) is a final failure —
- * the caller never falls back to legacy (#244).
+ * order resource object; every other status (incl. 404) is a final failure
+ * (the only checkout chain).
  */
 export async function createWischoicerUnifiedRecharge(
   request: WischoicerCreateRechargeRequest
@@ -439,14 +397,11 @@ export async function getWischoicerUnifiedRecharge(
   orderNo: string
 ): Promise<WischoicerWalletCall> {
   return callWischoicerWallet(() =>
-    api.get(
-      `/api/wallet/unified-recharges/${encodeURIComponent(orderNo)}`,
-      {
+    api.get(`/api/wallet/unified-recharges/${encodeURIComponent(orderNo)}`, {
         skipBusinessError: true,
         skipErrorHandler: true,
         disableDuplicate: true,
-      } as Record<string, unknown>
-    )
+    } as Record<string, unknown>)
   )
 }
 

@@ -25,7 +25,6 @@ import {
   formatCentsAsYuan,
   rechargeSavingsCents,
   type WischoicerRechargePhase,
-  type WischoicerRechargePromotion,
   type WischoicerWalletRechargeView,
 } from './wischoicer-recharge'
 
@@ -92,25 +91,6 @@ export function getWischoicerPhaseStatus(
         hint: t('Updating order status, please wait'),
       }
   }
-}
-
-/** Whether the read-only promotion config describes a live campaign. */
-export function hasActiveRechargePromotion(
-  promotion: WischoicerRechargePromotion | null
-): boolean {
-  return !!promotion?.active && promotion.discountBasisPoints !== 10000
-}
-
-/** 活动截止时间文案（Unix 秒）。只展示服务端给的截止时间。 */
-export function formatPromotionEndAt(
-  endAt: number | undefined,
-  t: TFunction
-): string {
-  if (typeof endAt !== 'number') return ''
-  // 用本地可读格式，不做折扣或金额推算。
-  return t('Promotion ends at {{time}}', {
-    time: new Date(endAt * 1000).toLocaleString(),
-  })
 }
 
 /** 订单展示口径：充值余额、微信实付、本次节省（全部来自服务端权威字段）。 */

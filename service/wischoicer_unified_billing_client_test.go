@@ -157,7 +157,7 @@ func TestUnifiedBillingClient_CreateOrder_FlatErrorBodies(t *testing.T) {
 
 // TestUnifiedBillingClient_CreateOrder_NonJSON404NeverOrderNotFound 钉住 #123 复审
 // I1：create 路径遇到无 JSON 体的 404（billing 新链路路由未挂载，如
-// BILLING_PAY_ORDERS_ENABLED=false）绝不按 legacy billingCodeForStatus 推成
+// 查询未就绪总闸关闭）绝不按 HTTP 状态推成
 // ORDER_NOT_FOUND——保持 Code 为空、非可重试，由 façade 归 503 SERVICE_UNAVAILABLE。
 func TestUnifiedBillingClient_CreateOrder_NonJSON404NeverOrderNotFound(t *testing.T) {
 	var attempts int32

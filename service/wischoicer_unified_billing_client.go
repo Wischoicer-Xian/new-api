@@ -23,7 +23,7 @@ import (
 // X-Internal-Service-Token（Token A current）——billing 侧把 Token A 作为
 // productId="token" 的兼容位注入内部链绑定表，无新增 secret（subtract before you add）。
 //
-// 与旧 Token A client（wischoicer_billing_client.go，/internal/new-api/v1/*）的差异：
+// 与已删除的旧 Token A client（/internal/new-api/v1/*）的差异：
 //   - 协议是 WAC 平铺：成功直接返回资源对象，失败返回平铺 {code,message}，
 //     绝无 {success,data} 信封（§L.1 4) #116 覆盖表）。
 //   - 幂等键由 Billing 按 (boundProductId, clientRequestId) 与
@@ -203,8 +203,7 @@ const (
 )
 
 // WischoicerUnifiedBillingClient 是 new-api 调 billing 新链路的 client 契约。
-// 与旧 WischoicerBillingClient 刻意保持独立接口：旧接口实现（含测试 mock）
-// 不受新方法影响，两条链路可以独立回退。
+// 对接 billing 统一链路 /internal/billing/**（平铺 WAC 协议）。
 type WischoicerUnifiedBillingClient interface {
 	CreateUnifiedOrder(ctx context.Context, req BillingUnifiedCreateOrderRequest) (*BillingUnifiedOrder, error)
 	ListUnifiedSkus(ctx context.Context) (*BillingUnifiedSkuPage, error)
@@ -227,9 +226,9 @@ type httpUnifiedBillingClient struct {
 }
 
 // NewWischoicerUnifiedBillingClient 用解析后的 Token A current + billing 基址构造
-// 新链路 client。复用旧链路的配置解析与 fail-closed 前提
-// （WischoicerWalletRechargeEnabled：Token A current 与 loopback 基址齐备），
-// 新链路路由是否挂载再叠加 WischoicerUnifiedRechargeEnabled 开关。
+// 统一链路 client。复用钱包 façade 的配置解析与 fail-closed 前提
+// （WischoicerWalletRechargeEnabled：Token A current 与 loopback 基址齐备）；
+// 路由挂载无额外开关（C-RBR-003）。
 func NewWischoicerUnifiedBillingClient() WischoicerUnifiedBillingClient {
 	return &httpUnifiedBillingClient{
 		baseURL: common.WischoicerBillingBaseURL,
@@ -340,6 +339,41 @@ func (c *httpUnifiedBillingClient) CreateUnifiedPaymentAttempt(ctx context.Conte
 
 // billingFlatError 是 billing 新链路的平铺错误体（WAC-401：{code,message}）。
 // RetryAfter 仅出现在 409 ATTEMPT_SWITCH_IN_PROGRESS（#120 换码协议）。
+const (
+	billingInternalTokenHeader = "X-Internal-Service-Token"
+
+	BillingErrInvalidArgument = "INVALID_ARGUMENT"
+	BillingErrUnauthorized    = "UNAUTHORIZED"
+	BillingErrOrderNotFound   = "ORDER_NOT_FOUND"
+)
+
+// BillingRechargeError 是 billing 内部订单接口的业务/传输错误。
+//   - Code：billing 返回的稳定错误码（传输/解析错误时为空）。
+//   - Message：billing 返回的 message，仅供日志/审计，绝不透传浏览器。
+//   - Retryable：429/5xx/网络超时/空坏响应为 true；4xx 业务终态为 false。
+type BillingRechargeError struct {
+	HTTPStatus int
+	Code       string
+	Message    string
+	Retryable  bool
+	// RetryAfterSeconds 是 billing 明确给出的建议退避秒数（#125 换码 409
+	// ATTEMPT_SWITCH_IN_PROGRESS 的 retryAfter 字段，镜像真实调度退避）。
+	// 仅新链路取码路径填充；legacy 解析路径不读此字段，保持零影响。
+	RetryAfterSeconds int64
+}
+
+func (e *BillingRechargeError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("billing recharge error: http=%d code=%s", e.HTTPStatus, e.Code)
+	}
+	return fmt.Sprintf("billing recharge error: http=%d (transport/parse)", e.HTTPStatus)
+}
+
+// isBillingStatusRetryable 判定 HTTP 状态是否属于「结果未知/暂不可用」可重试类。
+func isBillingStatusRetryable(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
+}
+
 type billingFlatError struct {
 	Code       string `json:"code"`
 	Message    string `json:"message"`

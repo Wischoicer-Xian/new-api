@@ -19,10 +19,10 @@ import (
 // Wischoicer 钱包只读能力与充值历史（#244）— 浏览器 ↔ new-api 钱包
 // ---------------------------------------------------------------------------
 //
-// 旧建单 / 旧列表 / 旧详情三条路由默认撤下（WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED，
-// 默认关）。钱包不再拿旧列表探活，也不再用旧详情查单，改走这里的三个只读端点：
+// 旧建单 / 旧列表 / 旧详情 / 旧活动路由已彻底退场（C-RBR-003）。钱包改走这里的
+// 只读端点（unifiedAvailable 只反映钱包 façade 是否挂载，legacyAvailable 恒 false）：
 //
-//	GET /api/wallet/recharge-capabilities          → {unifiedAvailable, legacyAvailable}
+//	GET /api/wallet/recharge-capabilities          → {unifiedAvailable, legacyAvailable: false}
 //	GET /api/wallet/recharge-history?cursor=&limit= → {items, nextCursor}
 //	GET /api/wallet/recharge-history/:orderNo       → 单个安全订单视图
 //
@@ -69,21 +69,18 @@ type walletRechargeCapabilitiesView struct {
 
 // GetWischoicerWalletRechargeCapabilities — GET /api/wallet/recharge-capabilities
 //
-// 会话只读的能力接口，取代「旧列表探活」：前端据此决定走统一、走显式兼容的旧入口，
-// 或两者都不可用时收起充值入口。两个布尔与路由挂载读同一份真值表
-// （common.ResolveWischoicerRechargePosture），不存在「能力说有、路由没有」的缝。
+// 会话只读的能力接口：unifiedAvailable 等于钱包 façade 是否挂载（与统一路由挂载
+// 条件同一变量，不存在「能力说有、路由没有」的缝）；legacyAvailable 恒 false。
 func GetWischoicerWalletRechargeCapabilities(c *gin.Context) {
 	if c.GetInt("id") <= 0 {
 		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
 		return
 	}
-	posture := common.ResolveWischoicerRechargePosture(
-		common.WischoicerWalletRechargeEnabled, common.WischoicerUnifiedRechargeEnabled, common.WischoicerLegacyOrderRoutesEnabled)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": walletRechargeCapabilitiesView{
-			UnifiedAvailable: posture.UnifiedAvailable,
-			LegacyAvailable:  posture.LegacyAvailable,
+			UnifiedAvailable: common.WischoicerWalletRechargeEnabled,
+			LegacyAvailable:  false,
 		},
 	})
 }

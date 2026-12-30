@@ -110,12 +110,8 @@ func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
 	// 钱包 façade 按 Token A 配置条件挂载；这里强制挂上，它的 PAT 规则才会被下面的覆盖断言到。
 	walletRechargeEnabled := common.WischoicerWalletRechargeEnabled
 	common.WischoicerWalletRechargeEnabled = true
-	// #244：旧建单/列表/详情另受 K 门控，这里同样强制挂上，三条旧路由的 PAT 规则才被覆盖断言到。
-	legacyOrderRoutesEnabled := common.WischoicerLegacyOrderRoutesEnabled
-	common.WischoicerLegacyOrderRoutesEnabled = true
 	t.Cleanup(func() {
 		common.WischoicerWalletRechargeEnabled = walletRechargeEnabled
-		common.WischoicerLegacyOrderRoutesEnabled = legacyOrderRoutesEnabled
 	})
 	subGrantEnabled := common.WischoicerSubscriptionGrantEnabled
 	common.WischoicerSubscriptionGrantEnabled = true
@@ -277,12 +273,8 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 // 规则写松一条，就是把充值或建 Key 的权限交给了不该有的令牌。
 func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
 	want := map[string]string{
-		"POST /api/wallet/recharges":                "wallet:write",
-		"GET /api/wallet/recharges":                 "wallet:read",
 		"GET /api/wallet/recharges/config":          "wallet:read",
-		"GET /api/wallet/recharges/promotion":       "wallet:read",
 		"GET /api/wallet/recharges/solvency":        "wallet:read",
-		"GET /api/wallet/recharges/:orderNo":        "wallet:read",
 		"GET /api/wallet/recharges/:orderNo/credit": "wallet:read",
 		// #244 只读能力与充值历史：取代旧列表/旧详情的机器只读路径，按 wallet:read 显式登记。
 		"GET /api/wallet/recharge-capabilities":     "wallet:read",
@@ -297,6 +289,17 @@ func TestAccessTokenRouteRules_WischoicerMachineRoutes(t *testing.T) {
 		rule, declared := middleware.AccessTokenRouteRule(key)
 		require.True(t, declared, "%s must be declared", key)
 		assert.Equal(t, scope, rule.Scope(), key)
+	}
+	// 统一收银台三端点只走浏览器会话：任何访问令牌（含 legacy）一律拒绝，绝不因
+	// 未声明而放行。
+	for _, key := range []string{
+		"POST /api/wallet/unified-recharges",
+		"GET /api/wallet/unified-recharges/:orderNo",
+		"POST /api/wallet/unified-recharges/:orderNo/payment-attempts",
+	} {
+		rule, declared := middleware.AccessTokenRouteRule(key)
+		require.True(t, declared, "%s must be declared", key)
+		assert.Equal(t, "session", rule.Kind(), key)
 	}
 }
 
