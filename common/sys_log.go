@@ -45,6 +45,16 @@ func SysLog(s string) {
 	LogWriterMu.RUnlock()
 }
 
+// SysWarn writes a startup-time configuration warning to the error stream with
+// the WARN tag of logger.LogWarn (common cannot import logger: logger imports
+// common). Callers pass a category, never the raw configuration value.
+func SysWarn(s string) {
+	t := time.Now()
+	LogWriterMu.RLock()
+	_, _ = fmt.Fprintf(gin.DefaultErrorWriter, "[WARN] %v | %s \n", t.Format("2006/01/02 - 15:04:05"), s)
+	LogWriterMu.RUnlock()
+}
+
 func SysError(s string) {
 	t := time.Now()
 	LogWriterMu.RLock()

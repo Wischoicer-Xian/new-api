@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { WISCHOICER_PENDING_RECHARGE_KEY } from '@/features/wallet/lib/wischoicer-recharge'
 import { THEME_STORAGE_KEYS } from '@/lib/theme-storage'
 
 const FRONTEND_CACHE_VERSION = 'default-v1'
@@ -28,6 +29,17 @@ const PRESERVED_LOCAL_STORAGE_KEYS = new Set([
   'aff',
   'oauth:binding:result',
 ])
+
+function isPreservedLocalStorageKey(key: string): boolean {
+  if (PRESERVED_LOCAL_STORAGE_KEYS.has(key)) return true
+  // A recharge intent is durable state, not UI cache: its request key is the
+  // only pointer to an order that may already exist (#244). One slot per
+  // logged-in user, plus the previous build's single slot.
+  return (
+    key === WISCHOICER_PENDING_RECHARGE_KEY ||
+    key.startsWith(`${WISCHOICER_PENDING_RECHARGE_KEY}:`)
+  )
+}
 
 export function initializeFrontendCache(): void {
   if (typeof window === 'undefined') return
@@ -52,7 +64,7 @@ function clearLocalUiCache(): void {
   const keysToRemove: string[] = []
   for (let index = 0; index < window.localStorage.length; index += 1) {
     const key = window.localStorage.key(index)
-    if (key && !PRESERVED_LOCAL_STORAGE_KEYS.has(key)) {
+    if (key && !isPreservedLocalStorageKey(key)) {
       keysToRemove.push(key)
     }
   }

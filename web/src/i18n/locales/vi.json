@@ -7919,6 +7919,9 @@
     "This payment has been refunded to your WeChat account.": "Khoản thanh toán này đã được hoàn lại vào tài khoản WeChat của bạn.",
     "The QR code is not ready yet. Fetch it to continue.": "Mã QR chưa sẵn sàng. Hãy lấy mã để tiếp tục.",
     "Get QR code": "Lấy mã QR",
-    "Retrying in {{seconds}}s": "Thử lại sau {{seconds}} giây"
+    "Retrying in {{seconds}}s": "Thử lại sau {{seconds}} giây",
+    "Recharge is temporarily unavailable, please try again later": "Nạp tiền tạm thời không khả dụng, vui lòng thử lại sau",
+    "Your previous recharge is pending verification. Please check your recharge history or contact support.": "Khoản nạp trước đó của bạn đang được xác minh. Vui lòng kiểm tra lịch sử nạp tiền hoặc liên hệ bộ phận hỗ trợ.",
+    "Recharge history is temporarily unavailable, please try again later": "Lịch sử nạp tiền tạm thời không khả dụng, vui lòng thử lại sau"
   }
 }

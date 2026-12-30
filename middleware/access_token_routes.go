@@ -235,6 +235,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/wallet/recharges/solvency":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo/credit": accessTokenScopeRule("wallet:read"),
+	// router/api-router.go: /api/wallet（#244 只读能力与充值历史：会话或持 wallet:read 的 Scoped PAT）
+	"GET /api/wallet/recharge-capabilities":     accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharge-history":          accessTokenScopeRule("wallet:read"),
+	"GET /api/wallet/recharge-history/:orderNo": accessTokenScopeRule("wallet:read"),
 	// router/api-router.go: /api/token
 	"GET /api/token/":                  accessTokenScopeRule("api_key:read"),
 	"GET /api/token/search":            accessTokenScopeRule("api_key:read"),

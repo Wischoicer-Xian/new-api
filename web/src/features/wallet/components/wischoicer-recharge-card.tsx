@@ -32,6 +32,7 @@ import {
   WISCHOICER_RECHARGE_TIERS_CENTS,
   WISCHOICER_UNIFIED_MAX_CENTS,
   WISCHOICER_UNIFIED_MIN_CENTS,
+  formatCentsAsYuan,
   isWischoicerRechargeTerminal,
 } from '../lib/wischoicer-recharge'
 import {
@@ -57,18 +58,58 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
 
   const recharge = useWischoicerRecharge(props.onRechargeSuccess)
 
-  // While availability is being probed, or once probed as unavailable (the
-  // wallet façade is fail-closed until Token A + billing base URL are set), the
-  // WeChat Native section stays hidden so legacy payment methods are unaffected.
-  if (recharge.available !== true) {
+  // #244 read-only stop-order (wallet mounted, unified off, legacy compat
+  // off): the server withdrew BOTH ordering chains but kept the read-only
+  // history. Ordering is impossible — yet the section must not disappear:
+  // history and any stock in-flight order stay visible, and nothing may be
+  // created or switched.
+  const caps = recharge.capabilities
+  const readOnly =
+    caps !== null && !caps.unifiedAvailable && !caps.legacyAvailable
+
+  // #244: a held key-only UNIFIED intent may only be re-POSTed as the identical
+  // request (same key / channel / amount — idempotent). Any other held intent
+  // forbids ordering outright; mount recovery in flight blocks it until the
+  // intent is either resolved or held. #244 R3: a held intent that cannot be
+  // shown to be the current user's is never re-POSTed, not even as the
+  // identical request — offering that retry would only ever fail. Nor while
+  // the unified chain is off: the hook refuses the re-POST and never re-routes
+  // a unified intent to the legacy chain.
+  const held = recharge.heldIntent
+  const unifiedRetryOnly =
+    held?.reason === 'unknown-result' &&
+    held.channel === 'unified' &&
+    !held.unattributed &&
+    caps?.unifiedAvailable === true
+      ? held
+      : null
+  // Pre-fill the amount so the visible "Recharge" sends exactly the kept
+  // request. React's "adjust state during render" reset (the QR dialog's
+  // pattern): re-armed only when a different intent is held, so the user's
+  // own edits are not overwritten on every render.
+  const [prefilledIntent, setPrefilledIntent] = useState<string | null>(null)
+  if (prefilledIntent !== (unifiedRetryOnly?.clientRequestId ?? null)) {
+    setPrefilledIntent(unifiedRetryOnly?.clientRequestId ?? null)
+    if (unifiedRetryOnly) {
+      setAmountYuan(String(unifiedRetryOnly.amountCents / 100))
+    }
+  }
+
+  // While availability is being probed (null), or once probed without a
+  // readable answer (the wallet façade is fail-closed; capabilities 404 / 5xx
+  // / malformed), the WeChat Native section stays hidden so legacy payment
+  // methods are unaffected.
+  if (recharge.available !== true && !readOnly) {
     return null
   }
 
-  // #125 R1 (I-1): capability posture. Unknown / available → unified posture
-  // (quick-fill + custom whole-yuan input); this session saw a 404 → legacy
-  // posture (six tiers order directly, no custom input), so the UI never
-  // invites amounts the active legacy gate will reject.
-  const legacyPosture = recharge.unifiedAvailable === false
+  // #244: capability posture. Unified available → unified posture (quick-fill
+  // + custom whole-yuan input); explicit compat mode (unified off, legacy on)
+  // → legacy posture (six tiers order directly, no custom input), so the UI
+  // never invites amounts the legacy gate will reject.
+  const legacyPosture = recharge.capabilities
+    ? !recharge.capabilities.unifiedAvailable
+    : false
 
   const handleQuickPick = (cents: number) => {
     if (legacyPosture) {
@@ -104,7 +145,14 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
     ? getWischoicerRechargeAmountLines(recharge.order)
     : null
   const orderingDisabled =
-    recharge.creating || recharge.promotionUnavailable || recharge.promotionLoading
+    recharge.creating ||
+    recharge.promotionUnavailable ||
+    recharge.promotionLoading ||
+    recharge.recovering ||
+    (held !== null && !unifiedRetryOnly)
+  // #244: the identical unified re-POST is the one permitted request for a
+  // held key-only unified intent — any other amount is refused.
+  const heldAmountCents = unifiedRetryOnly ? unifiedRetryOnly.amountCents : null
   const hasActiveOrder =
     !!recharge.order && !isWischoicerRechargeTerminal(recharge.phase)
   const status = recharge.order
@@ -129,89 +177,103 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
         }
       >
         <div className='flex flex-col gap-4'>
-          <div className='grid grid-cols-3 gap-2 sm:grid-cols-6'>
-            {WISCHOICER_RECHARGE_TIERS_CENTS.map((cents) => (
-              <Button
-                key={cents}
-                variant='outline'
-                disabled={orderingDisabled}
-                onClick={() => handleQuickPick(cents)}
-                className='h-12 text-base font-semibold'
-              >
-                ¥{cents / 100}
-              </Button>
-            ))}
-          </div>
-
-          {legacyPosture ? null : (
-            <div className='grid grid-cols-[minmax(0,1fr)_auto] gap-2'>
-              <Input
-                id='wischoicer-recharge-amount'
-                type='number'
-                inputMode='numeric'
-                min={1}
-                max={100000}
-                step={1}
-                value={amountYuan}
-                onChange={(e) => {
-                  setAmountYuan(e.target.value)
-                  recharge.clearError()
-                }}
-                placeholder={t('Custom amount (¥1 - ¥100000)')}
-                aria-label={t('Custom amount (¥1 - ¥100000)')}
-                className='h-12 text-base'
-              />
-              <Button
-                onClick={() => void handleRecharge()}
-                disabled={
-                  orderingDisabled ||
-                  amountYuan.trim() === '' ||
-                  !Number.isInteger(Number(amountYuan)) ||
-                  Number(amountYuan) < 1 ||
-                  Number(amountYuan) > 100000
-                }
-                className='h-12 px-6 text-base font-semibold'
-              >
-                {recharge.creating ? (
-                  <Loader2 className='h-4 w-4 animate-spin' />
-                ) : null}
-                {t('Recharge')}
-              </Button>
-            </div>
-          )}
-
-          <p className='text-muted-foreground text-xs'>
-            {legacyPosture
-              ? t('Min ¥{{min}}, max ¥{{max}} per recharge', {
-                  min: WISCHOICER_RECHARGE_MIN_CENTS / 100,
-                  max: WISCHOICER_RECHARGE_MAX_CENTS / 100,
-                })
-              : t('Any whole yuan from ¥{{min}} to ¥{{max}} per recharge', {
-                  min: WISCHOICER_UNIFIED_MIN_CENTS / 100,
-                  max: WISCHOICER_UNIFIED_MAX_CENTS / 100,
-                })}
-          </p>
-
-          {showPromotion && promotion ? (
-            <div className='border-success/30 bg-success/5 flex flex-col gap-1 rounded-lg border p-3'>
-              <div className='flex items-center gap-2'>
-                <span className='bg-success/15 text-success rounded px-2 py-0.5 text-xs font-semibold'>
-                  {t('Promotion')}
-                </span>
-                <span className='text-foreground text-sm font-medium'>
-                  {promotion.campaignName || t('Recharge promotion')}
-                </span>
+          {/* #244: read-only stop-order — ordering is withdrawn, but the
+              history (card action) and any stock in-flight order below stay
+              visible. */}
+          {readOnly ? (
+            <p className='text-muted-foreground text-xs'>
+              {t('Recharge is temporarily unavailable, please try again later')}
+            </p>
+          ) : (
+            <>
+              <div className='grid grid-cols-3 gap-2 sm:grid-cols-6'>
+                {WISCHOICER_RECHARGE_TIERS_CENTS.map((cents) => (
+                  <Button
+                    key={cents}
+                    variant='outline'
+                    disabled={orderingDisabled}
+                    onClick={() => handleQuickPick(cents)}
+                    className='h-12 text-base font-semibold'
+                  >
+                    ¥{cents / 100}
+                  </Button>
+                ))}
               </div>
-              {promotion.endAt ? (
-                <div className='text-muted-foreground text-xs'>
-                  {formatPromotionEndAt(promotion.endAt, t)}
+
+              {legacyPosture ? null : (
+                <div className='grid grid-cols-[minmax(0,1fr)_auto] gap-2'>
+                  <Input
+                    id='wischoicer-recharge-amount'
+                    type='number'
+                    inputMode='numeric'
+                    min={1}
+                    max={100000}
+                    step={1}
+                    value={amountYuan}
+                    onChange={(e) => {
+                      setAmountYuan(e.target.value)
+                      recharge.clearError()
+                    }}
+                    placeholder={t('Custom amount (¥1 - ¥100000)')}
+                    aria-label={t('Custom amount (¥1 - ¥100000)')}
+                    className='h-12 text-base'
+                  />
+                  <Button
+                    onClick={() => void handleRecharge()}
+                    disabled={
+                      orderingDisabled ||
+                      amountYuan.trim() === '' ||
+                      !Number.isInteger(Number(amountYuan)) ||
+                      Number(amountYuan) < 1 ||
+                      Number(amountYuan) > 100000 ||
+                      (heldAmountCents !== null &&
+                        Number.parseInt(amountYuan, 10) * 100 !==
+                          heldAmountCents)
+                    }
+                    className='h-12 px-6 text-base font-semibold'
+                  >
+                    {recharge.creating ? (
+                      <Loader2 className='h-4 w-4 animate-spin' />
+                    ) : null}
+                    {t('Recharge')}
+                  </Button>
+                </div>
+              )}
+
+              <p className='text-muted-foreground text-xs'>
+                {legacyPosture
+                  ? t('Min ¥{{min}}, max ¥{{max}} per recharge', {
+                      min: WISCHOICER_RECHARGE_MIN_CENTS / 100,
+                      max: WISCHOICER_RECHARGE_MAX_CENTS / 100,
+                    })
+                  : t('Any whole yuan from ¥{{min}} to ¥{{max}} per recharge', {
+                      min: WISCHOICER_UNIFIED_MIN_CENTS / 100,
+                      max: WISCHOICER_UNIFIED_MAX_CENTS / 100,
+                    })}
+              </p>
+
+              {showPromotion && promotion ? (
+                <div className='border-success/30 bg-success/5 flex flex-col gap-1 rounded-lg border p-3'>
+                  <div className='flex items-center gap-2'>
+                    <span className='bg-success/15 text-success rounded px-2 py-0.5 text-xs font-semibold'>
+                      {t('Promotion')}
+                    </span>
+                    <span className='text-foreground text-sm font-medium'>
+                      {promotion.campaignName || t('Recharge promotion')}
+                    </span>
+                  </div>
+                  {promotion.endAt ? (
+                    <div className='text-muted-foreground text-xs'>
+                      {formatPromotionEndAt(promotion.endAt, t)}
+                    </div>
+                  ) : null}
+                  <div className='text-muted-foreground text-xs'>
+                    {t('Credited balance is never discounted')}
+                  </div>
                 </div>
               ) : null}
-              <div className='text-muted-foreground text-xs'>
-                {t('Credited balance is never discounted')}
-              </div>
-            </div>
-          ) : null}
+            </>
+          )}
 
           {amountLines ? (
             <div className='flex flex-col gap-1 rounded-lg border border-dashed p-3'>
@@ -242,13 +304,61 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
             </div>
           ) : null}
 
-          {recharge.promotionUnavailable ? (
+          {!readOnly && recharge.promotionUnavailable ? (
             <p className='text-destructive text-xs'>
               {t('Price unavailable, please try again later')}
             </p>
           ) : null}
 
-          {recharge.creating ? (
+          {/* #244: a persisted intent this session could not resolve — kept
+              verbatim (never rebuilt), so its amount, order number and, for an
+              unknown create result, the original request key stay visible for
+              authorized verification. */}
+          {held && !hasActiveOrder ? (
+            <div className='flex flex-col gap-1 rounded-lg border border-dashed p-3'>
+              <div className='flex items-center justify-between gap-2 text-sm'>
+                <span className='text-muted-foreground'>
+                  {t('Credited balance')}
+                </span>
+                <span className='text-foreground font-semibold tabular-nums'>
+                  ¥{formatCentsAsYuan(held.amountCents)}
+                </span>
+              </div>
+              {held.orderNo ? (
+                <div className='flex items-center justify-between gap-2 text-xs'>
+                  <span className='text-muted-foreground'>
+                    {t('Order number')}
+                  </span>
+                  <code className='text-foreground truncate font-mono text-xs'>
+                    {held.orderNo}
+                  </code>
+                </div>
+              ) : null}
+              {held.reason === 'unknown-result' ? (
+                <div className='flex items-center justify-between gap-2 text-xs'>
+                  <span className='text-muted-foreground'>
+                    {t('Request ID')}
+                  </span>
+                  <code className='text-foreground truncate font-mono text-xs'>
+                    {held.clientRequestId}
+                  </code>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* #244: a kept key-only intent awaiting authorized verification —
+              the browser neither replays nor rebuilds it; the history dialog
+              re-reads the new history endpoint on open. */}
+          {recharge.pendingVerification ? (
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Your previous recharge is pending verification. Please check your recharge history or contact support.'
+              )}
+            </p>
+          ) : null}
+
+          {!readOnly && recharge.creating ? (
             <div className='text-muted-foreground flex items-center gap-2 text-sm'>
               <Loader2 className='h-4 w-4 animate-spin' />
               {t('Creating order...')}
@@ -279,6 +389,9 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
         </div>
       </TitledCard>
 
+      {/* #244: the get-code entry is a write on the unified chain — it exists
+          only while the probe confirmed unified available (read-only
+          stop-order forbids switching codes). */}
       <WischoicerRechargeQrDialog
         open={qrOpen}
         onOpenChange={setQrOpen}
@@ -287,7 +400,11 @@ export function WischoicerRechargeCard(props: WischoicerRechargeCardProps) {
         remainingSeconds={recharge.remainingSeconds}
         expired={recharge.expired}
         onReset={recharge.reset}
-        onFetchCode={recharge.isUnified ? recharge.fetchQrCode : undefined}
+        onFetchCode={
+          recharge.isUnified && caps?.unifiedAvailable
+            ? recharge.fetchQrCode
+            : undefined
+        }
         fetchingCode={recharge.fetchingCode}
         fetchError={recharge.error}
         attemptResult={recharge.attemptResult}

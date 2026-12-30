@@ -145,6 +145,12 @@ func SetApiRouter(router *gin.Engine) {
 		// billing 地址/token/内部错误码（详见 controller/wischoicer_wallet.go）。
 		// config / solvency / credit 会返回 quota，只面向持访问令牌的机器调用方
 		// （controller 内校验），Scoped PAT 经 middleware/access_token_routes.go 放行。
+		//
+		// #244 旧订单入口撤下：旧建单 / 旧列表 / 旧详情三条路由只在
+		// WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED 显式为 "true" 的兼容模式注册，默认撤下
+		// （路由不存在即 404，鉴权或业务拒绝都不算撤路由）。活动、solvency、config、
+		// credit 与下面三条只读端点不随该开关闭合。钱包 W×U×K 的生效姿态见
+		// common.ResolveWischoicerRechargePosture。
 		if common.WischoicerWalletRechargeEnabled {
 			walletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			{
@@ -152,16 +158,22 @@ func SetApiRouter(router *gin.Engine) {
 				// 只读活动配置透出（浏览器会话可用；fail-closed 见 controller）。
 				walletRoute.GET("/recharges/promotion", middleware.DisableCache(), controller.GetWischoicerWalletRechargePromotion)
 				walletRoute.GET("/recharges/solvency", middleware.DisableCache(), controller.GetWischoicerWalletSolvency)
-				walletRoute.POST("/recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletRecharge)
-				walletRoute.GET("/recharges", controller.ListWischoicerWalletRecharges)
-				walletRoute.GET("/recharges/:orderNo", controller.GetWischoicerWalletRecharge)
+				if common.WischoicerLegacyOrderRoutesEnabled {
+					walletRoute.POST("/recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletRecharge)
+					walletRoute.GET("/recharges", controller.ListWischoicerWalletRecharges)
+					walletRoute.GET("/recharges/:orderNo", controller.GetWischoicerWalletRecharge)
+				}
 				walletRoute.GET("/recharges/:orderNo/credit", middleware.DisableCache(), controller.GetWischoicerWalletRechargeCredit)
+				// #244 只读能力与充值历史：取代旧列表探活与旧详情查单，钱包 ID 只来自登录态。
+				walletRoute.GET("/recharge-capabilities", middleware.DisableCache(), controller.GetWischoicerWalletRechargeCapabilities)
+				walletRoute.GET("/recharge-history", middleware.DisableCache(), controller.ListWischoicerWalletRechargeHistory)
+				walletRoute.GET("/recharge-history/:orderNo", middleware.DisableCache(), controller.GetWischoicerWalletRechargeHistory)
 			}
 		}
 
 		// Wischoicer 统一收银台新链路充值入口（#123）：仅在钱包 façade 已挂载
-		// （Token A + 基址齐备）且新链路开关显式开启时挂载（默认关闭时本块整体
-		// 不存在，旧六档链路行为逐字节不变）。金额边界按任意整数元 1..100000 由
+		// （Token A + 基址齐备）且新链路开关显式开启时挂载（开关关闭时本块整体
+		// 不存在）。金额边界按任意整数元 1..100000 由
 		// 服务端权威校验（见 controller/wischoicer_wallet.go），浏览器 body 无任何
 		// 切换链路或绕过门禁的字段。#125 补齐查单轮询与首取码/换码代理：新链路
 		// 建单响应不含 codeUrl，二维码经 payment-attempts 唯一入口获取，归属由

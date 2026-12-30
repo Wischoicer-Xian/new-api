@@ -7919,6 +7919,9 @@
     "This payment has been refunded to your WeChat account.": "この支払いは WeChat アカウントに返金されました。",
     "The QR code is not ready yet. Fetch it to continue.": "QRコードはまだ準備できていません。取得して続行してください。",
     "Get QR code": "QRコードを取得",
-    "Retrying in {{seconds}}s": "{{seconds}}秒後に再試行できます"
+    "Retrying in {{seconds}}s": "{{seconds}}秒後に再試行できます",
+    "Recharge is temporarily unavailable, please try again later": "チャージは現在ご利用できません。しばらくしてからもう一度お試しください",
+    "Your previous recharge is pending verification. Please check your recharge history or contact support.": "前回のチャージは確認中です。チャージ履歴をご確認いただくか、サポートにお問い合わせください。",
+    "Recharge history is temporarily unavailable, please try again later": "チャージ履歴は現在表示できません。しばらくしてからもう一度お試しください"
   }
 }

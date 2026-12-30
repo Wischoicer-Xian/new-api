@@ -299,10 +299,11 @@ export interface CompleteOrderRequest {
 // Wischoicer WeChat Native wallet recharge (WIS-545 S5)
 //
 // Browser-facing types for the new-api wallet UserAuth façade
-// (`POST/GET /api/wallet/recharges*`, WIS-550 PR#19). Only browser-safe fields
-// are modelled here — quota / token / internal error codes / service names are
-// never part of these types and are additionally stripped by
-// `toSafeRechargeView` in `lib/wischoicer-recharge`.
+// (`POST /api/wallet/recharges` — explicit compat mode only, #244 — plus the
+// unified-checkout routes). Only browser-safe fields are modelled here —
+// quota / token / internal error codes / service names are never part of
+// these types and are additionally stripped by `toSafeRechargeView` in
+// `lib/wischoicer-recharge`.
 // ============================================================================
 
 /**
@@ -318,16 +319,6 @@ export interface WischoicerCreateRechargeRequest {
 /** Single recharge order response (create / get). */
 export type WischoicerRechargeResponse =
   ApiResponse<WischoicerWalletRechargeView>
-
-/** One page of recharge order history. */
-export interface WischoicerRechargeListData {
-  items: WischoicerWalletRechargeView[]
-  nextCursor?: string
-}
-
-/** Recharge history list response. */
-export type WischoicerRechargeListResponse =
-  ApiResponse<WischoicerRechargeListData>
 
 /** Read-only promotion config response (GET /api/wallet/recharges/promotion). */
 export type WischoicerRechargePromotionResponse =

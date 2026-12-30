@@ -7919,6 +7919,9 @@
     "This payment has been refunded to your WeChat account.": "Ce paiement a été remboursé sur votre compte WeChat.",
     "The QR code is not ready yet. Fetch it to continue.": "Le code QR n'est pas encore prêt. Récupérez-le pour continuer.",
     "Get QR code": "Obtenir le code QR",
-    "Retrying in {{seconds}}s": "Nouvelle tentative dans {{seconds}} s"
+    "Retrying in {{seconds}}s": "Nouvelle tentative dans {{seconds}} s",
+    "Recharge is temporarily unavailable, please try again later": "La recharge est temporairement indisponible, veuillez réessayer plus tard",
+    "Your previous recharge is pending verification. Please check your recharge history or contact support.": "Votre recharge précédente est en cours de vérification. Consultez votre historique de recharges ou contactez le support.",
+    "Recharge history is temporarily unavailable, please try again later": "L'historique des recharges est temporairement indisponible, veuillez réessayer plus tard"
   }
 }
