@@ -38,6 +38,19 @@ type Store interface {
 	Close(ctx context.Context, sent map[string]int64, reason string) error
 }
 
+// Meter 是一路上游原单的终态计量。Seconds 是累计秒，只有 Complete 且未超界时可结算。
+type Meter struct {
+	RequestID  string
+	Seconds    int64
+	Complete   bool
+	OutOfRange bool
+}
+
+// MeteredStore 按声道接收终态计量，缺失或不可信的条目按已发送进度保守结算。
+type MeteredStore interface {
+	CloseMetered(ctx context.Context, sent map[string]int64, reason string, meters map[string]Meter) error
+}
+
 // Transcript 属于接收它的那条 Lane。边界以该路样本计，末点不含在内，未知时留空。
 type Transcript struct {
 	ItemID, Text           string
@@ -54,6 +67,11 @@ type Lane interface {
 	Receive(ctx context.Context) (Transcript, error)
 	Finish(ctx context.Context) error
 	Close() error
+}
+
+// MeteredLane 仅由能核实上游计量的实现提供。会话引擎在该路所有操作结束后取值。
+type MeteredLane interface {
+	Meter() Meter
 }
 
 // Dial 的 ctx 约束建连和配置确认。返回 Lane 后由会话引擎接管其生命周期。

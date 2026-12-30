@@ -41,9 +41,9 @@ func seedASRRecoveryGroup(t *testing.T, db *gorm.DB, owner, token int, state str
 func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	db := setupASRRecoveryTest(t)
 	common.BatchUpdateEnabled = true
-	owner := User{Username: "asr-test-owner", Quota: 978}
+	owner := User{Username: "asr-test-owner", Quota: 780}
 	require.NoError(t, db.Create(&owner).Error)
-	token := Token{UserId: owner.Id, Key: "asr-test-token", ExpiredTime: -1, RemainQuota: 778, UsedQuota: 22, Status: common.TokenStatusDisabled}
+	token := Token{UserId: owner.Id, Key: "asr-test-token", ExpiredTime: -1, RemainQuota: 580, UsedQuota: 220, Status: common.TokenStatusDisabled}
 	require.NoError(t, db.Create(&token).Error)
 	require.NoError(t, db.Create(&WischoicerIdentity{
 		CloudID: "p:lcqa:0123456789abcdef", UserID: owner.Id, TokenID: token.Id,
@@ -53,10 +53,10 @@ func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	for _, source := range []string{"host", "guest"} {
 		line := ASRStream{
 			GroupID: g.ID, RequestID: "asr-" + common.NewRequestId(), Source: source,
-			AuthorizedEnd: 1_600, UnitSamples: 1_600, QuotaPerSecond: 110, Reserved: 11, State: "open",
+			AuthorizedEnd: 16_000, UnitSamples: 1_600, QuotaPerSecond: 110, Reserved: 110, State: "preparing",
 		}
 		require.NoError(t, db.Create(&line).Error)
-		part := ASRSegment{StreamID: line.ID, SegmentSeq: 1, FundingType: "wallet", AuthorizedEnd: 1_600, Reserved: 11, State: "open"}
+		part := ASRSegment{StreamID: line.ID, SegmentSeq: 1, FundingType: "wallet", AuthorizedEnd: 16_000, Reserved: 110, State: "open"}
 		require.NoError(t, db.Create(&part).Error)
 	}
 
@@ -65,8 +65,8 @@ func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	require.ErrorIs(t, ReapASR(t.Context(), 1), ErrASRRevoked)
 	require.NoError(t, db.First(&owner, owner.Id).Error)
 	require.NoError(t, db.First(&token, token.Id).Error)
-	assert.Equal(t, 978, owner.Quota)
-	assert.Equal(t, 778, token.RemainQuota)
+	assert.Equal(t, 780, owner.Quota)
+	assert.Equal(t, 580, token.RemainQuota)
 	require.NoError(t, db.First(&g, g.ID).Error)
 	assert.Equal(t, "preparing", g.State)
 	require.NoError(t, db.Model(&g).Updates(map[string]any{"product_code": "lcqa", "recovery_after": 1}).Error)
@@ -79,8 +79,8 @@ func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	common.RedisEnabled, common.RDB = false, original
 	require.NoError(t, db.First(&owner, owner.Id).Error)
 	require.NoError(t, db.First(&token, token.Id).Error)
-	assert.Equal(t, 978, owner.Quota)
-	assert.Equal(t, 778, token.RemainQuota)
+	assert.Equal(t, 780, owner.Quota)
+	assert.Equal(t, 580, token.RemainQuota)
 	require.NoError(t, db.Model(&g).Update("recovery_after", 1).Error)
 
 	require.NoError(t, ReapASR(t.Context(), 1))
@@ -89,9 +89,11 @@ func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	require.True(t, receipt.Final)
 	require.Len(t, receipt.Streams, 2)
 	for _, line := range receipt.Streams {
-		assert.EqualValues(t, 11, line.Released)
+		assert.EqualValues(t, 110, line.Released)
 		assert.Zero(t, line.Charged)
 		assert.Zero(t, line.ConfirmedSamples)
+		assert.Zero(t, line.Pending)
+		assert.False(t, line.NeedsReview)
 	}
 
 	require.NoError(t, ReapASR(t.Context(), 1))
@@ -143,52 +145,76 @@ func TestReapASRBacksOffFailedGroupAndContinues(t *testing.T) {
 }
 
 func TestReapASRLostSettlementReplyDoesNotRepeatMoneyMovements(t *testing.T) {
-	db := setupASRRecoveryTest(t)
-	owner := User{Username: "asr-test-owner", Quota: 967}
-	require.NoError(t, db.Create(&owner).Error)
-	token := Token{UserId: owner.Id, Key: "asr-test-token", ExpiredTime: -1, RemainQuota: 767, UsedQuota: 33}
-	require.NoError(t, db.Create(&token).Error)
-	require.NoError(t, db.Create(&WischoicerIdentity{
-		CloudID: "p:lcqa:0123456789abcdef", UserID: owner.Id, TokenID: token.Id, QuotaWriteMode: QuotaWriteDirect,
-	}).Error)
-	channel := Channel{Name: "asr-test-channel"}
-	require.NoError(t, db.Create(&channel).Error)
-	g := seedASRRecoveryGroup(t, db, owner.Id, token.Id, "active")
-	stream := ASRStream{
-		GroupID: g.ID, RequestID: "asr-" + common.NewRequestId(), Source: "host", ChannelID: channel.Id,
-		AuthorizedEnd: 4_800, DurableEnd: 1_600, UnitSamples: 1_600, QuotaPerSecond: 110,
-		Reserved: 33, Charged: 11, State: "active",
+	for _, tc := range []struct {
+		name                          string
+		seal                          bool
+		tokenQuota, pending, released int
+	}{
+		{"active", false, 800, 110, 330},
+		{"sealed", true, 800, 0, 440},
+		// 许可只到第一秒末，未确认尾段已经被确认样本的整秒上界覆盖。
+		{"active-within-paid-second", false, 110, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, in := asrFixture(t, 1000, tc.tokenQuota)
+			cfg.AllowSingle = true
+			in.Sources, in.SingleReason = []string{"host"}, "deviceFault"
+			ctx := t.Context()
+			st := NewASRStore(cfg)
+			require.NoError(t, st.Begin(ctx))
+			streams, err := st.Open(ctx, in)
+			require.NoError(t, err)
+			require.Len(t, streams, 1)
+			_, err = asrActivateFixture(ctx, st)
+			require.NoError(t, err)
+			sent := map[string]int64{"host": 1600}
+			require.NoError(t, st.Checkpoint(ctx, sent))
+			if tc.seal {
+				require.NoError(t, st.Seal(ctx, sent, "STOPPED"))
+			}
+			db := DB
+			require.NoError(t, db.Model(&ASRGroup{}).Where("group_request_id=?", cfg.GroupRequestID).Update("lease_until", 1).Error)
+
+			wrapped, _ := loseASRTestCommitReply(t, db)
+			DB = wrapped
+			err = ReapASR(ctx, 1)
+			DB = db
+			require.ErrorIs(t, err, ErrSettlementCommitUnknown)
+			requestID := streams[0].RequestID
+			receipt, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, requestID)
+			require.NoError(t, err)
+			require.Equal(t, tc.pending == 0, receipt.Final)
+			require.Len(t, receipt.Streams, 1)
+			assert.EqualValues(t, 1_600, receipt.Streams[0].ConfirmedSamples)
+			assert.EqualValues(t, 110, receipt.Streams[0].Charged)
+			assert.EqualValues(t, tc.released, receipt.Streams[0].Released)
+			assert.EqualValues(t, tc.pending, receipt.Streams[0].Pending)
+			assert.True(t, receipt.Streams[0].NeedsReview)
+
+			require.NoError(t, ReapASR(ctx, 1))
+			require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+			replay, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, requestID)
+			require.NoError(t, err)
+			assert.Equal(t, receipt, replay)
+			var owner User
+			var token Token
+			var channel Channel
+			require.NoError(t, db.First(&owner, cfg.OwnerID).Error)
+			require.NoError(t, db.First(&token, cfg.TokenID).Error)
+			require.NoError(t, db.First(&channel, cfg.ChannelID).Error)
+			assert.Equal(t, 890-tc.pending, owner.Quota)
+			assert.Equal(t, tc.tokenQuota-110-tc.pending, token.RemainQuota)
+			assert.Equal(t, 110+tc.pending, token.UsedQuota)
+			if tc.pending == 0 {
+				assert.Equal(t, 110, owner.UsedQuota)
+				assert.Equal(t, 1, owner.RequestCount)
+				assert.EqualValues(t, 110, channel.UsedQuota)
+			} else {
+				assert.Equal(t, "review_hold", receipt.State)
+				assert.Zero(t, owner.UsedQuota)
+				assert.Zero(t, owner.RequestCount)
+				assert.Zero(t, channel.UsedQuota)
+			}
+		})
 	}
-	require.NoError(t, db.Create(&stream).Error)
-	require.NoError(t, db.Create(&ASRSegment{
-		StreamID: stream.ID, SegmentSeq: 1, FundingType: "wallet",
-		AuthorizedEnd: 4_800, ConfirmedEnd: 1_600, Reserved: 33, Charged: 11, State: "open",
-	}).Error)
-
-	wrapped, _ := loseASRTestCommitReply(t, db)
-	DB = wrapped
-	err := ReapASR(t.Context(), 1)
-	DB = db
-	require.ErrorIs(t, err, ErrSettlementCommitUnknown)
-	receipt, err := GetASRReceipt(t.Context(), owner.Id, token.Id, g.ProductCode, stream.RequestID)
-	require.NoError(t, err)
-	require.True(t, receipt.Final)
-	require.Len(t, receipt.Streams, 1)
-	assert.EqualValues(t, 1_600, receipt.Streams[0].ConfirmedSamples)
-	assert.EqualValues(t, 11, receipt.Streams[0].Charged)
-	assert.EqualValues(t, 22, receipt.Streams[0].Released)
-
-	require.NoError(t, ReapASR(t.Context(), 1))
-	replay, err := GetASRReceipt(t.Context(), owner.Id, token.Id, g.ProductCode, stream.RequestID)
-	require.NoError(t, err)
-	assert.Equal(t, receipt, replay)
-	require.NoError(t, db.First(&owner, owner.Id).Error)
-	require.NoError(t, db.First(&token, token.Id).Error)
-	require.NoError(t, db.First(&channel, channel.Id).Error)
-	assert.Equal(t, 989, owner.Quota)
-	assert.Equal(t, 11, owner.UsedQuota)
-	assert.Equal(t, 1, owner.RequestCount)
-	assert.Equal(t, 789, token.RemainQuota)
-	assert.Equal(t, 11, token.UsedQuota)
-	assert.EqualValues(t, 11, channel.UsedQuota)
 }

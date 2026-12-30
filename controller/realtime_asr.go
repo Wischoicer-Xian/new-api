@@ -82,10 +82,17 @@ type authorizedASR struct {
 	closeAttempted bool
 }
 
+var _ asrlive.MeteredStore = (*authorizedASR)(nil)
+
 func (s *authorizedASR) Close(ctx context.Context, sent map[string]int64, code string) error {
 	// 结算调用与兜底清理均在协议主协程。结果不明时不能用空进度再次结算。
 	s.closeAttempted = true
 	return s.ASRStore.Close(ctx, sent, code)
+}
+
+func (s *authorizedASR) CloseMetered(ctx context.Context, sent map[string]int64, code string, meters map[string]asrlive.Meter) error {
+	s.closeAttempted = true
+	return s.ASRStore.CloseMetered(ctx, sent, code, meters)
 }
 
 func (s authorizedASR) Open(ctx context.Context, in asrlive.Open) ([]asrlive.Stream, error) {
@@ -153,14 +160,14 @@ func (a ASRGateway) Session(c *gin.Context) {
 		asrFailure(c, err)
 		return
 	}
-	// 即使协议坏在确认前，也给已发出去的原号留一张可查的零用量回执。
+	// 未开流的原号可安全归零。主协程异常退出时若已激活，不能把缺失的实发进度当作零帧。
 	defer func() {
 		if store.closeAttempted {
 			return
 		}
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		if err := store.Close(closeCtx, nil, "DISCONNECTED"); err != nil {
+		if err := store.Abandon(closeCtx); err != nil {
 			common.SysError(common.LogText("ASR closing deferred for request %s", id))
 		}
 	}()

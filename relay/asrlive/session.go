@@ -38,7 +38,9 @@ type session struct {
 	refs            []ref
 	commands        chan command
 	events          chan result
-	lanes           map[string]Lane
+	lanes           map[string]*sessionLane
+	drainEnds       chan error
+	drainRevoked    atomic.Bool
 	workers         sync.WaitGroup
 	cancelReceivers context.CancelFunc
 
@@ -79,7 +81,7 @@ func serve(ctx context.Context, ws *websocket.Conn, groupID string, store Store,
 	flow, halt := context.WithCancelCause(ctx)
 	defer halt(nil)
 	s := &session{parent: ctx, flow: flow, halt: halt, ws: ws, group: groupID, store: store, dial: dial, now: now, errorMessage: message,
-		commands: make(chan command, 32), events: make(chan result, 16), lanes: make(map[string]Lane), sent: make(map[string]int64), durable: make(map[string]int64)}
+		commands: make(chan command, 32), events: make(chan result, 16), lanes: make(map[string]*sessionLane), sent: make(map[string]int64), durable: make(map[string]int64)}
 	readerDone := make(chan struct{})
 	go func() { defer close(readerDone); s.read() }()
 	defer func() { ws.Close(); <-readerDone }()
@@ -247,7 +249,7 @@ func (s *session) connect() error {
 	for range s.refs {
 		c := <-ready
 		if c.lane != nil {
-			s.lanes[c.source] = c.lane
+			s.lanes[c.source] = &sessionLane{Lane: c.lane}
 		}
 		if failure == nil && (c.err != nil || c.lane == nil) {
 			failure = laneFailure(c.err)
@@ -262,6 +264,7 @@ func (s *session) connect() error {
 	}
 	recv, cancelReceivers := context.WithCancel(s.parent)
 	s.cancelReceivers = cancelReceivers
+	s.drainEnds = make(chan error, 2*len(s.lanes))
 	for _, r := range s.refs {
 		s.workers.Go(func() { s.receive(recv, r) })
 	}

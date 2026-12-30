@@ -121,7 +121,9 @@ func testDirectOperationASRDelete(t *testing.T) {
 	require.Len(t, receipt.Streams, 2)
 	for _, stream := range receipt.Streams {
 		require.Zero(t, stream.Pending)
-		require.EqualValues(t, 11, stream.Charged)
+		require.EqualValues(t, asrTestQuotaPerSecond, stream.Charged)
+		require.Equal(t, "sent_upper_bound", stream.BillingBasis)
+		require.True(t, stream.NeedsReview)
 	}
 	_, err = HardDeleteUserById(cfg.OwnerID)
 	require.NoError(t, err)
