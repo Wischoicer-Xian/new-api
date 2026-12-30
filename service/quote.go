@@ -160,17 +160,32 @@ func ComputePreflightQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResu
 		return res
 	}
 
-	return finishQuote(res, userId, userSetting, priceData.QuotaToPreConsume, priceData.QuotaToPreConsume <= 0, "生成")
+	return finishQuote(res, userId, userSetting, priceData.QuotaToPreConsume, priceData.QuotaToPreConsume <= 0, "生成", nil)
 }
 
-// finishQuote 填 required_quota 之后的公共部分：免费放行、按用户计费偏好只读判定资金、人话。
-// freeModel 为 true 表示真实预扣整段跳过（图片报价沿用它原有的「预扣额为 0 即免费」口径），
-// verb 是这次报价的动作（「生成」或「调用」），只进人话。
-func finishQuote(res *QuoteResult, userId int, userSetting dto.UserSetting, required int, freeModel bool, verb string) *QuoteResult {
+// finishQuote 在不写账的前提下判断初始费用。只有沿用旧计费方式的免费模型才免于资金检查。
+func finishQuote(res *QuoteResult, userId int, userSetting dto.UserSetting, required int, freeModel bool, verb string, token *model.Token) *QuoteResult {
 	res.RequiredQuota = required
 	res.RequiredDisplay = logger.FormatQuota(required)
 
 	if freeModel {
+		// 即时账户即便基础价为零也会登记原单，后续可能有工具费用。不改变原始报价和实际预扣。
+		direct, err := model.DirectQuotaForBilling(userId, 0)
+		if err != nil {
+			quoteFunding{reason: "internal_error"}.writeTo(res, verb)
+			return res
+		}
+		if direct && (token == nil || !token.StrictQuotaCap) {
+			if token != nil && !token.UnlimitedQuota && token.RemainQuota < 1 {
+				return rejectForTokenQuota(res, required, "子 Key 额度不足")
+			}
+			funding := resolveQuoteFunding(userId, userSetting, 0)
+			funding.writeTo(res, verb)
+			if funding.reason == "insufficient_user_quota" {
+				res.Message = "账户额度不足"
+			}
+			return res
+		}
 		res.CanStart = true
 		res.Reason = "ok"
 		res.CurrentDisplay = "—"
@@ -204,7 +219,9 @@ func resolveQuoteFunding(userId int, userSetting dto.UserSetting, required int) 
 func (f quoteFunding) writeTo(res *QuoteResult, verb string) {
 	res.FundingSource = f.source
 	res.CurrentQuota = f.current
-	if f.unlimited {
+	if f.reason == "internal_error" {
+		res.CurrentDisplay = "—"
+	} else if f.unlimited {
 		res.CurrentDisplay = "不限（订阅）"
 	} else {
 		res.CurrentDisplay = logger.FormatQuota(f.current)
@@ -230,6 +247,13 @@ func (f quoteFunding) writeTo(res *QuoteResult, verb string) {
 //
 // wallet 口径与 tryWallet 一致：userQuota>0 且 userQuota-required>=0。
 func resolveFundingReadOnly(userId int, pref string, required int) quoteFunding {
+	if _, err := model.DirectQuotaForBilling(userId, 0); err != nil {
+		source := BillingSourceSubscription
+		if pref == "wallet_only" || pref == "wallet_first" {
+			source = BillingSourceWallet
+		}
+		return quoteFunding{source: source, reason: "internal_error"}
+	}
 	need := int64(required)
 	if need < 1 {
 		need = 1 // 对齐 trySubscription 的 subConsume=max(preConsumed,1)
@@ -289,7 +313,7 @@ func resolveFundingReadOnly(userId int, pref string, required int) quoteFunding 
 	case "subscription_only":
 		return checkSubscription()
 	case "wallet_first":
-		if d := checkWallet(); d.canStart {
+		if d := checkWallet(); d.canStart || d.reason == "internal_error" {
 			return d
 		}
 		return checkSubscription() // 钱包不足 → 回退订阅（只读判定，不 preConsume）
@@ -304,13 +328,13 @@ func resolveFundingReadOnly(userId int, pref string, required int) quoteFunding 
 			return checkWallet()
 		}
 		d := checkSubscription()
-		if d.canStart {
+		if d.canStart || d.reason == "internal_error" {
 			return d
 		}
 		// 订阅不足：仅当活跃订阅允许钱包溢出时才回退钱包（与 NewBillingSession 一致）。
 		allow, err := model.UserActiveSubscriptionsAllowWalletOverflow(userId)
 		if err != nil {
-			return d
+			return quoteFunding{source: "subscription", reason: "internal_error"}
 		}
 		if allow {
 			w := checkWallet()
@@ -372,7 +396,7 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 			res.Message = "sub_key_token_id 不存在或不属于该用户"
 			return res
 		case errors.Is(tokenErr, model.ErrTokenQuotaCacheUnavailable):
-			// 开着 Redis 却读不到权威余额时数据库可能已经落后，不拿它猜，按技术失败处理。
+			// 批量账户的主库余额可能落后于 Redis。即时账户由额度判定接口读取主库。
 			res.Message = "子 Key 余额暂时无法判定，请稍后重试"
 			return res
 		case tokenErr != nil:
@@ -386,6 +410,18 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 		}
 	}
 	strict := in.TokenStrictQuotaCap || (subKey != nil && subKey.StrictQuotaCap)
+	if strict {
+		direct, err := model.DirectQuotaForBilling(userId, in.SubKeyTokenId)
+		if err != nil {
+			res.Message = "无法判定额度，请稍后重试或联系管理员"
+			return res
+		}
+		if direct {
+			res.Reason = QuoteReasonInvalidRequest
+			res.Message = "该账户不支持严格限额子令牌"
+			return res
+		}
+	}
 	remain := 0
 	switch {
 	case subKey == nil:
@@ -533,15 +569,20 @@ func computeTextQuote(c *gin.Context, userId int, in QuoteInput) *QuoteResult {
 	res.MaxTokensSource = source
 
 	if priceData.FreeModel {
-		// 只有真实预扣认定的免费模型才整段跳过准入。
-		return finishQuote(res, userId, userSetting, quota, true, "调用")
+		return finishQuote(res, userId, userSetting, quota, true, "调用", subKey)
 	}
 
 	// 金额为 0 的付费请求不是免费：真实路径照样建计费会话并做准入（钱包要正余额、订阅至少预占 1）。
 	funding := resolveQuoteFunding(userId, userSetting, quota)
+	if funding.reason == "internal_error" {
+		res.RequiredQuota = quota
+		res.RequiredDisplay = logger.FormatQuota(quota)
+		funding.writeTo(res, "调用")
+		return res
+	}
 	// 真实路径的预扣额：订阅按 subConsume = max(预扣额, 1) 预扣，金额为 0 也预扣 1；钱包按预扣额本身。
 	required := quota
-	if funding.source == "subscription" && funding.reason != "internal_error" && required < 1 {
+	if funding.source == "subscription" && required < 1 {
 		required = 1
 	}
 	res.RequiredQuota = required

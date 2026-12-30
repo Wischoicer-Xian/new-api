@@ -246,6 +246,12 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		}
 		if !token.UnlimitedQuota && token.RemainQuota <= 0 {
 			if !common.RedisEnabled {
+				// 即时余额为零可能只是转写或生成暂时占满。仍拒绝本次鉴权，避免将
+				// 临时占用固化为永久耗尽，之后始终以数据库实额和原有权限复核。
+				direct, ownerErr := directQuotaForAccount(DB, token.UserId, token.Id)
+				if direct || ownerErr != nil {
+					return token, ErrTokenInvalid
+				}
 				token.Status = common.TokenStatusExhausted
 				err := token.SelectUpdate()
 				if err != nil {
@@ -288,7 +294,14 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Try Redis first
 		token, err := cacheGetTokenByKey(key)
 		if err == nil {
-			return token, nil
+			direct, modeErr := directQuotaForAccount(DB, token.UserId, token.Id)
+			if modeErr != nil {
+				return nil, modeErr
+			}
+			if !direct {
+				return token, nil
+			}
+			// 直接账户始终核对主库中的有效策略，旧缓存标成无限额也不能绕过。
 		}
 		// Don't return error - fall through to DB
 	}
@@ -297,6 +310,11 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		return nil, err
 	}
 	if common.RedisEnabled {
+		// 首次从主库读到有效凭证时确认归属。失败时仅返回已读取的数据库快照，
+		// 不把未核实的账户记成可用的批量账户。
+		if _, modeErr := lookupQuotaOwner(DB, token.UserId, token.Id, true); modeErr != nil {
+			return token, nil
+		}
 		// 用数据库快照初始化或修复元数据，Lua 保留正在使用的额度计数。
 		// 初始化失败不影响本次读取。
 		if _, cacheErr := cacheInitToken(*token); cacheErr != nil {
@@ -381,9 +399,33 @@ func DeleteTokenById(id int, userId int) (err error) {
 	return token.Delete()
 }
 
+func changeDirectTokenQuota(id int, key string, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	counter := captureDirectQuotaCache(0, &SettlementToken{ID: id, Key: key})
+	err := settlementTransaction(func(tx *gorm.DB) error {
+		// 预扣后软删除的原令牌仍可回补，不恢复凭证，也不放开新扣款。
+		if delta > 0 {
+			tx = tx.Unscoped()
+		}
+		return applyTokenQuotaDelta(tx, id, delta)
+	})
+	counter.finish(int64(delta), err)
+	return err
+}
+
 func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
+	}
+	owner, err := resolveQuotaOwner(DB, 0, tokenId)
+	direct := owner.direct
+	if err != nil {
+		return err
+	}
+	if direct {
+		return changeDirectTokenQuota(tokenId, key, quota)
 	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
@@ -395,8 +437,7 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 		})
 	}
 	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
-		return nil
+		return owner.enqueueQuota(0, quota)
 	}
 	return increaseTokenQuota(DB, tokenId, quota)
 }
@@ -415,6 +456,14 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
+	owner, err := resolveQuotaOwner(DB, 0, id)
+	direct := owner.direct
+	if err != nil {
+		return err
+	}
+	if direct {
+		return changeDirectTokenQuota(id, key, -quota)
+	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
@@ -423,8 +472,7 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 		})
 	}
 	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return nil
+		return owner.enqueueQuota(0, -quota)
 	}
 	return decreaseTokenQuota(id, quota)
 }

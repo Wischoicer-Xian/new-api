@@ -133,6 +133,7 @@ func (a *Adaptor) SignUpstreamRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) sign(ctx context.Context, info *relaycommon.RelayInfo, method string, target *url.URL, header http.Header) error {
+	channel.StripInternalOperationHeaders(header)
 	if !a.plugin.HasProviderHook("signRequest") {
 		return nil
 	}
@@ -152,6 +153,7 @@ func (a *Adaptor) sign(ctx context.Context, info *relaycommon.RelayInfo, method 
 	for name, value := range signed.Headers {
 		header.Set(name, value)
 	}
+	channel.StripInternalOperationHeaders(header)
 	if len(signed.Query) > 0 {
 		query := target.Query()
 		for name, value := range signed.Query {
@@ -272,7 +274,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		return nil, err
 	}
 	resp, _ := response.(*http.Response)
-	if resp == nil || !a.canRenew() || !a.rejected(c, info, resp) || a.renew(c, info) != nil {
+	if resp == nil || service.DirectOperationStarted(info) || !a.canRenew() || !a.rejected(c, info, resp) || a.renew(c, info) != nil {
 		return response, nil
 	}
 	_ = resp.Body.Close()

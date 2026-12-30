@@ -93,6 +93,23 @@ func InitBatchUpdater() func(context.Context) error {
 	}
 }
 
+// 余额入队只使用已核实的账户。令牌和钱包共享一次判定，避免在两次
+// 入队之间被刷账任务分开。不能将其他账户的编号传入这个入口。
+func (owner quotaOwner) enqueueQuota(walletDelta, tokenDelta int) error {
+	if owner.db == nil || owner.db != DB || owner.userID <= 0 || owner.direct || !common.BatchUpdateEnabled || tokenDelta != 0 && owner.tokenID <= 0 {
+		return errQuotaWriteMode
+	}
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	if walletDelta != 0 {
+		mergeBatchDelta(batchRow{BatchUpdateTypeUserQuota, owner.userID}, batchDelta{quota: walletDelta})
+	}
+	if tokenDelta != 0 {
+		mergeBatchDelta(batchRow{BatchUpdateTypeTokenQuota, owner.tokenID}, batchDelta{quota: tokenDelta})
+	}
+	return nil
+}
+
 func addNewRecord(kind, id, value int) {
 	if value == 0 {
 		return

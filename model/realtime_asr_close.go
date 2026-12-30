@@ -26,6 +26,10 @@ func (s *ASRStore) close(ctx context.Context, sent map[string]int64, reason stri
 		if expired && g.LeaseUntil > l.now {
 			return nil
 		}
+		// 原单的托管归属必须匹配。撤销或暂停开流仍允许结清这里记录的预留。
+		if _, err := LookupASRIdentity(tx, g.OwnerID, g.TokenID, g.ProductCode); err != nil {
+			return err
+		}
 		if g.State == "draining" {
 			if drain {
 				return nil
@@ -142,8 +146,14 @@ func GetASRReceipt(ctx context.Context, owner, token int, product, id string) (A
 
 func ASRReceiptPage(ctx context.Context, owner, token int, product, id string, cursor, revision int64) (ASRReceipt, error) {
 	var out ASRReceipt
+	if owner <= 0 || token <= 0 || !asrProduct.MatchString(product) {
+		return out, ErrASRNotFound
+	}
 	if !asrID.MatchString(id) || cursor < 0 || revision < 0 || cursor > 0 && revision == 0 {
 		return out, ErrASRInvalid
+	}
+	if DB == nil {
+		return out, ErrASRUnavailable
 	}
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var g ASRGroup

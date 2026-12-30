@@ -92,6 +92,9 @@ func (s authorizedASR) Open(ctx context.Context, in asrlive.Open) ([]asrlive.Str
 	if len(in.Sources) != s.lanes {
 		return nil, model.ErrASRInvalid
 	}
+	if err := s.check(ctx); err != nil {
+		return nil, err
+	}
 	return s.ASRStore.Open(ctx, in)
 }
 
@@ -130,12 +133,17 @@ func (s authorizedASR) Checkpoint(ctx context.Context, sent map[string]int64) er
 func (a ASRGateway) Session(c *gin.Context) {
 	id := c.GetString(common.RequestIdKey)
 	cfg := a.config(id)
-	if !cfg.Valid() || common.BatchUpdateEnabled {
+	if !a.Sessions || !cfg.Valid() {
 		asrFailure(c, model.ErrASRUnavailable)
 		return
 	}
 	ctx := c.Request.Context()
 	auth := middleware.CurrentASR(c)
+	if auth.OwnerID != cfg.OwnerID || auth.TokenID != cfg.TokenID || auth.ProductCode != cfg.ProductCode ||
+		auth.ChannelID != cfg.ChannelID || auth.Group != cfg.Group || auth.Model != cfg.Model {
+		asrFailure(c, model.ErrASRRevoked)
+		return
+	}
 	lanes := 2
 	if c.GetHeader("X-Wischoicer-ASR-Lanes") == "1" {
 		lanes = 1

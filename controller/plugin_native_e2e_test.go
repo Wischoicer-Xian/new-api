@@ -102,7 +102,7 @@ func openNativeRouteTestDB(t *testing.T) *gorm.DB {
 	// SQLite :memory: databases are private to each connection.
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{}))
+	require.NoError(t, database.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.Token{}, &model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.WischoicerRechargeCredit{}))
 	require.NoError(t, database.AutoMigrate(&model.ChannelRevision{}))
 	require.NoError(t, database.AutoMigrate(&model.TaskArtifactBlob{}))
 	// A task stored already terminal records its settlement ledger row in the

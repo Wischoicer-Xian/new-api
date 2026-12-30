@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +25,15 @@ func asrFixture(t *testing.T, wallet, tokenQuota int) (ASRConfig, asrlive.Open) 
 	})
 	user := createReserveTestUser(t, wallet)
 	require.NoError(t, DB.Model(&user).Update("group", "asr").Error)
-	token := createHoldTestToken(t, user.Id, common.GetRandomString(40), tokenQuota)
-	require.NoError(t, DB.Create(&WischoicerIdentity{CloudID: "p:lcqa:0123456789abcdef", UserID: user.Id, TokenID: token.Id, UserGroup: "asr"}).Error)
+	token := Token{
+		UserId: user.Id, Key: common.GetRandomString(40), Name: "asr-system", Hidden: true,
+		Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: tokenQuota,
+	}
+	require.NoError(t, DB.Create(&token).Error)
+	require.NoError(t, DB.Create(&WischoicerIdentity{
+		CloudID: "p:lcqa:0123456789abcdef", UserID: user.Id, TokenID: token.Id, UserGroup: "asr",
+		QuotaWriteMode: QuotaWriteDirect,
+	}).Error)
 	channel := Channel{Name: "test-asr", Status: common.ChannelStatusEnabled}
 	require.NoError(t, DB.Create(&channel).Error)
 	cfg := ASRConfig{OwnerID: user.Id, TokenID: token.Id, ChannelID: channel.Id, ProductCode: "lcqa", Group: "asr", GroupRequestID: common.NewRequestId(), Model: "qwen3-asr-flash-realtime", PriceVersion: "qa", Quote: asrTestQuote(110), QuotaPerSecond: 110, UnitSamples: 1600}
@@ -94,6 +102,65 @@ func TestASRSubscriptionBoundary(t *testing.T) {
 	assert.EqualValues(t, 440, sub.AmountUsed)
 }
 
+func TestASRGrantReplayRechecksSubscription(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		batch, renew bool
+	}{
+		{"非批量首次授权", false, false},
+		{"非批量续用", false, true},
+		{"批量首次授权", true, false},
+		{"批量续用", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, in := asrFixture(t, 2200, 2200)
+			old := common.BatchUpdateEnabled
+			common.BatchUpdateEnabled = tc.batch
+			t.Cleanup(func() { common.BatchUpdateEnabled = old })
+			now := common.GetTimestamp()
+			sub := UserSubscription{UserId: cfg.OwnerID, AmountTotal: 2200, StartTime: now - 60, EndTime: now + 3600, Status: "active", AllowWalletOverflow: true}
+			require.NoError(t, DB.Create(&sub).Error)
+			ctx := t.Context()
+			st := NewASRStore(cfg)
+			require.NoError(t, st.Begin(ctx))
+			_, err := st.Open(ctx, in)
+			require.NoError(t, err)
+			grant, err := asrActivateFixture(ctx, st)
+			require.NoError(t, err)
+			var prev int64
+			var sent map[string]int64
+			charged := 0
+			if tc.renew {
+				prev = grant.GrantSeq
+				sent = map[string]int64{"host": 16000, "guest": 16000}
+				grant, err = st.Grant(ctx, prev, sent)
+				require.NoError(t, err)
+				charged = 220
+			}
+
+			// 有效重放必须返回同一许可，不能续期、重复预占或推进原单版本。
+			before, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+			require.NoError(t, err)
+			replay, err := st.Grant(ctx, prev, sent)
+			require.NoError(t, err)
+			assert.Equal(t, grant, replay)
+			require.NoError(t, DB.Model(&sub).Update("status", "cancelled").Error)
+			// 钱包仍充足，原订阅撤销后也不能凭相同请求重取送音许可。
+			denied, err := st.Grant(ctx, prev, sent)
+			require.ErrorIs(t, err, ErrASRRevoked)
+			assert.Zero(t, denied)
+			after, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			require.NoError(t, st.Close(ctx, sent, "STOPPED"))
+			require.NoError(t, DB.First(&sub, sub.Id).Error)
+			assert.EqualValues(t, charged, sub.AmountUsed)
+			assert.Equal(t, 2200, getUserQuotaFromDB(t, cfg.OwnerID))
+			assert.Equal(t, 2200-charged, reloadToken(t, cfg.TokenID).RemainQuota)
+		})
+	}
+}
+
 func TestASRRevocationAndRecovery(t *testing.T) {
 	cfg, in := asrFixture(t, 0, 2000)
 	ctx := t.Context()
@@ -145,6 +212,8 @@ func TestASRCutAndRounding(t *testing.T) {
 
 func TestASRDoesNotSpendForAnotherWorkload(t *testing.T) {
 	cfg, in := asrFixture(t, 1540, 5000)
+	resetBatchUpdateTestState(t)
+	common.BatchUpdateEnabled = true
 	ctx := t.Context()
 	st := NewASRStore(cfg)
 	require.NoError(t, st.Begin(ctx))
@@ -215,8 +284,12 @@ func TestASRShortPeriodAndTokenGuard(t *testing.T) {
 	}
 }
 
-func TestASRDeniesOverlappingGrantsAndBatchMode(t *testing.T) {
-	cfg, in := asrFixture(t, 1100, 2000)
+func TestASRDirectBatchStillDeniesOverlappingGrants(t *testing.T) {
+	prev := common.BatchUpdateEnabled
+	t.Cleanup(func() { common.BatchUpdateEnabled = prev })
+	common.BatchUpdateEnabled = true
+	t.Setenv("WISCHOICER_DIRECT_QUOTA_PRODUCT_CODES", "")
+	cfg, in := asrFixture(t, 2200, 2000)
 	ctx := t.Context()
 	st := NewASRStore(cfg)
 	require.NoError(t, st.Begin(ctx))
@@ -232,14 +305,85 @@ func TestASRDeniesOverlappingGrantsAndBatchMode(t *testing.T) {
 	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
 	_, err = other.Open(ctx, in)
 	require.NoError(t, err)
-	prev := common.BatchUpdateEnabled
-	t.Cleanup(func() { common.BatchUpdateEnabled = prev })
-	common.BatchUpdateEnabled = true
-	_, err = asrActivateFixture(ctx, other)
-	require.ErrorIs(t, err, ErrASRUnavailable)
-	common.BatchUpdateEnabled = prev
-	require.NoError(t, other.Close(ctx, nil, "STOPPED"))
+	g, err := asrActivateFixture(ctx, other)
+	require.NoError(t, err)
 	assert.Equal(t, 1100, getUserQuotaFromDB(t, cfg.OwnerID))
+	token := reloadToken(t, cfg.TokenID)
+	assert.Equal(t, 900, token.RemainQuota)
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 1000, false)
+	require.NoError(t, err)
+	assert.False(t, reserved)
+	next, err := other.Grant(ctx, g.GrantSeq, map[string]int64{"host": 16000, "guest": 16000})
+	require.NoError(t, err)
+	assert.Equal(t, g.GrantSeq+1, next.GrantSeq)
+	assert.Greater(t, next.Streams[0].ThroughSample, g.Streams[0].ThroughSample)
+	require.NoError(t, other.Close(ctx, nil, "STOPPED"))
+	assert.Equal(t, 1980, getUserQuotaFromDB(t, cfg.OwnerID))
+	assert.Equal(t, 1780, reloadToken(t, cfg.TokenID).RemainQuota)
+}
+
+func TestASRNewConsumptionRequiresDirectAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		batch bool
+	}{{"batch disabled", false}, {"batch enabled", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, in := asrFixture(t, 22, 22)
+			prev := common.BatchUpdateEnabled
+			t.Cleanup(func() { common.BatchUpdateEnabled = prev })
+			common.BatchUpdateEnabled = tc.batch
+			ctx := t.Context()
+			st := NewASRStore(cfg)
+			setMode := func(mode string) {
+				t.Helper()
+				require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("user_id=?", cfg.OwnerID).
+					Update("quota_write_mode", mode).Error)
+			}
+
+			setMode(QuotaWriteInherit)
+			require.ErrorIs(t, st.Begin(ctx), ErrASRRevoked)
+			_, err := GetASRReceipt(ctx, cfg.OwnerID, cfg.TokenID, cfg.ProductCode, cfg.GroupRequestID)
+			require.ErrorIs(t, err, ErrASRNotFound)
+			setMode(QuotaWriteDirect)
+			require.NoError(t, st.Begin(ctx))
+
+			setMode("unknown")
+			lines, err := st.Open(ctx, in)
+			require.ErrorIs(t, err, ErrASRRevoked)
+			require.Empty(t, lines)
+			setMode(QuotaWriteDirect)
+			lines, err = st.Open(ctx, in)
+			require.NoError(t, err)
+
+			setMode(QuotaWriteInherit)
+			require.ErrorIs(t, st.Prepare(ctx), ErrASRRevoked)
+			assert.Equal(t, 22, getUserQuotaFromDB(t, cfg.OwnerID))
+			assert.Equal(t, 22, reloadToken(t, cfg.TokenID).RemainQuota)
+			setMode(QuotaWriteDirect)
+			require.NoError(t, st.Prepare(ctx))
+			assert.Zero(t, getUserQuotaFromDB(t, cfg.OwnerID))
+			assert.Zero(t, reloadToken(t, cfg.TokenID).RemainQuota)
+			for _, line := range lines {
+				require.NoError(t, st.BindSession(ctx, line.RequestID, "fixture-"+line.RequestID))
+			}
+			setMode(QuotaWriteInherit)
+			_, err = st.Grant(ctx, 0, nil)
+			require.ErrorIs(t, err, ErrASRRevoked)
+			setMode(QuotaWriteDirect)
+			g, err := st.Grant(ctx, 0, nil)
+			require.NoError(t, err)
+			setMode("unknown")
+			for _, prev := range []int64{0, g.GrantSeq} {
+				denied, err := st.Grant(ctx, prev, nil)
+				require.ErrorIs(t, err, ErrASRRevoked)
+				assert.Zero(t, denied)
+			}
+			require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+			require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+			assert.Equal(t, 22, getUserQuotaFromDB(t, cfg.OwnerID))
+			assert.Equal(t, 22, reloadToken(t, cfg.TokenID).RemainQuota)
+		})
+	}
 }
 
 func TestASRDrainingSessionCannotSendOrHoldNextPair(t *testing.T) {
@@ -592,6 +736,7 @@ func TestASRFirstGrantStartsUsageHour(t *testing.T) {
 func TestASRPrepareCommitUnknownDoesNotDoubleRefundCache(t *testing.T) {
 	cfg, in := asrFixture(t, 22, 22)
 	resetBatchUpdateTestState(t)
+	common.BatchUpdateEnabled = true
 	useUserCacheMiniRedis(t)
 	ctx := t.Context()
 	st := NewASRStore(cfg)
@@ -647,45 +792,70 @@ func TestASRInvalidationLeavesNewCountersAlone(t *testing.T) {
 	assert.Equal(t, old, common.RDB.HGet(ctx, wallet, "QuotaGeneration").Val())
 }
 
-func TestASRAndOrdinaryReservationCannotSpendSameTokenQuota(t *testing.T) {
-	cfg, in := asrFixture(t, 1100, 22)
-	resetBatchUpdateTestState(t)
-	useUserCacheMiniRedis(t)
-	st := NewASRStore(cfg)
-	ctx := t.Context()
-	require.NoError(t, st.Begin(ctx))
-	_, err := st.Open(ctx, in)
-	require.NoError(t, err)
-	tk := getTokenFromDB(t, cfg.TokenID)
-	_, err = cacheInitToken(tk)
-	require.NoError(t, err)
+// 在普通请求确认归属、尚未取得 SQLite 唯一连接时，让转写抢先提交。
+// GORM 的更新回调触发时，直接预扣的外层事务已经持有该连接。
+type asrReservationPool struct {
+	*sql.DB
+	beforeBegin func() error
+}
 
-	// 普通请求已在 Redis 预占。让转写在普通请求进入 SQL 事务之前完成准备。
-	const callback = "test:asr_prepares_before_direct_token_reservation"
-	updates := DB.Callback().Update()
-	prepared := false
-	require.NoError(t, updates.Before("gorm:begin_transaction").Register(callback, func(tx *gorm.DB) {
-		if !prepared {
-			prepared = true
-			tx.AddError(st.Prepare(ctx))
+func (p *asrReservationPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if before := p.beforeBegin; before != nil {
+		p.beforeBegin = nil
+		if err := before(); err != nil {
+			return nil, err
 		}
-	}))
-	defer func() { require.NoError(t, updates.Remove(callback)) }()
-	reserved, err := TryReserveTokenQuota(tk.Id, tk.Key, 22, false)
-	require.NoError(t, err)
-	require.True(t, prepared)
-	require.False(t, reserved)
-	check := func(balance int) {
-		t.Helper()
-		assert.Equal(t, balance, getTokenFromDB(t, cfg.TokenID).RemainQuota)
-		cached, err := cacheGetTokenByKey(tk.Key)
-		require.NoError(t, err)
-		assert.Equal(t, balance, cached.RemainQuota)
-		assert.Equal(t, 22-balance, cached.UsedQuota)
 	}
-	check(0)
-	require.NoError(t, st.Close(ctx, nil, "STOPPED"))
-	check(22)
+	return p.DB.BeginTx(ctx, opts)
+}
+
+func TestASRAndOrdinaryReservationCannotSpendSameTokenQuota(t *testing.T) {
+	for _, backend := range []string{"sqlite", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			cfg, in := asrFixture(t, 1100, 22)
+			resetBatchUpdateTestState(t)
+			common.BatchUpdateEnabled = true
+			if backend == "redis" {
+				useUserCacheMiniRedis(t)
+			}
+			st := NewASRStore(cfg)
+			ctx := t.Context()
+			require.NoError(t, st.Begin(ctx))
+			_, err := st.Open(ctx, in)
+			require.NoError(t, err)
+			tk := getTokenFromDB(t, cfg.TokenID)
+			if backend == "redis" {
+				_, err = cacheInitToken(tk)
+				require.NoError(t, err)
+			}
+			db := DB
+			conn, err := db.DB()
+			require.NoError(t, err)
+			pool := &asrReservationPool{DB: conn, beforeBegin: func() error { return st.Prepare(ctx) }}
+			DB = db.WithContext(ctx)
+			DB.Statement.ConnPool = pool
+			defer func() { DB = db }()
+			reserved, err := TryReserveTokenQuota(tk.Id, tk.Key, 22, false)
+			require.NoError(t, err)
+			require.Nil(t, pool.beforeBegin, "普通预扣应进入主库事务并让转写先行")
+			require.False(t, reserved)
+			check := func(balance int) {
+				t.Helper()
+				token := getTokenFromDB(t, cfg.TokenID)
+				assert.Equal(t, balance, token.RemainQuota)
+				assert.Equal(t, 22-balance, token.UsedQuota)
+				if backend == "redis" {
+					cached, err := cacheGetTokenByKey(tk.Key)
+					require.NoError(t, err)
+					assert.Equal(t, balance, cached.RemainQuota)
+					assert.Equal(t, 22-balance, cached.UsedQuota)
+				}
+			}
+			check(0)
+			require.NoError(t, st.Close(ctx, nil, "STOPPED"))
+			check(22)
+		})
+	}
 }
 
 func TestASRPrepareDoesNotExtendExpiredSubscription(t *testing.T) {

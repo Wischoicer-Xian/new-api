@@ -1,10 +1,12 @@
 package router
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,7 +102,7 @@ func (a *asrQA) provider(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func asrMockService(t *testing.T, quota int) *asrQA {
+func seedASRTestGateway(t *testing.T, quota int, upstreamBase string) (controller.ASRGateway, http.Header) {
 	t.Helper()
 	old, oldLog := model.DB, model.LOG_DB
 	oldMain, oldLogKind := common.MainDatabaseType(), common.LogDatabaseType()
@@ -122,31 +124,147 @@ func asrMockService(t *testing.T, quota int) *asrQA {
 		conn.Close()
 	})
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.WischoicerIdentity{}, &model.Channel{}, &model.Ability{}, &model.UserSubscription{}, &model.WischoicerRechargeCredit{}, &model.ASRGroup{}, &model.ASRStream{}, &model.ASRSegment{}, &model.Log{}))
-	a := &asrQA{owner: 11, token: 22, hdr: http.Header{}, received: make(chan struct{}, 2)}
+	key := "testModelCredentialOnly"
+	p := middleware.ASRPolicy{ServiceToken: strings.Repeat("mock", 8), ProductCode: "lcqa", Group: "default", Model: qaASRModel, UpstreamURL: "wss" + strings.TrimPrefix(upstreamBase, "https") + "/api-ws/v1/realtime", OwnerID: 11, TokenID: 22, ChannelID: 33, AllowSingle: true, AllowLoopback: true}
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer sk-"+key)
+	headers.Set("X-Wischoicer-ASR-Service", p.ServiceToken)
+	require.NoError(t, db.Create(&model.User{Id: p.OwnerID, Username: "mock-test", Status: common.UserStatusEnabled, Role: common.RoleCommonUser, Quota: quota, Group: p.Group}).Error)
+	require.NoError(t, db.Create(&model.Token{Id: p.TokenID, UserId: p.OwnerID, Key: key, Hidden: true, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: quota, ModelLimitsEnabled: true, ModelLimits: p.Model}).Error)
+	require.NoError(t, db.Create(&model.WischoicerIdentity{
+		CloudID: "p:lcqa:0123456789abcdef", UserID: p.OwnerID, TokenID: p.TokenID, UserGroup: p.Group,
+		QuotaWriteMode: model.QuotaWriteDirect,
+	}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: p.ChannelID, Type: constant.ChannelTypeAli, Status: common.ChannelStatusEnabled, Key: "sample-provider", BaseURL: &upstreamBase, Models: p.Model, Group: p.Group}).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: p.Group, Model: p.Model, ChannelId: p.ChannelID, Enabled: true}).Error)
+	return controller.ASRGateway{
+		Quote:  model.ASRQuote{Region: "fixture", ProviderMicrosPerSecond: 110, MultiplierPPM: 1000000, QuotaNumerator: 1000000, QuotaDenominator: 1, Minimum: "none", Rounding: "cumulative-half-up", Unit: "audio-second"},
+		Policy: p, Sessions: true, Receipts: true, QuotaPerSecond: 110, UnitSamples: 1600, PriceVersion: "qa-v1",
+	}, headers
+}
+
+func asrMockService(t *testing.T, quota int) *asrQA {
+	t.Helper()
+	return asrMockServiceWithBatch(t, quota, false)
+}
+
+func asrMockServiceWithBatch(t *testing.T, quota int, batch bool) *asrQA {
+	t.Helper()
+	a := &asrQA{received: make(chan struct{}, 2)}
 	target := httptest.NewTLSServer(http.HandlerFunc(a.provider))
 	t.Cleanup(target.Close)
 	ca := x509.NewCertPool()
 	ca.AddCert(target.Certificate())
-	key := "testModelCredentialOnly"
-	p := middleware.ASRPolicy{ServiceToken: strings.Repeat("mock", 8), ProductCode: "lcqa", Group: "default", Model: qaASRModel, UpstreamURL: "wss" + strings.TrimPrefix(target.URL, "https") + "/api-ws/v1/realtime", OwnerID: a.owner, TokenID: a.token, ChannelID: 33, AllowSingle: true, AllowLoopback: true}
-	a.hdr.Set("Authorization", "Bearer sk-"+key)
-	a.hdr.Set("X-Wischoicer-ASR-Service", p.ServiceToken)
-	require.NoError(t, db.Create(&model.User{Id: a.owner, Username: "mock-test", Status: common.UserStatusEnabled, Role: common.RoleCommonUser, Quota: quota, Group: p.Group}).Error)
-	require.NoError(t, db.Create(&model.Token{Id: a.token, UserId: a.owner, Key: key, Hidden: true, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: quota, ModelLimitsEnabled: true, ModelLimits: p.Model}).Error)
-	require.NoError(t, db.Create(&model.WischoicerIdentity{CloudID: "p:lcqa:0123456789abcdef", UserID: a.owner, TokenID: a.token, UserGroup: p.Group}).Error)
-	require.NoError(t, db.Create(&model.Channel{Id: p.ChannelID, Type: constant.ChannelTypeAli, Status: common.ChannelStatusEnabled, Key: "sample-provider", BaseURL: &target.URL, Models: p.Model, Group: p.Group}).Error)
-	require.NoError(t, db.Create(&model.Ability{Group: p.Group, Model: p.Model, ChannelId: p.ChannelID, Enabled: true}).Error)
+	g, hdr := seedASRTestGateway(t, quota, target.URL)
+	// 在注册路由之前设定批量模式，确保覆盖监听入口和后续会话的同一配置。
+	common.BatchUpdateEnabled = batch
+	a.hdr, a.owner, a.token = hdr, g.Policy.OwnerID, g.Policy.TokenID
+	g.Dialer = &websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: ca}}
 	engine := gin.New()
 	engine.Use(middleware.RequestId())
-	registerASR(engine, controller.ASRGateway{
-		Quote:  model.ASRQuote{Region: "fixture", ProviderMicrosPerSecond: 110, MultiplierPPM: 1000000, QuotaNumerator: 1000000, QuotaDenominator: 1, Minimum: "none", Rounding: "cumulative-half-up", Unit: "audio-second"},
-		Policy: p, Sessions: true, Receipts: true, QuotaPerSecond: 110, UnitSamples: 1600, PriceVersion: "qa-v1", Dialer: &websocket.Dialer{TLSClientConfig: &tls.Config{RootCAs: ca}}})
+	registerASR(engine, g)
 	a.server = httptest.NewServer(engine)
 	t.Cleanup(a.server.Close)
 	return a
 }
+
+// 入站 WebSocket 只走内存管道，复用真实握手、鉴权、开组和确认路径。
+type asrPipeWriter struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+	buf  *bufio.ReadWriter
+}
+
+func (w *asrPipeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, w.buf, nil
+}
+
+func TestRealtimeASRBatchRevokedBeforeReserve(t *testing.T) {
+	g, headers := seedASRTestGateway(t, 1100, "https://127.0.0.1:32101")
+	common.BatchUpdateEnabled = true
+	var dials atomic.Int64
+	g.Dialer = &websocket.Dialer{NetDialContext: func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, net.ErrClosed
+	}}
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	registerASR(engine, g)
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer server.Close()
+		buf := bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server))
+		req, err := http.ReadRequest(buf.Reader)
+		if err != nil {
+			return
+		}
+		req.RemoteAddr = "127.0.0.1:12345"
+		engine.ServeHTTP(&asrPipeWriter{httptest.NewRecorder(), server, buf}, req)
+	}()
+	defer func() { client.Close(); <-done }()
+	dialer := websocket.Dialer{
+		Subprotocols: []string{"wischoicer.asr.v1"}, HandshakeTimeout: 3 * time.Second,
+		NetDialContext: func(context.Context, string, string) (net.Conn, error) { return client, nil },
+	}
+	ws, res, err := dialer.DialContext(t.Context(), "ws://127.0.0.1/internal/realtime-asr/sessions?model="+qaASRModel, headers)
+	require.NoError(t, err)
+	defer ws.Close()
+	require.NoError(t, ws.SetReadDeadline(time.Now().Add(5*time.Second)))
+	id := res.Header.Get(common.RequestIdKey)
+	require.NotEmpty(t, id)
+	exchange := func(msg any) map[string]any {
+		t.Helper()
+		if msg != nil {
+			data, err := common.Marshal(msg)
+			require.NoError(t, err)
+			require.NoError(t, ws.WriteMessage(websocket.TextMessage, data))
+		}
+		_, raw, err := ws.ReadMessage()
+		require.NoError(t, err)
+		var event map[string]any
+		require.NoError(t, common.Unmarshal(raw, &event))
+		return event
+	}
+	opened := exchange(map[string]any{
+		"type": "open", "operationId": "pause", "runId": "qa-run", "epoch": 1, "sources": []string{"host", "guest"},
+		"model": qaASRModel, "format": "pcm", "sampleRate": 16000, "channels": 1,
+	})
+	require.Equal(t, "opened", opened["type"])
+	require.NoError(t, model.DB.Model(&model.WischoicerIdentity{}).Where("user_id = ?", g.Policy.OwnerID).
+		UpdateColumn("quota_write_mode", model.QuotaWriteInherit).Error)
+	rejected := exchange(map[string]any{"type": "acknowledge", "groupRequestId": id, "epoch": 1, "streams": opened["streams"]})
+	require.Equal(t, "error", rejected["type"])
+	assert.Equal(t, "ACCESS_REVOKED", rejected["code"])
+	require.Equal(t, "closed", exchange(nil)["type"])
+	assert.Zero(t, dials.Load())
+	receipt, err := model.GetASRReceipt(t.Context(), g.Policy.OwnerID, g.Policy.TokenID, g.Policy.ProductCode, id)
+	require.NoError(t, err)
+	require.True(t, receipt.Final)
+	require.Len(t, receipt.Streams, 2)
+	for _, stream := range receipt.Streams {
+		assert.Zero(t, stream.Reserved)
+		assert.Zero(t, stream.Charged)
+	}
+}
+
 func TestRealtimeASREndToEnd(t *testing.T) {
-	a := asrMockService(t, 1100)
+	testRealtimeASREndToEnd(t, false)
+}
+
+func TestRealtimeASRBatchEndToEnd(t *testing.T) {
+	testRealtimeASREndToEnd(t, true)
+}
+
+func testRealtimeASREndToEnd(t *testing.T, batch bool) {
+	t.Helper()
+	quota := 1100
+	if batch {
+		// 首次双路预留 1100，剩余 22 恰好允许每路再续一个 100 毫秒计量单位。
+		quota += 22
+	}
+	a := asrMockServiceWithBatch(t, quota, batch)
 	ws, res, err := (&websocket.Dialer{Subprotocols: []string{"wischoicer.asr.v1"}}).Dial("ws"+strings.TrimPrefix(a.server.URL, "http")+"/internal/realtime-asr/sessions?model="+qaASRModel, a.hdr)
 	if res != nil {
 		defer res.Body.Close()
@@ -179,6 +297,7 @@ func TestRealtimeASREndToEnd(t *testing.T) {
 	send(map[string]any{"type": "acknowledge", "groupRequestId": group, "epoch": 1, "streams": opened["streams"]})
 	grant := read()
 	require.Equal(t, "grant", grant["type"], "%v", grant)
+	require.EqualValues(t, 1, grant["grantSeq"])
 	assert.EqualValues(t, 2, a.services.Load())
 	lookup := func() model.ASRReceipt {
 		req, err := http.NewRequest(http.MethodGet, a.server.URL+"/internal/realtime-asr/receipts/"+group, nil)
@@ -193,17 +312,49 @@ func TestRealtimeASREndToEnd(t *testing.T) {
 		require.NoError(t, common.DecodeJson(response.Body, &result))
 		return result
 	}
-	assert.False(t, lookup().Final)
-	for _, src := range []string{"host", "guest"} {
-		send(map[string]any{"type": "audio", "version": 1, "source": src, "epoch": 1, "seq": 1, "startSample": 0, "audio": base64.StdEncoding.EncodeToString(make([]byte, 3200))})
+	first := lookup()
+	assert.False(t, first.Final)
+	require.Len(t, first.Streams, 2)
+	for _, s := range first.Streams {
+		assert.EqualValues(t, 550, s.Reserved)
 	}
-	// 用模拟上游实际收到的帧界定正常结束。主动 stop 应优先丢弃尚未送出的队列。
-	for range 2 {
-		select {
-		case <-a.received:
-		case <-time.After(3 * time.Second):
-			require.FailNow(t, "上游未收到完整的双路输入")
+	sendPair := func(seq int) {
+		t.Helper()
+		for _, src := range []string{"host", "guest"} {
+			send(map[string]any{"type": "audio", "version": 1, "source": src, "epoch": 1, "seq": seq, "startSample": (seq - 1) * 1600, "audio": base64.StdEncoding.EncodeToString(make([]byte, 3200))})
 		}
+		// 等待两路都实际收到本轮输入，避免续用或停止抢在尚未送出的帧之前。
+		for range 2 {
+			select {
+			case <-a.received:
+			case <-time.After(3 * time.Second):
+				require.FailNow(t, "上游未收到完整的双路输入")
+			}
+		}
+	}
+	sendPair(1)
+	pairs := 1
+	if batch {
+		send(map[string]any{"type": "renew", "groupRequestId": group, "epoch": 1, "grantSeq": grant["grantSeq"]})
+		renewed := read()
+		require.Equal(t, "grant", renewed["type"], "%v", renewed)
+		require.EqualValues(t, 2, renewed["grantSeq"])
+		streams, ok := renewed["streams"].([]any)
+		require.True(t, ok)
+		require.Len(t, streams, 2)
+		for _, item := range streams {
+			stream, ok := item.(map[string]any)
+			require.True(t, ok)
+			assert.EqualValues(t, 81600, stream["throughSample"])
+		}
+		var user model.User
+		var token model.Token
+		require.NoError(t, model.DB.First(&user, a.owner).Error)
+		require.NoError(t, model.DB.First(&token, a.token).Error)
+		assert.Zero(t, user.Quota)
+		assert.Zero(t, token.RemainQuota)
+		sendPair(2)
+		pairs++
 	}
 	send(map[string]any{"type": "stop", "groupRequestId": group, "epoch": 1})
 	for {
@@ -216,12 +367,24 @@ func TestRealtimeASREndToEnd(t *testing.T) {
 	receipt := lookup()
 	require.True(t, receipt.Final)
 	require.Len(t, receipt.Streams, 2)
-	assert.EqualValues(t, 3200, a.frames.Load())
+	assert.EqualValues(t, 3200*pairs, a.frames.Load())
 	for _, s := range receipt.Streams {
-		assert.EqualValues(t, 11, s.Charged)
+		assert.EqualValues(t, 1600*pairs, s.ConfirmedSamples)
+		assert.EqualValues(t, quota/2, s.Reserved)
+		assert.EqualValues(t, 11*pairs, s.Charged)
 		assert.EqualValues(t, 539, s.Released)
+		assert.Zero(t, s.Pending)
 	}
+	var user model.User
+	var token model.Token
+	require.NoError(t, model.DB.First(&user, a.owner).Error)
+	require.NoError(t, model.DB.First(&token, a.token).Error)
+	assert.Equal(t, quota-22*pairs, user.Quota)
+	assert.Equal(t, quota-22*pairs, token.RemainQuota)
+	assert.Equal(t, 22*pairs, user.UsedQuota)
+	assert.Equal(t, 22*pairs, token.UsedQuota)
 }
+
 func TestRealtimeASRProductProbe(t *testing.T) {
 	bin := os.Getenv("ASR8_PROBE_BINARY")
 	if bin == "" {
@@ -234,18 +397,19 @@ func TestRealtimeASRProductProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name                           string
 		quota, samples, frame, charged int
-		single                         bool
+		single, batch                  bool
 	}{
-		{"empty", 1100, 0, 100, 0, false},
-		{"dual-50", 1100, 16000, 50, 220, false},
-		{"dual-100", 1100, 16000, 100, 220, false},
-		{"dual-200", 1100, 16000, 200, 220, false},
-		{"device-fault", 550, 8000, 100, 55, true},
-		{"slow-prepare", 110, 1600, 100, 22, false},
-		{"renew", 4000, 99200, 100, 1364, false},
+		{"empty", 1100, 0, 100, 0, false, false},
+		{"dual-50", 1100, 16000, 50, 220, false, false},
+		{"dual-100", 1100, 16000, 100, 220, false, false},
+		{"dual-200", 1100, 16000, 200, 220, false, false},
+		{"device-fault", 550, 8000, 100, 55, true, false},
+		{"slow-prepare", 110, 1600, 100, 22, false, false},
+		{"renew", 4000, 99200, 100, 1364, false, false},
+		{"renew-batch", 4000, 99200, 100, 1364, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := asrMockService(t, tc.quota)
+			a := asrMockServiceWithBatch(t, tc.quota, tc.batch)
 			if tc.name == "slow-prepare" {
 				// 余额仅够两路各 500ms，但模拟上游的准备比它多花 300ms。
 				a.readyDelay.Store(int64(800 * time.Millisecond))

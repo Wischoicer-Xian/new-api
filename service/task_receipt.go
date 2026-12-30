@@ -595,11 +595,16 @@ func stageApplied(stages map[model.TaskBillingStage]*model.TaskBillingLedger, st
 // 同步调用回执
 // ---------------------------------------------------------------------------
 
-// BuildRequestReceipt builds the receipt of one synchronous call from its
-// in-flight hold and its usage logs. Nothing is written for it. The call must
-// belong to the calling token: both the hold and the logs record the user and
-// the token that made the call.
+// BuildRequestReceipt 按原用户和调用令牌读取同步回执。
+// 即时操作以主库为准，其他调用沿用冻结记录和消费日志。
 func BuildRequestReceipt(userID, tokenID int, requestID string) (*TaskReceipt, string, error) {
+	operation, opErr := model.LookupDirectOperation(userID, tokenID, requestID)
+	if opErr != nil {
+		return nil, ReceiptErrQueryFailed, opErr
+	}
+	if operation != nil {
+		return directOperationReceipt(operation), "", nil
+	}
 	receipt := &TaskReceipt{
 		Object:   "task_receipt",
 		Subject:  ReceiptSubject{Kind: ReceiptSubjectRequest, ID: requestID, RequestID: requestID},

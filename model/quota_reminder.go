@@ -23,13 +23,23 @@ func quotaReminderKey(userId int) string {
 // An optional reminder must not hold up a completed credit or use a stale balance.
 var ErrQuotaReminderBusy = errors.New("wallet is being flushed")
 
-// GetSettledUserQuota returns the wallet balance after settlement. When Redis
-// is enabled the cache is updated synchronously by quota mutations; when Redis
-// is disabled and batch updates are enabled, pending unflushed deltas are added
-// to the database balance so the reminder check sees the settled amount.
+// GetSettledUserQuota 与 GetUserQuota 使用同一余额来源。未配置 Redis 时，仅批量账户合入待刷差额。
 func GetSettledUserQuota(userId int) (int, error) {
-	if common.RedisEnabled || !common.BatchUpdateEnabled {
+	if common.RedisEnabled {
 		return GetUserQuota(userId, false)
+	}
+	direct, err := directQuotaForAccount(DB, userId, 0)
+	if err != nil {
+		return 0, err
+	}
+	if direct {
+		// 未找到可用账户时不能按余额为零发送提醒。
+		var quota int
+		err := DB.Model(&User{}).Select("quota").Take(&quota, "id = ?", userId).Error
+		return quota, err
+	}
+	if !common.BatchUpdateEnabled {
+		return GetUserQuota(userId, true)
 	}
 	row := batchRow{BatchUpdateTypeUserQuota, userId}
 	// A flush can start and finish during the SELECT even when this wallet

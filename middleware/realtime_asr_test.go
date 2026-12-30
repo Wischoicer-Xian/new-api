@@ -74,6 +74,7 @@ func seedRealtimeASR(t *testing.T) ASRPolicy {
 	}).Error)
 	require.NoError(t, db.Create(&model.WischoicerIdentity{
 		CloudID: "p:lcqa:0123456789abcdef", UserID: p.OwnerID, TokenID: p.TokenID, UserGroup: p.Group,
+		QuotaWriteMode: model.QuotaWriteDirect,
 	}).Error)
 	require.NoError(t, db.Create(&model.Channel{
 		Id: p.ChannelID, Type: constant.ChannelTypeAli, Status: common.ChannelStatusEnabled, Key: asrTestChannelKey,
@@ -226,7 +227,7 @@ func TestRealtimeASRExhaustionDoesNotRevokeReceiptOrExistingGrant(t *testing.T) 
 	}
 	common.BatchUpdateEnabled = true
 	_, err := ASRRoute(c.Request.Context(), p)
-	require.ErrorIs(t, err, model.ErrASRUnavailable)
+	require.NoError(t, err)
 	require.NoError(t, model.DB.Migrator().DropTable(&model.Ability{}, &model.Channel{}))
 	p.ChannelID, p.UpstreamURL = 0, ""
 	rec, read := runRealtimeASR(t, p, true, realtimeASRRequest(p, true))
@@ -241,6 +242,32 @@ func TestRealtimeASRExhaustionDoesNotRevokeReceiptOrExistingGrant(t *testing.T) 
 	require.NoError(t, model.DB.First(&token, p.TokenID).Error)
 	assert.Equal(t, common.TokenStatusExhausted, token.Status)
 	assert.Zero(t, token.RemainQuota)
+}
+
+func TestRealtimeASRWriteModeLimitsSessionsAndRenewal(t *testing.T) {
+	p := seedRealtimeASR(t)
+	t.Setenv("WISCHOICER_DIRECT_QUOTA_PRODUCT_CODES", "")
+	identity := model.DB.Model(&model.WischoicerIdentity{}).Where("user_id = ?", p.OwnerID)
+	for _, batch := range []bool{false, true} {
+		common.BatchUpdateEnabled = batch
+		require.NoError(t, identity.Update("quota_write_mode", model.QuotaWriteDirect).Error)
+		rec, c := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+		require.Equal(t, http.StatusOK, rec.Code, "batch=%t", batch)
+		for _, mode := range []string{model.QuotaWriteInherit, "unknown"} {
+			require.NoError(t, identity.Update("quota_write_mode", mode).Error)
+			rec, _ := runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+			require.Equal(t, http.StatusForbidden, rec.Code, "batch=%t mode=%s", batch, mode)
+			assert.Contains(t, rec.Body.String(), "ACCESS_REVOKED")
+			access, err := ASRRoute(c.Request.Context(), p)
+			require.ErrorIs(t, err, model.ErrASRRevoked)
+			assert.Zero(t, access)
+			rec, read := runRealtimeASR(t, p, true, realtimeASRRequest(p, true))
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Empty(t, CurrentASR(read).APIKey)
+			_, err = ASRRoute(read.Request.Context(), p)
+			assert.ErrorIs(t, err, model.ErrASRRevoked)
+		}
+	}
 }
 
 func TestRealtimeASRRejectsAmbiguousCredentialsAndHandshake(t *testing.T) {
@@ -372,8 +399,11 @@ func TestRealtimeASRRejectsUnknownPolicyAndUnavailableDB(t *testing.T) {
 	}
 	common.BatchUpdateEnabled = true
 	rec, _ = runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
+	assert.Equal(t, 200, rec.Code)
+	common.RedisEnabled = true // 配置了缓存但没有可用连接时仍拒绝新增。
+	rec, _ = runRealtimeASR(t, p, false, realtimeASRRequest(p, false))
 	assert.Equal(t, 503, rec.Code)
-	common.BatchUpdateEnabled = false
+	common.RedisEnabled = false
 	require.NoError(t, model.DB.Migrator().DropTable(&model.WischoicerIdentity{}))
 	for _, readOnly := range []bool{false, true} {
 		rec, _ := runRealtimeASR(t, p, readOnly, realtimeASRRequest(p, readOnly))

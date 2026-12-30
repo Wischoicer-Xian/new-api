@@ -693,6 +693,7 @@ func testWischoicerIdentityMigration(t *testing.T, db *gorm.DB, upgrade bool) {
 	assert.True(t, db.Migrator().HasColumn(&WischoicerIdentity{}, "UserGroup"))
 	var row WischoicerIdentity
 	require.NoError(t, db.Where("cloud_id = ?", legacyCloudID).First(&row).Error)
+	assert.Equal(t, QuotaWriteInherit, row.QuotaWriteMode)
 	assert.Equal(t, ManagedGroup, row.UserGroup, "legacy row is backfilled with the historical managed group")
 	if upgrade {
 		// I7：已上线托管账户迁移后分组与凭据不变，可正常 Resolve 并用原明文登录。

@@ -37,6 +37,9 @@ const (
 var (
 	ErrSubscriptionOrderNotFound      = errors.New("subscription order not found")
 	ErrSubscriptionOrderStatusInvalid = errors.New("subscription order status invalid")
+	ErrNoActiveSubscription           = errors.New("no active subscription")
+	ErrSubscriptionQuotaInsufficient  = errors.New("subscription quota insufficient")
+	ErrSubscriptionAllowanceExceeded  = errors.New("subscription used exceeds total")
 )
 
 const (
@@ -787,12 +790,17 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 	if userId <= 0 || planId <= 0 {
 		return errors.New("invalid userId or planId")
 	}
+	direct, err := directQuotaForAccount(DB, userId, 0)
+	if err != nil {
+		return err
+	}
 
 	var logPlanTitle string
 	var logMoney float64
 	var chargedQuota int
 	var upgradeGroup string
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	var tradeNo string
+	purchase := func(tx *gorm.DB) error {
 		plan, err := getSubscriptionPlanByIdTx(tx, planId)
 		if err != nil {
 			return err
@@ -820,9 +828,13 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 			return common.NewMessage("Insufficient balance")
 		}
 		if requiredQuota > 0 {
-			if err := tx.Model(&User{}).Where("id = ?", userId).
-				Update("quota", gorm.Expr("quota - ?", requiredQuota)).Error; err != nil {
-				return err
+			result := tx.Model(&User{}).Where("id = ? AND quota >= ?", userId, requiredQuota).
+				Update("quota", gorm.Expr("quota - ?", requiredQuota))
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return gorm.ErrRecordNotFound
 			}
 		}
 
@@ -832,7 +844,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		}
 
 		now := common.GetTimestamp()
-		tradeNo := fmt.Sprintf("SUBBALUSR%dNO%s%d", userId, common.GetRandomString(6), time.Now().UnixNano())
+		tradeNo = fmt.Sprintf("SUBBALUSR%dNO%s%d", userId, common.GetRandomString(6), time.Now().UnixNano())
 		order := &SubscriptionOrder{
 			UserId:          userId,
 			PlanId:          plan.Id,
@@ -856,12 +868,29 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 			upgradeGroup = strings.TrimSpace(subscription.UpgradeGroup)
 		}
 		return nil
-	})
+	}
+	if direct {
+		cache := captureDirectQuotaCache(userId, nil)
+		err = settlementTransaction(purchase)
+		if errors.Is(err, ErrSettlementCommitUnknown) {
+			order, checkErr := FindSubscriptionOrderByTradeNo(tradeNo)
+			if checkErr == nil && order != nil && order.UserId == userId && order.PlanId == planId && order.Status == common.TopUpStatusSuccess {
+				err = nil
+			} else {
+				common.SysError(fmt.Sprintf("subscription purchase pending review: user_id=%d plan_id=%d order_hash=%x", userId, planId, common.Sha256Raw([]byte(tradeNo))[:12]))
+			}
+		}
+		if chargedQuota > 0 {
+			cache.finish(-int64(chargedQuota), err)
+		}
+	} else {
+		err = DB.Transaction(purchase)
+	}
 	if err != nil {
 		return err
 	}
 
-	if chargedQuota > 0 {
+	if !direct && chargedQuota > 0 {
 		if err := cacheDecrUserQuota(userId, int64(chargedQuota)); err != nil {
 			common.SysLog(common.LogText("failed to decrease user quota cache after subscription balance purchase: %s", err.Error()))
 		}
@@ -1011,12 +1040,22 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 	downgradeGroup := ""
 	var userId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// 先定位属主，再按预占相同的账户、订阅顺序取锁。锁后复核归属，
+		// 防止降组时反向等待账户锁，也保留清理已无属主的旧订阅的能力。
 		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
+		if err := tx.Select("user_id").Take(&sub, "id = ?", userSubscriptionId).Error; err != nil {
 			return err
 		}
 		userId = sub.UserId
+		if err := lockForUpdate(tx.Unscoped()).Select("id").Where("id = ?", userId).Find(&User{}).Error; err != nil {
+			return err
+		}
+		if err := lockForUpdate(tx).Take(&sub, "id = ? AND user_id = ?", userSubscriptionId, userId).Error; err != nil {
+			return err
+		}
+		if err := checkDirectDeletion(tx, userId, sub.Id); err != nil {
+			return err
+		}
 		target, err := downgradeUserGroupForSubscriptionTx(tx, &sub, now)
 		if err != nil {
 			return err
@@ -1029,7 +1068,7 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 			return err
 		}
 		return nil
-	})
+	}, subscriptionResetTransactionOptions()...)
 	if err != nil {
 		return nil, err
 	}
@@ -1097,6 +1136,9 @@ func adminResetUserSubscriptionsByPlanTx(tx *gorm.DB, userId int, plan *Subscrip
 	if err := checkASRBeforeSubscriptionReset(tx, subs); err != nil {
 		return nil, err
 	}
+	if err := checkDirectOperationsBeforeSubscriptionReset(tx, subs, plan, now, advanceResetTime); err != nil {
+		return nil, err
+	}
 	for i := range subs {
 		if err := resetUserSubscriptionTx(tx, &subs[i], plan, now, advanceResetTime); err != nil {
 			return nil, err
@@ -1117,6 +1159,9 @@ func adminResetPlanSubscriptionsTx(tx *gorm.DB, plan *SubscriptionPlan, now int6
 		return nil, err
 	}
 	if err := checkASRBeforeSubscriptionReset(tx, subs); err != nil {
+		return nil, err
+	}
+	if err := checkDirectOperationsBeforeSubscriptionReset(tx, subs, plan, now, advanceResetTime); err != nil {
 		return nil, err
 	}
 	for i := range subs {
@@ -1140,7 +1185,7 @@ func AdminResetUserSubscriptionsByPlan(userId int, planId int, advanceResetTime 
 		}
 		result, err = adminResetUserSubscriptionsByPlanTx(tx, userId, plan, now, advanceResetTime)
 		return err
-	})
+	}, subscriptionResetTransactionOptions()...)
 	if err != nil {
 		return nil, err
 	}
@@ -1160,7 +1205,7 @@ func AdminResetPlanSubscriptions(planId int, advanceResetTime bool) (*Subscripti
 		}
 		result, err = adminResetPlanSubscriptionsTx(tx, plan, now, advanceResetTime)
 		return err
-	})
+	}, subscriptionResetTransactionOptions()...)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,24 +1389,33 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	if amount <= 0 {
 		return nil, errors.New("amount must be > 0")
 	}
+	direct, err := directQuotaForAccount(DB, userId, 0)
+	if err != nil {
+		return nil, err
+	}
 	now := GetDBTimestamp()
 
 	returnValue := &SubscriptionPreConsumeResult{}
+	recordID := 0
 
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err = settlementTransaction(func(tx *gorm.DB) error {
 		var existing SubscriptionPreConsumeRecord
 		query := tx.Where("request_id = ?", requestId).Limit(1).Find(&existing)
 		if query.Error != nil {
 			return query.Error
 		}
 		if query.RowsAffected > 0 {
+			if existing.UserId != userId || (direct && existing.PreConsumed != amount) {
+				return errors.New("subscription pre-consume does not match the request")
+			}
 			if existing.Status == "refunded" {
 				return errors.New("subscription pre-consume already refunded")
 			}
 			var sub UserSubscription
-			if err := tx.Where("id = ?", existing.UserSubscriptionId).First(&sub).Error; err != nil {
+			if err := tx.Take(&sub, "id = ? AND user_id = ?", existing.UserSubscriptionId, userId).Error; err != nil {
 				return err
 			}
+			recordID = existing.Id
 			returnValue.UserSubscriptionId = sub.Id
 			returnValue.PreConsumed = existing.PreConsumed
 			returnValue.AmountTotal = sub.AmountTotal
@@ -1375,10 +1429,10 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			Where("user_id = ? AND status = ? AND start_time <= ? AND end_time > ?", userId, "active", now, now).
 			Order("end_time asc, id asc").
 			Find(&subs).Error; err != nil {
-			return errors.New("no active subscription")
+			return err
 		}
 		if len(subs) == 0 {
-			return errors.New("no active subscription")
+			return ErrNoActiveSubscription
 		}
 		for _, candidate := range subs {
 			sub := candidate
@@ -1396,6 +1450,9 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 					continue
 				}
 			}
+			if amount > math.MaxInt64-max(usedBefore, 0) {
+				return ErrSubscriptionAllowanceExceeded
+			}
 			record := &SubscriptionPreConsumeRecord{
 				RequestId:          requestId,
 				UserId:             userId,
@@ -1406,9 +1463,13 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			if err := tx.Create(record).Error; err != nil {
 				var dup SubscriptionPreConsumeRecord
 				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
+					if dup.UserId != userId || dup.UserSubscriptionId != sub.Id || (direct && dup.PreConsumed != amount) {
+						return errors.New("subscription pre-consume does not match the request")
+					}
 					if dup.Status == "refunded" {
 						return errors.New("subscription pre-consume already refunded")
 					}
+					recordID = dup.Id
 					returnValue.UserSubscriptionId = sub.Id
 					returnValue.PreConsumed = dup.PreConsumed
 					returnValue.AmountTotal = sub.AmountTotal
@@ -1422,6 +1483,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			if err := tx.Save(&sub).Error; err != nil {
 				return err
 			}
+			recordID = record.Id
 			returnValue.UserSubscriptionId = sub.Id
 			returnValue.PreConsumed = amount
 			returnValue.AmountTotal = sub.AmountTotal
@@ -1429,8 +1491,18 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			returnValue.AmountUsedAfter = sub.AmountUsed
 			return nil
 		}
-		return fmt.Errorf("subscription quota insufficient, need=%d", amount)
+		return fmt.Errorf("%w, need=%d", ErrSubscriptionQuotaInsufficient, amount)
 	})
+	if errors.Is(err, ErrSettlementCommitUnknown) {
+		// 只在主库确认有完全匹配的预扣记录时才继续。
+		var record SubscriptionPreConsumeRecord
+		if checkErr := DB.Select("id").Take(&record,
+			"id = ? AND request_id = ? AND user_id = ? AND user_subscription_id = ? AND pre_consumed = ? AND status = ?",
+			recordID, requestId, userId, returnValue.UserSubscriptionId, returnValue.PreConsumed, "consumed").Error; checkErr == nil {
+			return returnValue, nil
+		}
+		common.SysError(fmt.Sprintf("subscription reservation pending review: record_id=%d user_id=%d subscription_id=%d", recordID, userId, returnValue.UserSubscriptionId))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1442,8 +1514,8 @@ func RefundSubscriptionPreConsume(requestId string) error {
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var record SubscriptionPreConsumeRecord
+	var record SubscriptionPreConsumeRecord
+	err := settlementTransaction(func(tx *gorm.DB) error {
 		if err := lockForUpdate(tx).
 			Where("request_id = ?", requestId).First(&record).Error; err != nil {
 			return err
@@ -1457,13 +1529,29 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			if record.UserSubscriptionId <= 0 {
 				return errors.New("invalid userSubscriptionId")
 			}
-			if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
+			var sub UserSubscription
+			if err := lockForUpdate(tx).Take(&sub, "id = ? AND user_id = ?", record.UserSubscriptionId, record.UserId).Error; err != nil {
+				return err
+			}
+			if _, err := directQuotaForAccount(tx, sub.UserId, 0); err != nil {
+				return err
+			}
+			if err := postConsumeUserSubscriptionDeltaTx(tx, &sub, -record.PreConsumed); err != nil {
 				return err
 			}
 		}
 		record.Status = "refunded"
 		return tx.Save(&record).Error
 	})
+	if errors.Is(err, ErrSettlementCommitUnknown) {
+		// 无法核实原退款标记时禁止重复调整。
+		var confirmed SubscriptionPreConsumeRecord
+		if checkErr := DB.Select("id").Take(&confirmed, "id = ? AND status = ?", record.Id, "refunded").Error; checkErr == nil {
+			return nil
+		}
+		common.SysError(fmt.Sprintf("subscription refund pending review: record_id=%d user_id=%d subscription_id=%d", record.Id, record.UserId, record.UserSubscriptionId))
+	}
+	return err
 }
 
 // ResetDueSubscriptions resets subscriptions whose next_reset_time has passed.
@@ -1562,22 +1650,29 @@ func PostConsumeSubscriptionQuota(userSubscriptionId int, delta int64, token *Se
 	if delta == 0 {
 		return nil
 	}
-	return settleQuota(delta, token, 0, func(tx *gorm.DB) error {
-		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta)
+	return settleQuota(delta, token, 0, userSubscriptionId, func(tx *gorm.DB, sub *UserSubscription, direct bool) error {
+		if direct && delta > 0 {
+			// 请求可能跨过订阅到期时间。到期后停止追加预扣，仍可退款和结算实际用量。
+			now := common.GetTimestamp()
+			if sub.Status != "active" || sub.StartTime > now || sub.EndTime <= now {
+				return ErrNoActiveSubscription
+			}
+		}
+		return postConsumeUserSubscriptionDeltaTx(tx, sub, delta)
 	})
 }
 
-func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta int64) error {
-	var sub UserSubscription
-	if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
-		return err
+func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, sub *UserSubscription, delta int64) error {
+	used := max(sub.AmountUsed, 0)
+	if delta > math.MaxInt64-used {
+		return ErrSubscriptionAllowanceExceeded
 	}
-	newUsed := max(sub.AmountUsed+delta, 0)
+	newUsed := max(used+delta, 0)
 	if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
-		return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
+		return fmt.Errorf("%w, used=%d total=%d", ErrSubscriptionAllowanceExceeded, newUsed, sub.AmountTotal)
 	}
 	sub.AmountUsed = newUsed
-	return tx.Save(&sub).Error
+	return tx.Save(sub).Error
 }
 
 // SettleUserSubscriptionDelta applies a post-request settlement delta and
@@ -1599,13 +1694,7 @@ func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *Settlem
 	if delta == 0 {
 		return 0, nil
 	}
-	err = settleQuota(delta, token, 0, func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).
-			First(&sub).Error; err != nil {
-			return err
-		}
+	err = settleQuota(delta, token, 0, userSubscriptionId, func(tx *gorm.DB, sub *UserSubscription, _ bool) error {
 		charge := delta
 		if charge > 0 {
 			limit := int64(math.MaxInt64)
@@ -1617,7 +1706,7 @@ func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *Settlem
 		newUsed := max(sub.AmountUsed+charge, 0)
 		applied = newUsed - sub.AmountUsed
 		sub.AmountUsed = newUsed
-		return tx.Save(&sub).Error
+		return tx.Save(sub).Error
 	})
 	if err != nil {
 		return 0, err

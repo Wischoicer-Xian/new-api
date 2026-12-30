@@ -11,7 +11,7 @@ import (
 
 func setupASRRecoveryTest(t *testing.T) *gorm.DB {
 	t.Helper()
-	db := openASRProjectionTestDB(t, &ASRGroup{}, &ASRStream{}, &ASRSegment{}, &User{}, &Token{}, &Channel{}, &WischoicerRechargeCredit{})
+	db := openASRProjectionTestDB(t, &ASRGroup{}, &ASRStream{}, &ASRSegment{}, &User{}, &Token{}, &Channel{}, &WischoicerIdentity{}, &WischoicerRechargeCredit{})
 	original, originalLog := DB, LOG_DB
 	mainType, logType := common.MainDatabaseType(), common.LogDatabaseType()
 	batch, cache := common.BatchUpdateEnabled, common.RedisEnabled
@@ -40,10 +40,15 @@ func seedASRRecoveryGroup(t *testing.T, db *gorm.DB, owner, token int, state str
 
 func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	db := setupASRRecoveryTest(t)
+	common.BatchUpdateEnabled = true
 	owner := User{Username: "asr-test-owner", Quota: 978}
 	require.NoError(t, db.Create(&owner).Error)
-	token := Token{UserId: owner.Id, Key: "asr-test-token", ExpiredTime: -1, RemainQuota: 778, UsedQuota: 22}
+	token := Token{UserId: owner.Id, Key: "asr-test-token", ExpiredTime: -1, RemainQuota: 778, UsedQuota: 22, Status: common.TokenStatusDisabled}
 	require.NoError(t, db.Create(&token).Error)
+	require.NoError(t, db.Create(&WischoicerIdentity{
+		CloudID: "p:lcqa:0123456789abcdef", UserID: owner.Id, TokenID: token.Id,
+		QuotaWriteMode: QuotaWriteDirect, RevokedAt: 1,
+	}).Error)
 	g := seedASRRecoveryGroup(t, db, owner.Id, token.Id, "preparing")
 	for _, source := range []string{"host", "guest"} {
 		line := ASRStream{
@@ -54,6 +59,29 @@ func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 		part := ASRSegment{StreamID: line.ID, SegmentSeq: 1, FundingType: "wallet", AuthorizedEnd: 1_600, Reserved: 11, State: "open"}
 		require.NoError(t, db.Create(&part).Error)
 	}
+
+	// 串产品的原单进入退避，不能动原账户的任何余额。
+	require.NoError(t, db.Model(&g).Update("product_code", "other").Error)
+	require.ErrorIs(t, ReapASR(t.Context(), 1), ErrASRRevoked)
+	require.NoError(t, db.First(&owner, owner.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 978, owner.Quota)
+	assert.Equal(t, 778, token.RemainQuota)
+	require.NoError(t, db.First(&g, g.ID).Error)
+	assert.Equal(t, "preparing", g.State)
+	require.NoError(t, db.Model(&g).Updates(map[string]any{"product_code": "lcqa", "recovery_after": 1}).Error)
+
+	// 后台没有 HTTP 鉴权的缓存检查。缓存未就绪时不能崩溃或只提交一半退款。
+	original := common.RDB
+	t.Cleanup(func() { common.RDB = original })
+	common.RedisEnabled, common.RDB = true, nil
+	require.ErrorIs(t, ReapASR(t.Context(), 1), ErrASRUnavailable)
+	common.RedisEnabled, common.RDB = false, original
+	require.NoError(t, db.First(&owner, owner.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 978, owner.Quota)
+	assert.Equal(t, 778, token.RemainQuota)
+	require.NoError(t, db.Model(&g).Update("recovery_after", 1).Error)
 
 	require.NoError(t, ReapASR(t.Context(), 1))
 	receipt, err := GetASRReceipt(t.Context(), owner.Id, token.Id, g.ProductCode, g.GroupRequestID)
@@ -77,18 +105,25 @@ func TestReapASRExpiredPreparingReleasesJointReservation(t *testing.T) {
 	assert.Zero(t, owner.RequestCount)
 	assert.Equal(t, 800, token.RemainQuota)
 	assert.Zero(t, token.UsedQuota)
+	assert.Equal(t, common.TokenStatusDisabled, token.Status)
 }
 
 func TestReapASRBacksOffFailedGroupAndContinues(t *testing.T) {
 	db := setupASRRecoveryTest(t)
 	owner := User{Username: "asr-test-owner"}
 	require.NoError(t, db.Create(&owner).Error)
+	other := User{Username: "asr-other-test-owner", AffCode: "asr-other"}
+	require.NoError(t, db.Create(&other).Error)
 	const missingToken = 42
-	bad := seedASRRecoveryGroup(t, db, owner.Id, missingToken, "pending")
+	bad := seedASRRecoveryGroup(t, db, other.Id, missingToken, "pending")
 	// 旧行升级时新增的恢复字段可以为空，仍须认领。
 	require.NoError(t, db.Model(&bad).UpdateColumns(map[string]any{"recovery_after": nil, "recovery_attempts": nil}).Error)
 	token := Token{UserId: owner.Id, Key: "asr-ok-test-token", ExpiredTime: -1}
 	require.NoError(t, db.Create(&token).Error)
+	require.NoError(t, db.Create(&[]WischoicerIdentity{
+		{CloudID: "p:lcqa:0123456789abcdef", UserID: owner.Id, TokenID: token.Id, QuotaWriteMode: QuotaWriteDirect},
+		{CloudID: "p:lcqa:fedcba9876543210", UserID: other.Id, TokenID: missingToken, QuotaWriteMode: QuotaWriteDirect},
+	}).Error)
 	good := seedASRRecoveryGroup(t, db, owner.Id, token.Id, "pending")
 
 	// 一条坏记录填满限批时，下轮仍须推进后面的可结原单。
@@ -99,10 +134,10 @@ func TestReapASRBacksOffFailedGroupAndContinues(t *testing.T) {
 	assert.True(t, receipt.Final)
 
 	// 修复确定故障，等价地推进退避时刻，不依赖测试机器的等待速度。
-	require.NoError(t, db.Create(&Token{Id: missingToken, UserId: owner.Id, Key: "asr-repaired-test-token", ExpiredTime: -1}).Error)
+	require.NoError(t, db.Create(&Token{Id: missingToken, UserId: other.Id, Key: "asr-repaired-test-token", ExpiredTime: -1}).Error)
 	require.NoError(t, db.Model(&bad).Update("recovery_after", 1).Error)
 	require.NoError(t, ReapASR(t.Context(), 1))
-	receipt, err = GetASRReceipt(t.Context(), owner.Id, missingToken, bad.ProductCode, bad.GroupRequestID)
+	receipt, err = GetASRReceipt(t.Context(), other.Id, missingToken, bad.ProductCode, bad.GroupRequestID)
 	require.NoError(t, err)
 	assert.True(t, receipt.Final)
 }
@@ -113,6 +148,9 @@ func TestReapASRLostSettlementReplyDoesNotRepeatMoneyMovements(t *testing.T) {
 	require.NoError(t, db.Create(&owner).Error)
 	token := Token{UserId: owner.Id, Key: "asr-test-token", ExpiredTime: -1, RemainQuota: 767, UsedQuota: 33}
 	require.NoError(t, db.Create(&token).Error)
+	require.NoError(t, db.Create(&WischoicerIdentity{
+		CloudID: "p:lcqa:0123456789abcdef", UserID: owner.Id, TokenID: token.Id, QuotaWriteMode: QuotaWriteDirect,
+	}).Error)
 	channel := Channel{Name: "asr-test-channel"}
 	require.NoError(t, db.Create(&channel).Error)
 	g := seedASRRecoveryGroup(t, db, owner.Id, token.Id, "active")

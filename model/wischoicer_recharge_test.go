@@ -2101,7 +2101,7 @@ func useFileSQLiteDB(t *testing.T, dsnParams string, models ...any) {
 func TestAdjustTokenQuota_ConcurrentDecreasesNeverOverdraw(t *testing.T) {
 	for flavor, dsn := range sqliteQuotaDSNs {
 		t.Run(flavor, func(t *testing.T) {
-			useFileSQLiteDB(t, dsn, &User{}, &Token{}, &TokenQuotaAdjustment{})
+			useFileSQLiteDB(t, dsn, &User{}, &Token{}, &TokenQuotaAdjustment{}, &WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{})
 			seedWischoicerUser(t, 70001, 0)
 			const callers = 12
 			results := make([]*AdjustTokenQuotaResult, callers)
@@ -2160,7 +2160,7 @@ func TestAdjustTokenQuota_ConcurrentDecreasesNeverOverdraw(t *testing.T) {
 func TestAdjustTokenQuota_DecreaseRacesWithReserve(t *testing.T) {
 	for flavor, dsn := range sqliteQuotaDSNs {
 		t.Run(flavor, func(t *testing.T) {
-			useFileSQLiteDB(t, dsn, &User{}, &Token{}, &TokenQuotaAdjustment{})
+			useFileSQLiteDB(t, dsn, &User{}, &Token{}, &TokenQuotaAdjustment{}, &WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{})
 			seedWischoicerUser(t, 70001, 0)
 
 			for i := range 12 {
@@ -2218,7 +2218,7 @@ func TestAdjustTokenQuota_DecreaseRacesWithSettleAndRefund(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			useFileSQLiteDB(t, sqliteQuotaDSNs["wal-immediate"], &User{}, &Token{}, &TokenQuotaAdjustment{})
+			useFileSQLiteDB(t, sqliteQuotaDSNs["wal-immediate"], &User{}, &Token{}, &TokenQuotaAdjustment{}, &WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{})
 			seedWischoicerUser(t, 70001, 0)
 			for i := range 8 {
 				token := seedManagedToken(t, 70001, fmt.Sprintf("%s-%d", tc.name, i), fmt.Sprintf("%s-race-%024d", tc.name, i),
@@ -2296,7 +2296,7 @@ func TestAdjustTokenQuota_DecreaseFollowsCachedBalanceWhenRedisEnabled(t *testin
 // 预扣成功则缓存归 0，减额先扣满则缓存剩 30 且预扣被拒；缓存与数据库都不为负，
 // 数据库的变化恰好等于减额量（预扣还在队列里）。
 func TestAdjustTokenQuota_DecreaseRacesWithCachedReserve(t *testing.T) {
-	useFileSQLiteDB(t, sqliteQuotaDSNs["wal-immediate"], &User{}, &Token{}, &TokenQuotaAdjustment{})
+	useFileSQLiteDB(t, sqliteQuotaDSNs["wal-immediate"], &User{}, &Token{}, &TokenQuotaAdjustment{}, &WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{})
 	useUserCacheMiniRedis(t)
 	batch := common.BatchUpdateEnabled
 	common.BatchUpdateEnabled = true

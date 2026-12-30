@@ -44,6 +44,50 @@ func (m mysqlSchemaMigrator) MigrateColumn(value any, field *schema.Field, colum
 	return m.Migrator.MigrateColumn(value, &comparisonField, columnWithoutDefault{column})
 }
 
+// MySQL 把单列唯一索引也报告为 UNIQUE。GORM 会按并不存在的 uni_
+// 约束名删除它。只核对托管账户的两个关联键和普通操作的请求号，不吞掉其他迁移错误。
+func (m mysqlSchemaMigrator) MigrateColumnUnique(value any, field *schema.Field, column gorm.ColumnType) error {
+	index, indexed := field.TagSettings["UNIQUEINDEX"]
+	if !indexed || field.Unique || field.Schema == nil {
+		return m.Migrator.MigrateColumnUnique(value, field, column)
+	}
+	var name, subject string
+	switch {
+	case field.Schema.Table == (WischoicerIdentity{}).TableName() && (field.DBName == "user_id" || field.DBName == "token_id"):
+		name = m.DB.NamingStrategy.IndexName(field.Schema.Table, field.DBName)
+		subject = "managed identity"
+	case field.Schema.Table == m.DB.NamingStrategy.TableName("DirectOperation") && field.DBName == "request_id" && index == "uq_direct_request":
+		name = index
+		subject = "direct operation"
+	default:
+		return m.Migrator.MigrateColumnUnique(value, field, column)
+	}
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Table != field.Schema.Table {
+			return m.Migrator.MigrateColumnUnique(value, field, column)
+		}
+		var parts []struct {
+			ColumnName string
+			NonUnique  int
+			Partial    int
+		}
+		if err := m.DB.Raw(`SELECT COLUMN_NAME AS column_name, NON_UNIQUE AS non_unique,
+			(SUB_PART IS NOT NULL) AS partial FROM information_schema.statistics
+			WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?
+			ORDER BY SEQ_IN_INDEX`, stmt.Table, name).Scan(&parts).Error; err != nil {
+			return err
+		}
+		if len(parts) == 0 {
+			// 缺少目标索引时交给 AutoMigrate 的索引创建阶段，保留已有约束。
+			return nil
+		}
+		if len(parts) != 1 || parts[0].ColumnName != field.DBName || parts[0].NonUnique != 0 || parts[0].Partial != 0 {
+			return fmt.Errorf("unexpected %s index definition: %s", subject, name)
+		}
+		return nil
+	})
+}
+
 type migrationColumnType interface{ gorm.ColumnType }
 
 type columnWithoutDefault struct{ migrationColumnType }

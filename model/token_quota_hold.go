@@ -124,6 +124,10 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 	if req.Quota == 0 {
 		return true, nil
 	}
+	direct, counter, err := prepareTokenQuotaWrite(req.UserID, req.TokenID)
+	if err != nil {
+		return false, err
+	}
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
 
@@ -134,7 +138,7 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 		// cachePending 是已写入 Redis、还没等到数据库提交的净增量（预扣为负），失败时取反补回。
 		cachePending int
 	)
-	err := runWischoicerTx(func(tx *gorm.DB) error {
+	err = runWischoicerTxWithCommitCheck(direct, func(tx *gorm.DB) error {
 		// SQLite BUSY 重试整段事务时，先补回上次 Lua 里已扣但未落库的量。
 		undoCacheHoldDelta(req.TokenID, tokenKey, cachePending)
 		cachePending, reserved, appliedDelta = 0, false, 0
@@ -176,7 +180,8 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 		if existing && !reopen {
 			delta = target - hold.Quota
 		}
-		if common.RedisEnabled {
+		// 直接账户必须保留下方主库更新的余额条件，缓存只在提交后同步。
+		if !direct && common.RedisEnabled {
 			result, cacheErr := cacheTryReserveTokenQuota(req.TokenID, token.Key, int64(delta))
 			if cacheErr == nil && result == cacheQuotaMiss {
 				if _, hydrateErr := cacheInitToken(token); hydrateErr == nil {
@@ -206,6 +211,9 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
+			if direct && (token.DeletedAt.Valid || token.RemainQuota >= delta) {
+				return errors.New("token quota reservation did not update the locked token")
+			}
 			return nil
 		}
 		switch {
@@ -233,6 +241,9 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 				return reopened.Error
 			}
 			if reopened.RowsAffected != 1 {
+				if direct {
+					return errors.New("token quota hold was not reopened")
+				}
 				return nil
 			}
 		default:
@@ -252,6 +263,9 @@ func ReserveTokenQuotaHold(req ReserveTokenQuotaHoldRequest) (bool, error) {
 		reserved, appliedDelta = true, delta
 		return nil
 	})
+	if appliedDelta > 0 && counter.token != nil && counter.token.Key == tokenKey {
+		counter.finish(-int64(appliedDelta), err)
+	}
 	if err != nil || !reserved {
 		undoCacheHoldDelta(req.TokenID, tokenKey, cachePending)
 		return false, err
@@ -328,10 +342,22 @@ func ShrinkTokenQuotaHold(holdID string, target int) (int, bool, error) {
 // adjustTokenQuotaHold 在一个事务里完成 hold 的 CAS 与子 Key 的净回补。
 // release 为 true 时把 hold 置为 released 并只保留 keep 作为已消费额度；
 // 为 false 时把在途额度收敛到 keep。两种情形的净回补都是「原在途额度 − keep」，
-// 先写 Redis 再提交数据库，事务失败或重试时 Redis 增量原路退回。
+// 直接账户提交后同步原代计数，其他账户保留原有 Redis 预写和补偿。
 func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, releasedAt int64) (holdQuota, credited int, changed bool, err error) {
 	if holdID == "" {
 		return 0, 0, false, nil
+	}
+	// 先无锁读取原单归属。事务内按令牌、hold 的顺序加锁后再次核对。
+	var probe TokenQuotaHold
+	if err := DB.Select("id", "token_id", "user_id").Where("hold_id = ? AND status = ?", holdID, TokenQuotaHoldStatusActive).First(&probe).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, 0, false, nil
+		}
+		return 0, 0, false, err
+	}
+	direct, counter, err := prepareTokenQuotaWrite(probe.UserId, probe.TokenId)
+	if err != nil {
+		return 0, 0, false, err
 	}
 	unlock := lockSQLiteTokenMutation()
 	defer unlock()
@@ -339,20 +365,12 @@ func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, 
 	var token Token
 	var tokenKey string
 	var cachePending int
-	err = runWischoicerTx(func(tx *gorm.DB) error {
+	err = runWischoicerTxWithCommitCheck(direct, func(tx *gorm.DB) error {
 		undoCacheHoldDelta(hold.TokenId, tokenKey, cachePending)
 		cachePending, changed = 0, false
 		hold = TokenQuotaHold{}
 
-		// 与预占同一个锁顺序：先无锁读出 hold 的归属，再锁令牌行，最后锁定 hold 行并复核仍在途。
-		var probe TokenQuotaHold
-		if err := tx.Select("token_id").Where("hold_id = ?", holdID).First(&probe).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
-			return err
-		}
-		if err := lockForUpdate(tx).Unscoped().Select("id", "key").Where("id = ?", probe.TokenId).First(&token).Error; err != nil {
+		if err := lockForUpdate(tx).Unscoped().Select("id", "user_id", "key").Where("id = ?", probe.TokenId).First(&token).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
 			}
@@ -367,13 +385,16 @@ func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, 
 		if locked == nil || locked.Status != TokenQuotaHoldStatusActive {
 			return nil
 		}
+		if locked.Id != probe.Id || locked.TokenId != token.Id || locked.UserId != token.UserId || locked.UserId != probe.UserId {
+			return errQuotaWriteMode
+		}
 		hold = *locked
 		keep = min(max(keep, 0), hold.Quota)
 		if !release && hold.Quota <= keep {
 			return nil
 		}
 		credit := hold.Quota - keep
-		if common.RedisEnabled {
+		if !direct && common.RedisEnabled {
 			if _, err := cacheApplyTokenQuotaDelta(hold.TokenId, tokenKey, int64(credit)); err != nil {
 				return fmt.Errorf("token quota hold cache credit unavailable: %w", err)
 			}
@@ -405,12 +426,19 @@ func adjustTokenQuotaHold(holdID string, release bool, keep int, reason string, 
 		if releasedAt > 0 {
 			tokenUpdates["accessed_time"] = releasedAt
 		}
-		if err := tx.Unscoped().Model(&Token{}).Where("id = ?", hold.TokenId).Updates(tokenUpdates).Error; err != nil {
-			return err
+		written := tx.Unscoped().Model(&Token{}).Where("id = ?", hold.TokenId).Updates(tokenUpdates)
+		if written.Error != nil {
+			return written.Error
+		}
+		if direct && credit > 0 && written.RowsAffected != 1 {
+			return errors.New("token quota hold refund did not update the locked token")
 		}
 		holdQuota, credited, changed = hold.Quota, credit, true
 		return nil
 	})
+	if changed && credited > 0 && counter.token != nil && counter.token.Key == tokenKey {
+		counter.finish(int64(credited), err)
+	}
 	if err != nil || !changed {
 		undoCacheHoldDelta(hold.TokenId, tokenKey, cachePending)
 		return 0, 0, false, err

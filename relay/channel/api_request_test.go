@@ -14,6 +14,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResolveHeaderOverride_ExcludesInternalOperationHeaders(t *testing.T) {
+	for _, rule := range []string{"*", "re:(?i)^x-"} {
+		t.Run(rule, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Request.Header.Set("X-Wischoicer-Operation-Id", "synthetic-op")
+			c.Request.Header.Set("X-Wischoicer-Original-Request-Id", "synthetic-request")
+			c.Request.Header.Set("X-Trace-Id", "synthetic-trace")
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{HeadersOverride: map[string]any{
+				rule:                               "",
+				"X-WISCHOICER-Operation-Id":        "synthetic-override",
+				"X-Wischoicer-Original-Request-Id": "{client_header:X-Trace-Id}",
+				"X-Aliased-Operation":              "{client_header:x-wischoicer-operation-ID}",
+				"X-Aliased-Request":                "{client_header:X-Wischoicer-Original-Request-Id}",
+				"X-Upstream-Trace":                 "{client_header:X-Trace-Id}",
+			}}}
+
+			headers, err := ResolveHeaderOverride(info, c)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{
+				"x-trace-id":       "synthetic-trace",
+				"x-upstream-trace": "synthetic-trace",
+			}, headers)
+			assert.Equal(t, "synthetic-op", c.Request.Header.Get("X-Wischoicer-Operation-Id"))
+			assert.Equal(t, "synthetic-request", c.Request.Header.Get("X-Wischoicer-Original-Request-Id"))
+		})
+	}
+}
+
 func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)

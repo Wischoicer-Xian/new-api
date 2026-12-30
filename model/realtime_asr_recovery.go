@@ -17,7 +17,7 @@ func ReapASR(ctx context.Context, limit int) error {
 	if limit <= 0 || limit > 200 {
 		return ErrASRInvalid
 	}
-	if common.BatchUpdateEnabled {
+	if DB == nil {
 		return ErrASRUnavailable
 	}
 	db := DB.WithContext(ctx)

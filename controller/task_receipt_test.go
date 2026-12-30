@@ -1787,7 +1787,7 @@ func TestFeatureUsageDetails_FeeReadCarriesReceiptIdentifiers(t *testing.T) {
 	assert.Equal(t, 126, feeReadToken[0].TokenID)
 	assert.Equal(t, "unattributed-sub-key", feeReadToken[0].TokenName)
 	assert.Equal(t, "req-unattr", *feeReadToken[0].RequestID, "unattributed logs keep their top-level request_id")
-	
+
 	logRecorder := httptest.NewRecorder()
 	logCtx, _ := gin.CreateTestContext(logRecorder)
 	logCtx.Set("id", receiptTestUser)

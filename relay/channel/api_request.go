@@ -1,10 +1,12 @@
 package channel
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
@@ -140,9 +142,24 @@ func isHeaderPassthroughRuleKey(key string) bool {
 	return strings.HasPrefix(lower, headerPassthroughRegexPrefix) || strings.HasPrefix(lower, headerPassthroughRegexPrefixV2)
 }
 
+func isInternalOperationHeader(name string) bool {
+	name = strings.TrimSpace(name)
+	return strings.EqualFold(name, "X-Wischoicer-Operation-Id") ||
+		strings.EqualFold(name, "X-Wischoicer-Original-Request-Id")
+}
+
+// StripInternalOperationHeaders 从渠道参数覆盖的请求头快照或最终出站头中删除内部操作标识。
+func StripInternalOperationHeaders[V any](header map[string]V) {
+	for name := range header {
+		if isInternalOperationHeader(name) {
+			delete(header, name)
+		}
+	}
+}
+
 func shouldSkipPassthroughHeader(name string) bool {
 	name = strings.TrimSpace(name)
-	if name == "" {
+	if name == "" || isInternalOperationHeader(name) {
 		return true
 	}
 	lower := strings.ToLower(name)
@@ -164,6 +181,9 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
 		name := strings.TrimSpace(afterPrefix[:end])
 		if name == "" {
 			return "", false, fmt.Errorf("client_header placeholder name is empty: %q", template)
+		}
+		if isInternalOperationHeader(name) {
+			return "", false, nil
 		}
 		if c == nil || c.Request == nil {
 			return "", false, fmt.Errorf("missing request context for client_header placeholder")
@@ -269,7 +289,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 			continue
 		}
 		key := strings.TrimSpace(strings.ToLower(k))
-		if key == "" {
+		if key == "" || isInternalOperationHeader(key) {
 			continue
 		}
 
@@ -355,6 +375,7 @@ func applyHeaderOverrideToRequest(req *http.Request, headerOverride map[string]s
 			req.Host = value
 		}
 	}
+	StripInternalOperationHeaders(req.Header)
 }
 
 // RequestSigner is an adaptor that signs every upstream request it sends.
@@ -399,7 +420,7 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
 		return nil, err
 	}
-	resp, err := doRequest(c, req, info)
+	resp, err := DoRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
@@ -435,7 +456,7 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	if marker, ok := a.(TaskSubmitAttemptMarker); ok {
 		marker.MarkSubmitAttempted(c)
 	}
-	resp, err := doRequest(c, req, info)
+	resp, err := DoRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
@@ -481,6 +502,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		targetHeader.Set(key, value)
 	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	StripInternalOperationHeaders(targetHeader)
 	if _, signs := a.(RequestSigner); signs {
 		targetURL, parseErr := url.Parse(fullRequestURL)
 		if parseErr != nil {
@@ -502,6 +524,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
+	StripInternalOperationHeaders(targetHeader)
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
 	if err != nil {
 		statusCode := http.StatusInternalServerError
@@ -530,7 +553,84 @@ func toWebSocketURL(raw string) string {
 }
 
 func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	return doRequest(c, req, info)
+	return doRequest(c, req, info, true)
+}
+
+// 只有完成构造、签名和代理选择的请求才可申请发送权。
+func verifyDirectOperationSending(info *common.RelayInfo, req *http.Request) error {
+	if service.DirectOperationStarted(info) {
+		return types.NewErrorWithStatusCode(errors.New("direct operation has already started sending"),
+			types.ErrorCodeInvalidRequest, http.StatusConflict, types.ErrOptionWithSkipRetry())
+	}
+	if err := service.ValidateDirectHTTP(info, req); err != nil {
+		return err
+	}
+	if info.TaskRelayInfo != nil || info.TokenStrictQuotaCap {
+		return nil
+	}
+	switch info.RelayMode {
+	case constant.RelayModeAudioTranscription, constant.RelayModeAudioTranslation, constant.RelayModeRealtime:
+		return nil
+	}
+	if err := service.MarkDirectSending(info); err != nil {
+		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithClientDetail(types.OpenAIError{
+				Message: "failed to verify sending permission", Type: string(types.ErrorTypeNewAPIError), Code: types.ErrorCodeUpdateDataError,
+			}))
+	}
+	if !service.DirectOperationStarted(info) {
+		return nil
+	}
+	// 禁止 HTTP 传输层回卷请求体后重发。空请求体也不能走无请求体的自动重放分支。
+	req.GetBody = nil
+	if req.Body == nil || req.Body == http.NoBody {
+		req.Body = io.NopCloser(strings.NewReader(""))
+	}
+	return nil
+}
+
+// TLS 回调可能来自并行拨号。只有单次握手失败，且请求从未取得可写连接，才可确认未发送。
+type directHTTPTrace struct {
+	io.ReadCloser
+	mu             sync.Mutex
+	handshakeError error
+	possibleSend   bool
+}
+
+func (t *directHTTPTrace) markPossibleSend() {
+	t.mu.Lock()
+	t.possibleSend = true
+	t.mu.Unlock()
+}
+
+func (t *directHTTPTrace) Read(p []byte) (int, error) {
+	// 传输层一旦开始读取正文，即使没有报告完成写入，也不能证明请求未发出。
+	t.markPossibleSend()
+	return t.ReadCloser.Read(p)
+}
+
+func (t *directHTTPTrace) clientTrace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if err == nil || t.handshakeError != nil {
+				t.possibleSend = true
+			}
+			t.handshakeError = err
+		},
+		GotConn:              func(httptrace.GotConnInfo) { t.markPossibleSend() },
+		WroteHeaderField:     func(string, []string) { t.markPossibleSend() },
+		WroteHeaders:         t.markPossibleSend,
+		WroteRequest:         func(httptrace.WroteRequestInfo) { t.markPossibleSend() },
+		GotFirstResponseByte: t.markPossibleSend,
+	}
+}
+
+func (t *directHTTPTrace) failedBeforeSend(err error) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.possibleSend && t.handshakeError != nil && errors.Is(err, t.handshakeError)
 }
 
 // keepUpstreamRedirectResponse stops net/http from following redirects while
@@ -539,15 +639,12 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo, verifyDirectSending bool) (*http.Response, error) {
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
-	// Clients are cached and shared across channels, so override redirect
-	// behavior on a shallow copy instead of mutating the cached client. This
-	// still reuses its transport and connection pools, including HTTP/2's
-	// transparent stream retries.
+	// 客户端由多个渠道共享。浅拷贝只关闭重定向，仍复用传输层和连接池。
 	relayClient := *client
 	relayClient.CheckRedirect = keepUpstreamRedirectResponse
 	if common2.DebugEnabled && req != nil && req.URL != nil {
@@ -557,6 +654,16 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			policy.Protocol,
 			policy.Shards,
 			policy.String())
+	}
+
+	StripInternalOperationHeaders(req.Header)
+	if verifyDirectSending {
+		if err := verifyDirectOperationSending(info, req); err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
 	}
 
 	if info.IsStream {
@@ -571,8 +678,17 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	var directTrace *directHTTPTrace
+	if verifyDirectSending && service.DirectOperationStarted(info) && req.URL.Scheme == "https" {
+		directTrace = &directHTTPTrace{ReadCloser: req.Body}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), directTrace.clientTrace()))
+		req.Body = directTrace
+	}
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		if directTrace != nil && resp == nil && directTrace.failedBeforeSend(err) {
+			service.NoteDirectNoSend(info)
+		}
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()
@@ -649,7 +765,7 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	if marker, ok := a.(TaskSubmitAttemptMarker); ok {
 		marker.MarkSubmitAttempted(c)
 	}
-	resp, err := doRequest(c, req, info)
+	resp, err := doRequest(c, req, info, false)
 	if err != nil {
 		// A TLS handshake that never completed means the HTTP request was
 		// never written to the wire, so the provider cannot have accepted

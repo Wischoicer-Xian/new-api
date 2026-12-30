@@ -258,6 +258,8 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	// 每个事件都会被包装为普通 POST，预扣阶段只能通过服务端标记区分 WebSocket 会话。
+	c.Set("responses_websocket_call", true)
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
 	started := time.Now()

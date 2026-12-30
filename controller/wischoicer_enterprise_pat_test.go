@@ -102,7 +102,7 @@ func newEnterprisePATEnv(t *testing.T, db *gorm.DB) *enterprisePATEnv {
 		&model.User{}, &model.UserSession{}, &model.Log{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{},
 		&model.UserAccessToken{}, &model.Option{}, &model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{},
 		&model.PasskeyCredential{}, &model.UserOAuthBinding{}, &model.Token{}, &model.TokenQuotaAdjustment{},
-		&model.WischoicerIdentity{},
+		&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{},
 	))
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 	require.NoError(t, authz.Init(db))

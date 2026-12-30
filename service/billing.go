@@ -18,7 +18,41 @@ import (
 const (
 	BillingSourceWallet       = "wallet"
 	BillingSourceSubscription = "subscription"
+	directBillingLogKey       = "direct_billing_log"
 )
+
+// DirectRelayLogReason 返回即时请求的固定日志分类和是否为预期拒绝。其他产品沿用原日志。
+func DirectRelayLogReason(c *gin.Context, apiErr *types.NewAPIError) (string, bool) {
+	if apiErr == nil || c == nil || !c.GetBool(directBillingLogKey) {
+		return "", false
+	}
+	if errors.Is(apiErr, model.ErrSettlementCommitUnknown) {
+		return billingFailureLogReason(apiErr), false
+	}
+	switch {
+	case errors.Is(apiErr, ErrDirectRouteUnsupported):
+		return "unsupported_route", true
+	case errors.Is(apiErr, model.ErrDirectOperationDuplicate):
+		return "duplicate_operation", true
+	case errors.Is(apiErr, model.ErrDirectOperationFunds):
+		return "insufficient_funds", true
+	case errors.Is(apiErr, model.ErrDirectOperationToken):
+		return "token_limit", true
+	case errors.Is(apiErr, model.ErrDirectOperationInvalid):
+		return billingFailureLogReason(apiErr), apiErr.StatusCode == http.StatusBadRequest
+	}
+	// 错误码可能来自厂商，只记录网关确定的来源或本地计费分类。
+	source := RelayErrorSource(apiErr)
+	if source == "local" {
+		switch apiErr.GetErrorCode() {
+		case types.ErrorCodeUpdateDataError, types.ErrorCodeQueryDataError:
+			return billingFailureLogReason(apiErr), false
+		case types.ErrorCodeInvalidRequest:
+			return "invalid_request", apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusConflict
+		}
+	}
+	return source, false
+}
 
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
@@ -117,7 +151,7 @@ func isEmptyGenerationFailure(info *relaycommon.RelayInfo, usage *dto.Usage) boo
 // 协议层只记录响应事实，不能为免扣费改写响应或触发重试。命中后仍须以 0 结算，
 // 提前返回会留下预扣额度。消费日志必须使用本函数返回的实际扣费金额。
 //
-// 结算回滚时只扣了预扣额。提交结果未知时保留预扣额和预期扣费金额，供管理员核对。
+// 即时操作以主库结清记录为准。原有结算回滚时只扣了预扣额。提交结果未知时保留预扣额和预期扣费金额，供管理员核对。
 func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, quota int, billable bool) (int, map[string]any) {
 	info.EmptyFailure = isEmptyGenerationFailure(info, usage)
 	if info.EmptyFailure && info.HasChannelMeta() && info.ChannelSetting.NoChargeEmptyFailure {
@@ -126,23 +160,36 @@ func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 	// 受限子 Key 只退不追：传给结算、消费日志与用量计数的必须是同一个封顶后金额。
 	quota = StrictSettleQuota(info, quota)
 	var admin map[string]any
+	operation := operationSession(info)
+	var operationID int64
+	if operation != nil {
+		operation.mu.Lock()
+		operationID = operation.operation.ID
+		operation.operationBillable = billable
+		operation.mu.Unlock()
+	}
 	if err := SettleBilling(ctx, info, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 		reserved := info.FinalPreConsumedQuota
 		if info.Billing != nil {
 			reserved = info.Billing.GetPreConsumedQuota()
 		}
 		unknown := errors.Is(err, model.ErrSettlementCommitUnknown)
-		admin = map[string]any{
-			"settlement_failure": map[string]any{
-				"expected_quota": quota, "pre_consumed_quota": reserved, "commit_unknown": unknown,
-			},
+		failure := map[string]any{
+			"expected_quota": quota, "pre_consumed_quota": reserved, "commit_unknown": unknown,
 		}
-		if !unknown {
-			quota = reserved
+		admin = map[string]any{"settlement_failure": failure}
+		if operation != nil {
+			reason := billingFailureLogReason(err)
+			failure["reason"] = reason
+			logger.LogError(ctx, common.LogText("direct billing settlement failed: operation_id=%d reason=%s", operationID, reason))
+		} else {
+			logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+			if !unknown {
+				quota = reserved
+			}
 		}
 	}
-	if billable || quota > 0 {
+	if operation == nil && (billable || quota > 0) {
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, quota)
 		model.UpdateChannelUsedQuota(info.ChannelId, quota)
 	}

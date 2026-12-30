@@ -190,6 +190,9 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 }
 
 func InitDB() (err error) {
+	if _, parseErr := parseDirectQuotaProducts(os.Getenv(directQuotaProductsEnv)); parseErr != nil {
+		common.SysError(common.LogText("invalid direct quota product list, related provisioning blocked"))
+	}
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
 		common.SetMainDatabaseType(dbType)
@@ -396,6 +399,8 @@ func migrateDB() error {
 		&WischoicerSubscriptionGrant{},
 		&TokenQuotaAdjustment{},
 		&TokenQuotaHold{},
+		&DirectQuotaAccount{},
+		&DirectOperation{},
 		&ASRGroup{},
 		&ASRStream{},
 		&ASRSegment{},

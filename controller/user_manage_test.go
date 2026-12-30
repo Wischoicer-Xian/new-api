@@ -71,7 +71,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	})
 	require.NoError(t, db.AutoMigrate(
 		&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{},
-		&model.WischoicerRechargeCredit{},
+		&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.Token{}, &model.WischoicerRechargeCredit{},
 		&model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{},
 	))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))

@@ -444,7 +444,7 @@ func setupWalletMachineTestDB(t *testing.T) *gorm.DB {
 	dbFile := filepath.Join(t.TempDir(), "wallet-machine.db")
 	db, err := gorm.Open(sqlite.Open(dbFile), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.TokenQuotaHold{}, &model.WischoicerRechargeCredit{}))
+	require.NoError(t, db.AutoMigrate(&model.WischoicerIdentity{}, &model.DirectQuotaAccount{}, &model.DirectOperation{}, &model.ASRGroup{}, &model.User{}, &model.Token{}, &model.TokenQuotaAdjustment{}, &model.TokenQuotaHold{}, &model.WischoicerRechargeCredit{}))
 	db.Exec("PRAGMA busy_timeout = 5000")
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)

@@ -41,6 +41,7 @@ func TestMain(m *testing.M) {
 
 	if err := db.AutoMigrate(
 		&Task{},
+		&WischoicerIdentity{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{},
 		&User{},
 		&UserSession{},
 		&AuthFlow{},

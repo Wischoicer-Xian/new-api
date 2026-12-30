@@ -800,7 +800,14 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(models...))
+	// 计费查询也使用隔离前缀，不能创建或删除无前缀的共享托管表。
+	identityTable := db.NamingStrategy.TableName("WischoicerIdentity")
+	require.NoError(t, db.Table(identityTable).AutoMigrate(&model.WischoicerIdentity{}))
+	require.NoError(t, db.AutoMigrate(&model.DirectQuotaAccount{}, &model.DirectOperation{}))
+	groupTable := db.NamingStrategy.TableName("RealtimeAsrGroup")
+	require.NoError(t, db.Table(groupTable).AutoMigrate(&model.ASRGroup{}))
 	t.Cleanup(func() {
+		require.NoError(t, db.Migrator().DropTable(groupTable, &model.DirectOperation{}, &model.DirectQuotaAccount{}, identityTable))
 		require.NoError(t, db.Migrator().DropTable(models...))
 		assertNoDialectFixtureTablesLeft(t, db, prefix)
 	})

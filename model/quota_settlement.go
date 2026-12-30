@@ -22,6 +22,23 @@ type SettlementToken struct {
 	Key string
 }
 
+// DirectQuotaForBilling 在请求前核实计费归属和写账方式，免预扣的请求也需核验。
+func DirectQuotaForBilling(userID, tokenID int) (bool, error) {
+	if userID <= 0 {
+		return false, errQuotaWriteMode
+	}
+	owner, err := resolveQuotaOwner(DB, userID, tokenID)
+	if err != nil || !owner.direct {
+		return false, err
+	}
+	// 高余额免预扣也需要核实开户授权。已撤销账户的原单仍可收尾。
+	var id int
+	if err := owner.activeQuotaScope(DB).Model(&User{}).Where("id = ? AND status = ?", userID, common.UserStatusEnabled).Select("id").Take(&id).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // QuotaGeneration belongs to the live counters, not to a request. Concurrent
 // settlements share it. Expiry and rehydration from SQL start a new generation.
 // HSETNX never runs on a missing hash, and metadata refreshes leave it intact.
@@ -108,31 +125,66 @@ func SettleWalletQuota(userID, delta int, token *SettlementToken) error {
 	if delta < -common.MaxWalletQuota {
 		return ErrWalletQuotaLimitExceeded
 	}
-	return settleQuota(int64(delta), token, userID, nil)
+	return settleQuota(int64(delta), token, userID, 0, nil)
 }
 
 // settleQuota applies the funding adjustment (a wallet or a subscription)
 // and the token adjustment together. A positive delta is a charge.
-func settleQuota(delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {
+func settleQuota(delta int64, token *SettlementToken, walletID, subscriptionID int, applySubscription func(*gorm.DB, *UserSubscription, bool) error) error {
 	if token != nil && (token.ID <= 0 || delta < -common.MaxQuota || delta > common.MaxQuota) {
 		return errors.New("invalid token settlement")
 	}
-	if subscription == nil && walletID <= 0 {
+	if applySubscription == nil && walletID <= 0 {
 		return errors.New("invalid wallet settlement")
+	}
+	userID := walletID
+	if applySubscription != nil {
+		var sub UserSubscription
+		if err := DB.Select("user_id").Take(&sub, "id = ?", subscriptionID).Error; err != nil {
+			return err
+		}
+		userID = sub.UserId
+	}
+	if userID <= 0 {
+		return errors.New("invalid settlement account")
+	}
+	tokenID := 0
+	if token != nil {
+		tokenID = token.ID
+	}
+	owner, err := resolveQuotaOwner(DB, userID, tokenID)
+	direct := owner.direct
+	if err != nil {
+		return err
+	}
+	writeSubscription := func(tx *gorm.DB) error {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).Take(&sub, "id = ? AND user_id = ?", subscriptionID, userID).Error; err != nil {
+			return err
+		}
+		return applySubscription(tx, &sub, direct)
 	}
 	// Keep batch mode on the existing queues. An instance owns only its
 	// own queue and must never reconstruct a Redis balance from that queue.
-	if common.BatchUpdateEnabled {
-		if subscription == nil {
-			addNewRecord(BatchUpdateTypeUserQuota, walletID, -int(delta))
-			if err := cacheDecrUserQuota(walletID, delta); err != nil {
-				common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, err))
-			}
-		} else if err := settlementTransaction(subscription); err != nil {
+	if !direct && common.BatchUpdateEnabled {
+		var walletDelta, tokenDelta int
+		if applySubscription == nil {
+			walletDelta = -int(delta)
+		} else if err := settlementTransaction(writeSubscription); err != nil {
 			return err
 		}
 		if token != nil {
-			addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -int(delta))
+			tokenDelta = -int(delta)
+		}
+		if err := owner.enqueueQuota(walletDelta, tokenDelta); err != nil {
+			return err
+		}
+		if applySubscription == nil {
+			if err := cacheDecrUserQuota(walletID, delta); err != nil {
+				common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, err))
+			}
+		}
+		if token != nil {
 			if common.RedisEnabled {
 				if _, err := cacheApplyTokenQuotaDelta(token.ID, token.Key, -delta); err != nil {
 					common.SysError(common.LogText("failed to sync settlement for token %d: %s", token.ID, err))
@@ -144,39 +196,56 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 
 	var userGeneration *string
 	var tokenGeneration string
-	// Never send a paired adjustment to two independent batch queues.
 	for attempt := range 2 {
+		var cache directQuotaCache
+		if direct {
+			cache = captureDirectQuotaCache(walletID, token)
+		}
 		tokenWriteFailed := false
 		err := settlementTransaction(func(tx *gorm.DB) error {
+			// 即时账户按钱包、令牌、订阅的顺序加锁，与转写预留保持一致。
 			var err error
 			switch {
-			case subscription != nil:
-				err = subscription(tx)
-			case delta > 0:
+			case applySubscription != nil && !direct:
+				err = writeSubscription(tx)
+			case walletID > 0 && delta > 0:
 				err = applyUserQuotaDelta(tx, walletID, -int(delta))
-			default:
+			case walletID > 0:
 				err = increaseUserQuota(tx, walletID, -int(delta))
 			}
 			if err != nil {
 				return err
 			}
 			if token != nil {
-				// Soft deletion during an in-flight request must not cancel
-				// its charge. This update leaves the deletion marker intact.
-				if err := applyTokenQuotaDelta(tx.Unscoped(), token.ID, -int(delta)); err != nil {
+				// 令牌软删后，进行中的请求仍可能需要按原单结算。
+				if err := applyTokenQuotaDelta(tx.Unscoped().Where("user_id = ?", userID), token.ID, -int(delta)); err != nil {
 					tokenWriteFailed = true
 					return err
 				}
 			}
-			userGeneration, tokenGeneration = settlementCacheGenerations(walletID, token)
+			if direct && applySubscription != nil {
+				return writeSubscription(tx)
+			}
+			if !direct {
+				userGeneration, tokenGeneration = settlementCacheGenerations(walletID, token)
+			}
 			return nil
 		})
+		if direct {
+			cache.finish(-delta, err)
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, ErrSettlementCommitUnknown) {
+				common.SysError(common.LogText("quota settlement pending review: user_id=%d subscription_id=%d token_id=%d delta=%d", userID, subscriptionID, tokenID, delta))
+			}
+		}
 		if err == nil {
 			break
 		}
 		// The relay normally calls Settle just once. Retry a failed token
 		// write once, only when COMMIT was never attempted.
-		if tokenWriteFailed && attempt == 0 && !errors.Is(err, gorm.ErrRecordNotFound) {
+		if tokenWriteFailed && attempt == 0 && !errors.Is(err, gorm.ErrRecordNotFound) && !errors.Is(err, ErrSettlementCommitUnknown) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}

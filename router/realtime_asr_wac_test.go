@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -97,9 +98,11 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 	for _, entry := range exceptions {
 		assert.NotContains(t, entry.Endpoint, "/internal/realtime-asr/")
 	}
-	a := asrMockService(t, 1100)
-	r, ok := a.server.Config.Handler.(*gin.Engine)
-	require.True(t, ok)
+	gateway, headers := seedASRTestGateway(t, 1100, "https://127.0.0.1:32101")
+	common.BatchUpdateEnabled = true
+	r := gin.New()
+	r.Use(middleware.RequestId())
+	registerASR(r, gateway)
 	var names []string
 	for _, route := range r.Routes() {
 		assert.True(t, validASRResource(route.Path), route.Path)
@@ -107,7 +110,7 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"GET /internal/realtime-asr/sessions", "GET /internal/realtime-asr/receipts/:requestId"}, names)
 	id := common.NewRequestId()
-	group := model.ASRGroup{GroupRequestID: id, OwnerID: a.owner, TokenID: a.token, ProductCode: "lcqa", RunID: "run", OperationID: "op", State: "closed", Revision: 2}
+	group := model.ASRGroup{GroupRequestID: id, OwnerID: gateway.Policy.OwnerID, TokenID: gateway.Policy.TokenID, ProductCode: "lcqa", RunID: "run", OperationID: "op", State: "closed", Revision: 2}
 	require.NoError(t, model.DB.Create(&group).Error)
 	line := model.ASRStream{GroupID: group.ID, Source: "host", RequestID: "asr-" + id, State: "closed", ClosedAt: 1000}
 	require.NoError(t, model.DB.Create(&line).Error)
@@ -127,7 +130,7 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/internal/realtime-asr/"+tc.path, nil)
 		req.RemoteAddr = "127.0.0.1:3456"
-		req.Header = a.hdr.Clone()
+		req.Header = headers.Clone()
 		if !strings.Contains(tc.path, "bad_key") {
 			for k := range req.URL.Query() {
 				assert.True(t, asrFieldName.MatchString(k), k)
@@ -148,6 +151,32 @@ func TestWACRealtimeASRChecksRegisteredRoutesAndWireResponses(t *testing.T) {
 				assert.NotEmpty(t, body["segments"])
 			}
 		}
+	}
+	// 关闭新增后，耗尽的原凭证仍有读权限。串产品的组号则不能查询。
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", gateway.Policy.TokenID).
+		Updates(map[string]any{"remain_quota": 0, "status": common.TokenStatusExhausted}).Error)
+	wrongProduct := model.ASRGroup{
+		GroupRequestID: common.NewRequestId(), OwnerID: group.OwnerID, TokenID: group.TokenID,
+		ProductCode: "other", RunID: "other-run", OperationID: "other-op", State: "closed", Revision: 1,
+	}
+	require.NoError(t, model.DB.Create(&wrongProduct).Error)
+	gateway.Sessions = false
+	readOnly := gin.New()
+	registerASR(readOnly, gateway)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"receipts/" + id, http.StatusOK},
+		{"receipts/" + wrongProduct.GroupRequestID, http.StatusNotFound},
+		{"sessions?model=" + qaASRModel, http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/internal/realtime-asr/"+tc.path, nil)
+		req.RemoteAddr = "127.0.0.1:3456"
+		req.Header = headers.Clone()
+		rec := httptest.NewRecorder()
+		readOnly.ServeHTTP(rec, req)
+		assert.Equal(t, tc.status, rec.Code)
 	}
 }
 
