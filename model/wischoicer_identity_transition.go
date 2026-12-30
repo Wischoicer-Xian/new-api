@@ -30,8 +30,9 @@ const (
 )
 
 // WischoicerIdentityTransition 主体阶段持久化。cloud_id 是主键（一个主体最多
-// 一行阶段）；user_id / token_id 与三元组绑定，重绑后的旧三元组在身份行锁处
-// 404，阶段行不参与匹配。
+// 一行阶段）；user_id / token_id 记录登记时的三元组：重绑后带旧三元组的请求在
+// 身份行锁处 404，带新三元组的请求则因阶段行仍是旧三元组而 409（阶段与实际
+// 数据冲突）。
 type WischoicerIdentityTransition struct {
 	CloudID     string `json:"cloud_id" gorm:"type:varchar(64);primaryKey"`
 	UserID      int    `json:"user_id" gorm:"not null;index"`
@@ -144,9 +145,10 @@ func twoTableGroupsConsistent(user *User, identity *WischoicerIdentity, target s
 // MigrateManagedIdentity 是 T10 主体转换的唯一入口（RFC v4 P1-1/P1-2）。
 //
 // 锁序：身份行 → 用户行（与 UpdateCredentials、detach 一致）。锁内读取阶段行，
-// 先判当前阶段再判重放；并发首次写由 cloud_id 主键兜底，已有行用旧阶段与旧
-// 操作做 CAS，影响行数异常整笔回滚。SQLite 无 FOR UPDATE，写冲突回滚后由
-// 调用方重试收敛（单写者模型下冲突方失败，不会双写）。
+// 先判当前阶段（企业终态后的个人请求无条件拒绝；阶段行三元组与请求不符即重绑
+// 同样拒绝），再判重放；并发首次写由 cloud_id 主键兜底，已有行用旧阶段与旧操作
+// 做 CAS，影响行数异常整笔回滚。SQLite 无 FOR UPDATE，写冲突回滚后由调用方
+// 重试收敛（单写者模型下冲突方失败，不会双写）。
 //
 // 个人分支只置两表个人组，实际改组才升版；仍拦可用且钉住原组的自建 Key。
 // 企业分支在同一事务完成剥离（改名、停普通 Key、删 PAT、清绑定与会话）、
@@ -196,7 +198,13 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 		}
 		user, _, err := owner.Resolve(tx)
 		if err != nil {
-			return ErrIdentityConflict
+			// 身份、用户态、系统 Key 不符是 409；数据库读失败原样上抛，由调用方按
+			// 503 重放收敛——折叠成 409 会被当成终态冲突。
+			if errors.Is(err, ErrInvalidIdentity) || errors.Is(err, ErrIdentityConflict) ||
+				errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrIdentityConflict
+			}
+			return err
 		}
 		result.PreviousGroup = user.Group
 		now := common.GetTimestamp()
@@ -219,14 +227,19 @@ func MigrateManagedIdentity(cloudID string, userID, tokenID int, operationID, ph
 				// 企业终态后收到个人请求：无条件 409，包括曾成功旧操作的重放。
 				return ErrStalePersonalTransition
 			}
-			sameOperation := record.OperationID == operationID &&
-				record.UserID == userID && record.TokenID == tokenID &&
-				record.TargetGroup == target
-			if phase == TransitionPhaseEnterprise && record.Phase == TransitionPhasePersonal {
-				// PERSONAL 阶段的新企业操作：原子推进到 ENTERPRISE（见下方
-				// advanceToEnterprise），不得被「不同操作」检查挡住。
+			if record.UserID != userID || record.TokenID != tokenID {
+				// 阶段行仍绑定重绑前的旧三元组：阶段与实际数据冲突，拒绝且零写入
+				//（与 GET 同口径）。身份行已锁，这里等价于按旧三元组做 CAS。
+				return ErrIdentityConflict
+			}
+			sameOperation := record.OperationID == operationID && record.TargetGroup == target
+			if phase == TransitionPhaseEnterprise && record.Phase == TransitionPhasePersonal &&
+				record.OperationID != operationID {
+				// PERSONAL 阶段的新企业操作：原子推进到 ENTERPRISE（见下方企业
+				// 分支），不得被「不同操作不得覆盖」检查挡住。
 			} else if !sameOperation {
-				// 不同操作不得覆盖已确认记录；同操作异参同样拒绝。
+				// 不同操作不得覆盖已确认记录；同操作异参（含沿用原操作 ID 换
+				// 阶段）同样拒绝。
 				return ErrIdentityConflict
 			} else {
 				// 幂等确认：校验现态后不重写、不重复剥离、不重复升版。

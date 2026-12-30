@@ -45,6 +45,13 @@ func runManagedIdentityMigrationScenario(t *testing.T) {
 	require.False(t, replay.IsChanged)
 	require.Equal(t, version, replay.AuthVersion)
 
+	// 沿用个人操作 ID 换阶段：同操作异参，409 且零写入（RFC v4 兜底行）。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-0000000000a1", TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict)
+	require.NoError(t, DB.First(&afterUser, identity.UserID).Error)
+	require.Equal(t, TransitionPersonalTargetGroup, afterUser.Group, "同操作异参零写入")
+
 	// PERSONAL→ENTERPRISE 原子推进：同事务剥离 + 两表企业组 + 恰好一次升版。
 	entropyBefore := version
 	ent, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,

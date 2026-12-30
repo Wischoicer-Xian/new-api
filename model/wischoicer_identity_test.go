@@ -1237,6 +1237,89 @@ func TestManagedIdentityMigrationValidationAndGuards(t *testing.T) {
 	require.ErrorIs(t, err, ErrIdentityNotFound)
 }
 
+// TestManagedIdentityMigrationPersonalStageGuards 钉住 RFC v4 P1-1 兜底行：PERSONAL
+// 阶段只有「不同操作 ID 且三元组一致」的企业请求能原子推进——同操作 ID 换阶段是
+// 同操作异参，阶段行仍绑定重绑前旧三元组是阶段与实际数据冲突，两者都 409 且零
+// 写入。锁内复核遇到数据库读失败则原样上抛（调用方按 503 重放收敛），不得折叠成
+// 409——调用方会把 409 当成终态冲突。
+func TestManagedIdentityMigrationPersonalStageGuards(t *testing.T) {
+	const cloud = "eee1234567890eef"
+	provisionMigrationFixture(t, cloud, "mig-stage-guards")
+	var identity WischoicerIdentity
+	require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&identity).Error)
+	const personalOp = "01800000-0000-7000-8000-000000000060"
+	_, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		personalOp, TransitionPhasePersonal, TransitionPersonalTargetGroup)
+	require.NoError(t, err)
+	// 钉在当前分组的自建 Key：企业推进会经剥离停用它，零写入断言据此可观察。
+	key := migrationSelfKey(t, identity.UserID, TransitionPersonalTargetGroup, nil)
+
+	type stageState struct {
+		user     User
+		identity WischoicerIdentity
+		record   WischoicerIdentityTransition
+		key      Token
+	}
+	// 被拒请求前后相关各行逐字段相同，即零写入。
+	snapshot := func() stageState {
+		var state stageState
+		require.NoError(t, DB.First(&state.user, identity.UserID).Error)
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&state.identity).Error)
+		require.NoError(t, DB.Where("cloud_id = ?", cloud).First(&state.record).Error)
+		require.NoError(t, DB.First(&state.key, key.Id).Error)
+		return state
+	}
+	personalState := snapshot()
+	require.Equal(t, TransitionPhasePersonal, personalState.record.Phase)
+
+	// 同操作 ID 换阶段：同操作异参，不得推进。
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		personalOp, TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "同操作 ID 换阶段不得推进")
+	assert.Equal(t, personalState, snapshot(), "同操作异参必须零写入")
+
+	// 重绑：身份行换绑到另一把系统 Key，阶段行仍绑定旧三元组——阶段与实际数据
+	// 冲突，与 GET 同口径拒绝；恢复绑定后才能推进。
+	rebound := migrationSelfKey(t, identity.UserID, "", func(token *Token) {
+		token.Hidden = true
+		token.Name = "mig-rebound-system"
+	})
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("token_id", rebound.Id).Error)
+	reboundState := snapshot()
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, rebound.Id,
+		"01800000-0000-7000-8000-000000000061", TransitionPhaseEnterprise, ManagedGroup)
+	require.ErrorIs(t, err, ErrIdentityConflict, "阶段行仍绑定重绑前旧三元组时不得推进")
+	assert.Equal(t, reboundState, snapshot(), "阶段与实际数据冲突必须零写入")
+	_, err = GetManagedIdentityMigration(cloud, identity.UserID, rebound.Id)
+	require.ErrorIs(t, err, ErrIdentityConflict, "GET 与 PUT 同口径")
+	require.NoError(t, DB.Model(&WischoicerIdentity{}).Where("cloud_id = ?", cloud).
+		Update("token_id", identity.TokenID).Error)
+
+	// 不同操作 ID 且三元组一致：照常原子推进。
+	ent, err := MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000062", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, err)
+	require.True(t, ent.EnterpriseDetach)
+
+	// 锁内复核遇到数据库读失败：原样上抛，不得折叠成 409。
+	const callbackName = "test:migration-system-key-read-failure"
+	enterpriseState := snapshot()
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			tx.AddError(errors.New("forced system key database read failure"))
+		}
+	}))
+	t.Cleanup(func() { DB.Callback().Query().Remove(callbackName) })
+	_, err = MigrateManagedIdentity(cloud, identity.UserID, identity.TokenID,
+		"01800000-0000-7000-8000-000000000063", TransitionPhaseEnterprise, ManagedGroup)
+	require.NoError(t, DB.Callback().Query().Remove(callbackName))
+	require.ErrorContains(t, err, "forced system key database read failure")
+	assert.NotErrorIs(t, err, ErrIdentityConflict, "数据库读失败不得报成终态冲突")
+	assert.NotErrorIs(t, err, ErrMigrationCachePending, "事务未提交不得报成提交后缓存未确认")
+	assert.Equal(t, enterpriseState, snapshot(), "数据库读失败必须零写入")
+}
+
 func TestManagedIdentityMigrationPinnedBoundary(t *testing.T) {
 	const cloud = "eee1234567890eee"
 	provisionMigrationFixture(t, cloud, "migration-pinned")
