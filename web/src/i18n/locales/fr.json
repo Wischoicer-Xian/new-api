@@ -2397,6 +2397,7 @@
     "End": "End",
     "End Error": "Erreur finale",
     "End Reason": "Raison de fin",
+    "End the live transcription and retry after the reserved quota is released.": "Arrêtez la transcription en direct, puis réessayez une fois le quota réservé libéré.",
     "End Time": "Heure de fin",
     "End time must be after start time": "La fin doit être postérieure au début",
     "End weekday": "Jour de fin",

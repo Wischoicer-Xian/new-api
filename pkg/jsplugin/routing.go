@@ -71,6 +71,7 @@ const (
 type PinnedPlugin struct {
 	Generation *RoutingGeneration
 	Plugin     *LoadedPlugin
+	Candidates []*LoadedPlugin
 }
 
 // PinnedRoute carries the generation and the bindings of the matched native

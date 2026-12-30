@@ -24,6 +24,11 @@ import (
 // cloud_id 就是该 app_user_id」之后才回退为 app_user_id，否则整条归因拒绝落库。
 // 成员的登录 ID 在任何情况下都不得被记成企业 ID。
 //
+// 个人 ws 产品归因（WIS-1080）：企业头缺失时，付费 Key 的属主映射为产品复合键
+// p:ws:<id> 且托管令牌、操作人一致时，由 ResolveWischoicerAttribution 确认
+// account_id 为登记的个人自然人 16hex，并由服务端派生 product_code=ws；请求头、
+// 历史旧记录与上游自报值都不能提供 product_code。
+//
 // 主账号确认时先归一 X-Wischoicer-App-User-Id 再与 cloud_id 比较（见
 // NormalizeWischoicerAppUserID）：回写方是 CW 还是网关不改变判定。
 //
@@ -41,12 +46,16 @@ type WischoicerAttribution struct {
 	BizTaskID        string `json:"biz_task_id"`
 	BizTaskTitle     string `json:"biz_task_title,omitempty"`
 	SubTaskID        string `json:"sub_task_id,omitempty"`
-	// AccountID 是企业 ID，落库为 effective_account_id。取值只有两个来源：
-	// X-Wischoicer-Account-Id，或已确认主账号后的 app_user_id；空串表示尚未确认，
-	// 此时 IsAttributed 为 false，不得落库。
+	// AccountID 是落库主体 ID（effective_account_id）。取值只有三个来源：
+	// X-Wischoicer-Account-Id（企业 ID），或经 ResolveWischoicerAttribution 确认后的
+	// 托管映射——旧裸 16hex 主账号回退为 app_user_id（企业 ID），ws 产品复合键落
+	// 登记的个人自然人 16hex。空串表示尚未确认，此时 IsAttributed 为 false，不得落库。
 	AccountID string `json:"account_id"`
 	// AppUserID 是发起操作的登录身份，不是企业 ID。
 	AppUserID string `json:"app_user_id"`
+	// ProductCode 是归因主体所属产品短码（如 ws），只由服务端从已确认的 ws 托管映射
+	// 派生（WIS-1080）；企业头路径恒为空。上游自报值、请求头与历史旧记录都不提供它。
+	ProductCode string `json:"product_code,omitempty"`
 }
 
 // WischoicerSchemaVersion 当前 other.wischoicer 结构版本。
@@ -187,7 +196,7 @@ func ParseWischoicerAttribution(h http.Header) *WischoicerAttribution {
 }
 
 // IsAttributed 该归因是否进入功能计费统计（source_service=content-workstation &&
-// internal_function），且企业 ID 已经确定。AccountID 为空表示企业归属尚未确认
+// internal_function），且落库主体 ID 已经确定。AccountID 为空表示主体归属尚未确认
 // （企业头缺失且付费 Key 属主未通过确认），这种归因不得落库。这里作为防御性断言
 // 供日志、快照与聚合层复用。
 func (a *WischoicerAttribution) IsAttributed() bool {
@@ -227,6 +236,7 @@ func WischoicerAttributionFromMap(m map[string]interface{}) *WischoicerAttributi
 		SubTaskID:     getStr("sub_task_id"),
 		AccountID:     getStr("account_id"),
 		AppUserID:     getStr("app_user_id"),
+		ProductCode:   getStr("product_code"),
 	}
 	if v, ok := m["internal_function"].(bool); ok {
 		a.InternalFunction = v
@@ -280,6 +290,11 @@ func (a *WischoicerAttribution) ToOtherMap(billingStage string) map[string]inter
 	}
 	if a.SubTaskID != "" {
 		m["sub_task_id"] = a.SubTaskID
+	}
+	// product_code 是 WIS-1080 新增可选字段：仅个人 ws 归因有值，企业归因省略，
+	// 保持 schema v1 与旧记录可读（读取方未命中时按企业口径处理）。
+	if a.ProductCode != "" {
+		m["product_code"] = a.ProductCode
 	}
 	if WischoicerIsValidBillingStage(billingStage) {
 		m["billing_stage"] = billingStage

@@ -130,12 +130,11 @@ func (releasedUserAccessToken) TableName() string { return "user_access_tokens" 
 // 提交前的计数断言保证，见 TestEnterprisePATDuplicateGuardRollsBack 与
 // controller 包的三库并发用例。
 //
-// upgrade=true 的用例在本机 MySQL 8.0.46 / PostgreSQL 14.24 上失败，原因不在
-// purpose 列：对已有的无名 uniqueIndex 旧表，GORM AutoMigrate 在 MySQL 上执行
-// DROP FOREIGN KEY 'uni_<table>_<column>'（1091），PostgreSQL 重复迁移报
-// insufficient arguments；仓内既有的 TestMigrateTokenKeyUniqueness* 在同一实例上
-// 以同类错误失败，空库跑两次 model.InitDB() 也在第二次失败。这里保持如实失败，
-// 不改成跳过：MySQL / PostgreSQL 旧库升级路径目前未验证通过，见 #31 报告。
+// upgrade=true 用例在 MySQL 8.0.46 上失败，原因不在 purpose 列：对已有无名
+// uniqueIndex 的旧表，GORM AutoMigrate 会执行 DROP FOREIGN KEY
+// 'uni_<table>_<column>' 报 1091；仓内既有的 TestMigrateTokenKeyUniquenessMySQL
+// 在同一实例以同类错误失败。仓内测试与生产使用 PostgreSQL 16，该用例与
+// TestEnterprisePATStartupMigration 的 postgres 分支覆盖 PG 旧库升级。
 func testEnterprisePATSchema(t *testing.T, db *gorm.DB, upgrade bool) {
 	t.Helper()
 	if upgrade {
@@ -153,7 +152,7 @@ func testEnterprisePATSchema(t *testing.T, db *gorm.DB, upgrade bool) {
 	assert.True(t, db.Migrator().HasColumn(&UserAccessToken{}, "purpose"))
 	assert.True(t, db.Migrator().HasIndex(&UserAccessToken{}, "idx_user_access_tokens_purpose"))
 	assert.False(t, db.Migrator().HasIndex(&UserAccessToken{}, "uk_user_access_tokens_user_purpose"),
-		"no composite unique index: it breaks MySQL / PostgreSQL upgrades")
+		"no composite unique index: it breaks MySQL upgrades")
 
 	var released []UserAccessToken
 	require.NoError(t, db.Where("name IN ?", []string{"released-a", "released-b"}).Order("id").Find(&released).Error)
@@ -241,9 +240,9 @@ func TestEnterprisePATStartupMigration(t *testing.T) {
 						require.NoError(t, db.Create(&releasedUserAccessToken{UserId: 7, Name: "legacy", TokenHash: "legacy-hash", TokenHint: "hint"}).Error)
 					}
 					// 一次完整启动迁移。连跑两次 migrateDB() 会撞上基线既有的
-					// 其它表重复迁移缺陷（MySQL uni_tokens_key、PG insufficient
-					// arguments），与本 PR 无关；本 PR 迁移自身的重复执行幂等由
-					// testEnterprisePATSchema 连跑两次 migrateEnterprisePATPurpose 覆盖。
+					// MySQL uni_tokens_key 重复迁移缺陷（1091），与本 PR 无关；
+					// 本 PR 迁移自身的重复执行幂等由 testEnterprisePATSchema
+					// 连跑两次 migrateEnterprisePATPurpose 覆盖。
 					require.NoError(t, migrateDB())
 					assert.True(t, db.Migrator().HasColumn(&UserAccessToken{}, "purpose"))
 					assert.True(t, db.Migrator().HasIndex(&UserAccessToken{}, enterprisePATPurposeIndex))

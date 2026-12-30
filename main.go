@@ -173,6 +173,8 @@ func main() {
 	// 入账事务提交后异步收敛 user:{id} 缓存；失败时由本任务重试，只删缓存不修改 quota。
 	model.StartWischoicerCacheScanTask()
 	model.StartTokenQuotaHoldSweep()
+	stopASRRecovery := router.StartASRRecovery(context.Background())
+	defer stopASRRecovery()
 	// 终态结算台账的兜底扫描（仅 master 节点）：推进停在 pending 的终态结算行，
 	// 把卡住的 applying 行转人工并告警（WIS #83 / #88）。
 	service.StartTaskSettlementSweep()
@@ -270,6 +272,7 @@ func main() {
 	time.Sleep(100 * time.Millisecond)
 
 	common.LogStartupSuccess(startTime, host, port)
+	stopInternalASR := startInternalASR(srv, &shutdown)
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -280,6 +283,7 @@ func main() {
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	stopInternalASR()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 		_ = srv.Close()
