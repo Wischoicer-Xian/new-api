@@ -81,11 +81,23 @@ func (s *violationSet) checkPath(route wacRoute) {
 }
 
 // checkFieldNames 查 WAC-301：请求、成功响应的字段名、query 参数名与路径参数名
-// 都用 camelCase。字段项写成「形状.字段」，认不出的部分单独报占位标记。
+// 都用 camelCase。字段项写成「形状.字段」；嵌套字段是点分路径，按段逐段校验
+// （`data.cacheStatus` 只校验 `data` 与 `cacheStatus`），`$` 占位段保持整项报出。
 func (s *violationSet) checkFieldNames(route wacRoute) {
 	check := func(item, name string) {
-		if !camelCaseFieldRe.MatchString(name) {
-			s.add(route.endpointForRules(), "WAC-301", item)
+		segments := strings.Split(name, ".")
+		for _, seg := range segments {
+			if strings.HasPrefix(seg, "$") {
+				// 占位段（$nested 等）无法静态判定，保持整项 fail-closed。
+				s.add(route.endpointForRules(), "WAC-301", item)
+				return
+			}
+		}
+		for _, seg := range segments {
+			if !camelCaseFieldRe.MatchString(seg) {
+				s.add(route.endpointForRules(), "WAC-301", item)
+				return
+			}
 		}
 	}
 	for _, shape := range route.Requests {

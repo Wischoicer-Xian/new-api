@@ -38,6 +38,13 @@ jobs:
         run: |
           git fetch origin develop
           echo "rev=$(git merge-base origin/develop HEAD)" >> "$GITHUB_OUTPUT"
+      # main.go 的 //go:embed web/dist 在无前端构建产物的 CI 里会让整个仓库
+      # 无法 typecheck（复审 P1 实证：Actions 首跑即失败）。按 ci.yml 同口径
+      # 建最小占位，lint 才能真正对 ./... 运行。
+      - name: Create web/dist placeholder (embedded assets need it to typecheck)
+        run: |
+          mkdir -p web/dist
+          touch web/dist/index.html
       # v2.16.0 与 go.mod（go 1.26.12）配套；升级版本时同步本文件与 .golangci.yml 注释。
       # 手工安装以校验官方 checksums.txt 的 sha256（golangci-lint-action 不做校验）。
       - name: Install golangci-lint v2.16.0 (checksum verified)

@@ -505,10 +505,18 @@ func (x *shapeExtractor) structShape(st *ast.StructType, depth int) shapeVal {
 			continue
 		}
 		switch child := x.typeRefOf(field.Type); {
-		case child.structure != nil && !child.array:
+		case child.structure != nil:
+			// 结构体字段一律展开，含切片元素（[]Struct）：JSON 数组本身没有键，
+			// 元素字段按「字段.元素字段」记，不额外加键层（与顶层 shapeFromTypeRef
+			// 同口径）。不能因为带 array 就跳过——否则元素字段静默消失。
 			nested := x.structShape(child.structure, depth+1)
 			v.fields = append(v.fields, prefixFields(name, nested.fields)...)
-		case child.kind == shapeOpaque && !child.array:
+			if nested.opaque {
+				v.opaque = true
+			}
+		case child.kind == shapeOpaque:
+			// 不可静态展开的类型（map / any / 未知命名类型，含它们的切片）：
+			// fail-closed 置 opaque 产生 $nested 占位，不静默跳过。
 			v.opaque = true
 		}
 	}
@@ -1513,4 +1521,59 @@ func (x *shapeExtractor) walkScopeTypeOnly(ftype *ast.FuncType, env *localEnv) {
 			}
 		}
 	}
+}
+
+// TestWACShapesArrayElementFieldsAreExtracted 复审 P1 回归负例：切片元素结构体
+// 的字段必须展开为「字段.元素字段」（此前 []Struct 被静默丢弃，元素 snake_case
+// 字段逃过 WAC-301）；不可展开的元素类型（[]map[string]any）必须置 opaque 产生
+// $nested 占位，不静默跳过。
+func TestWACShapesArrayElementFieldsAreExtracted(t *testing.T) {
+	src := `package p
+
+type Inner struct {
+	UserID string ` + "`json:\"user_id\"`" + `
+	Tag    string ` + "`json:\"tag\"`" + `
+}
+
+type Outer struct {
+	Items  []Inner          ` + "`json:\"items\"`" + `
+	Single Inner            ` + "`json:\"single\"`" + `
+	Extra  []map[string]any ` + "`json:\"extra\"`" + `
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "fixture.go", src, 0)
+	require.NoError(t, err)
+	pkg := &srcPackage{
+		name: "p", dir: ".", fset: fset, files: []*ast.File{file},
+		funcs: map[string]*ast.FuncDecl{}, methods: map[string]map[string]*ast.FuncDecl{},
+		structs: map[string]*ast.StructType{}, consts: map[string]string{},
+		varDecls: map[string]ast.Expr{}, varTypes: map[string]ast.Expr{},
+	}
+	tree := &repoTree{pkgs: map[string]*srcPackage{}}
+	tree.indexPackage(pkg)
+	tree.pkgs["p"] = pkg
+	require.Contains(t, pkg.structs, "Outer", "fixture 解析后必须索引到 Outer")
+	x := &shapeExtractor{tree: tree, pkg: pkg, budget: maxBudget, visiting: map[string]bool{}}
+	shape := x.structShape(pkg.structs["Outer"], 0)
+
+	require.Contains(t, shape.fields, "items.user_id", "切片元素 snake_case 字段必须展开（回归：曾整组静默丢失）")
+	require.Contains(t, shape.fields, "items.tag", "切片元素合规字段也要展开")
+	require.Contains(t, shape.fields, "items", "数组键本身保留")
+	require.Contains(t, shape.fields, "single.user_id", "非切片结构体字段照常展开")
+	require.True(t, shape.opaque, "[]map[string]any 元素不可展开必须置 opaque")
+
+	route := wacRoute{Method: "GET", Path: "/api/real/array"}
+	route.Responses = append(route.Responses, shapeFromVal(kindResponse+":body", shape, unresolvedResponse))
+	violations := checkWAC([]wacRoute{route})
+	items := map[string]bool{}
+	for _, v := range violations {
+		require.Equal(t, "WAC-301", v.Rule)
+		items[v.Item] = true
+	}
+	require.True(t, items["response:body.items.user_id"], "数组元素 snake_case 必须报 WAC-301")
+	require.NotContains(t, items, "response:body.items.tag", "数组元素合规字段不报")
+	require.NotContains(t, items, "response:body.items", "数组键本身是合法 camelCase，不报")
+	require.Contains(t, items, "response:body.single.user_id", "非切片结构体元素 snake_case 同样报出")
+	require.Contains(t, items, "response:body.$nested", "opaque 形状产生 $nested 占位（fail-closed）")
 }

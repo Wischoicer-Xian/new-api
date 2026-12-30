@@ -4,6 +4,7 @@ package archtest
 // 合规断言不读任何快照基线；更新快照不能让违规消失；例外豁免不了清单之外的新
 // 违规；对应不上真实路由或已不再违规的例外条目都失败。
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,6 +75,25 @@ func TestWACNegativeCompliantRoutePasses(t *testing.T) {
 			withErrorCode("BAR_ITEM_NAME_TAKEN")),
 	}
 	require.Empty(t, checkWAC(routes))
+}
+
+// TestWACNegativeNestedFieldPathsCheckedPerSegment 嵌套字段按路径段逐段校验
+// （复审 P0 回归负例）：合规的 camelCase 嵌套字段零发现，嵌套 snake_case 才报出；
+// 此前整条点分路径直接匹配 camelCase 正则，所有嵌套字段都被误报。
+func TestWACNegativeNestedFieldPathsCheckedPerSegment(t *testing.T) {
+	ok := checkWAC([]wacRoute{negRoute("GET", "/api/real/nested-ok",
+		withResponse("data", "data.cacheStatus", "data.orderNo", "data.items", "data.items.tag"))})
+	require.Empty(t, ok, "合规 camelCase 嵌套字段不得报 WAC-301: %v", ok)
+
+	bad := checkWAC([]wacRoute{negRoute("GET", "/api/real/nested-bad",
+		withResponse("data", "data.user_name", "data.items", "data.items.created_by", "data.okField"))})
+	var items []string
+	for _, v := range bad {
+		require.Equal(t, "WAC-301", v.Rule, "合规路径段不得连带报出其他规则")
+		items = append(items, v.Item)
+	}
+	require.ElementsMatch(t, []string{"response:body.data.user_name", "response:body.data.items.created_by"}, items,
+		"只报含 snake_case 段的嵌套字段，合法段不报")
 }
 
 // TestWACNegativeExceptionMustMatchRealRoute 例外对应不上真实路由必须失败。
@@ -156,19 +176,53 @@ func TestWACNegativeExceptionCannotCoverFrozenFace(t *testing.T) {
 	require.Contains(t, problems[0], "不是自有面真实路由")
 }
 
-// TestWACNegativeSnapshotTamperDoesNotHideViolations 合规断言不读快照：错误码
-// 快照被改写后，规则违规（错误码格式）仍然失败。
+// TestWACNegativeSnapshotTamperDoesNotHideViolations 错误码快照对比器必须对
+// 篡改后的快照报漂移：向快照塞入违规码、删掉真实码、改路由数都要被发现——
+// 「更新快照不能消除规则违规、也不能伪造绿」（复审要求把恒真断言换成真实
+// 篡改路径）。规则违规本身不读快照（合规断言输入只有路由形状与例外清单），
+// 由前一个断言独立保证。
 func TestWACNegativeSnapshotTamperDoesNotHideViolations(t *testing.T) {
 	routes := []wacRoute{negRoute("POST", "/api/real/route", withErrorCode("bad_code"))}
 	before := checkWAC(routes)
-	// 模拟「把违规写进快照基线」：合规断言的输入只有路由形状与例外清单，
-	// 快照内容不参与，所以改快照前后结果一致。
-	_ = errorCodesSnapshot{Codes: []string{"bad_code"}, RouteCount: 1}
 	after := checkWAC(routes)
-	require.Equal(t, before, after)
+	require.Equal(t, before, after, "规则违规不读快照，改快照前后结果一致")
 	require.Len(t, after, 1)
 	require.Equal(t, "WAC-401", after[0].Rule)
 	require.Equal(t, "bad_code", after[0].Item)
+
+	// 真实篡改：以当前仓的快照为底，塞入未知码 + 删掉一个真实码 + 改路由数。
+	shapes, _ := loadOwnFaceShapes(t)
+	current := collectErrorCodes(shapes)
+	golden := loadErrorCodesSnapshot(t)
+	tampered := golden
+	tampered.Codes = append(append([]string{}, golden.Codes...), "BAD_CODE_NOT_IN_REPO")
+	tampered.RouteCount = golden.RouteCount + 7
+	var removed string
+	for _, c := range golden.Codes {
+		if !slices.Contains(current.all, c) {
+			continue
+		}
+		if c != "" {
+			removed = c
+			break
+		}
+	}
+	require.NotEmpty(t, removed, "快照里应存在可删除的真实错误码")
+	filtered := []string{}
+	for _, c := range tampered.Codes {
+		if c != removed {
+			filtered = append(filtered, c)
+		}
+	}
+	tampered.Codes = filtered
+	drift := errorCodeSnapshotDrift(tampered, current.all, len(shapes), current.byEndpoint)
+	require.NotEmpty(t, drift, "篡改后的快照必须报漂移")
+	joined := strings.Join(drift, "\n")
+	require.Contains(t, joined, "BAD_CODE_NOT_IN_REPO", "快照里多出的码必须被发现")
+	require.Contains(t, joined, removed, "快照里被删的真实码必须被发现")
+	require.Contains(t, joined, "路由数", "路由数漂移必须被发现")
+	require.Empty(t, errorCodeSnapshotDrift(golden, current.all, len(shapes), current.byEndpoint),
+		"未篡改的快照对齐当前仓时必须零漂移")
 }
 
 // TestWACNegativeStreamingRoutePreStreamErrorsChecked 流式路由的建流前错误照常

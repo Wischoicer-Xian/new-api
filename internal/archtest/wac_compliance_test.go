@@ -4,7 +4,10 @@ package archtest
 // Wischoicer handler 守卫。断言不读任何行为快照基线（快照只锁错误码集合，
 // 更新快照不影响这里的结果）。
 import (
+	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,8 +22,8 @@ const (
 	// pinnedExceptionEntries / pinnedExceptionItems 是接入时的真实条目数与
 	// 去重违规项数（RFC v3：登记真实数量，不假设初始为空）。清单只减不增；
 	// 收缩时更新这两个数并在 PR 里说明，新增一律禁止。
-	pinnedExceptionEntries = 146
-	pinnedExceptionItems   = 619
+	pinnedExceptionEntries = 134
+	pinnedExceptionItems   = 561
 )
 
 // loadOwnFaceShapes 装载上游对照并提取全部自有面路由的形状。
@@ -75,13 +78,57 @@ func TestWACExceptionCountsArePinned(t *testing.T) {
 func TestWACErrorCodesSnapshotAreOnlyAdded(t *testing.T) {
 	shapes, _ := loadOwnFaceShapes(t)
 	current := collectErrorCodes(shapes)
+	golden := loadErrorCodesSnapshot(t)
+	drift := errorCodeSnapshotDrift(golden, current.all, len(shapes), current.byEndpoint)
+	require.Empty(t, drift, "自有面错误码快照漂移：%v（删除/改名按 WAC-402/502 处理；新增须更新快照并说明）", drift)
+}
+
+// loadErrorCodesSnapshot 读取仓内错误码快照 golden。
+func loadErrorCodesSnapshot(t *testing.T) errorCodesSnapshot {
+	t.Helper()
 	raw, err := os.ReadFile(errorCodesGolden)
 	require.NoError(t, err, "错误码快照缺失")
 	var golden errorCodesSnapshot
 	require.NoError(t, common.Unmarshal(raw, &golden))
-	require.Equal(t, dedupSorted(golden.Codes), dedupSorted(current.all), "自有面错误码集合漂移：删除/改名按 WAC-402/502 处理；新增须更新快照并说明")
-	require.Equal(t, golden.RouteCount, len(shapes), "自有面路由数变化：PR-B 起新增自有端点须同步快照与说明")
-	require.Equal(t, golden.ByEndpoint, current.byEndpoint, "错误码按端点归属漂移")
+	return golden
+}
+
+// errorCodeSnapshotDrift 对比快照与当前自有面错误码集合，返回漂移描述列表
+// （空 = 一致）。纯函数：负例用它对篡改快照断言「必报漂移」。
+func errorCodeSnapshotDrift(golden errorCodesSnapshot, currentAll []string, currentRouteCount int, currentByEndpoint map[string][]string) []string {
+	goldenSet := map[string]bool{}
+	for _, c := range golden.Codes {
+		goldenSet[c] = true
+	}
+	currentSet := map[string]bool{}
+	for _, c := range currentAll {
+		currentSet[c] = true
+	}
+	var added, removed []string
+	for _, c := range currentAll {
+		if !goldenSet[c] {
+			added = append(added, c)
+		}
+	}
+	for _, c := range golden.Codes {
+		if !currentSet[c] {
+			removed = append(removed, c)
+		}
+	}
+	var drift []string
+	if len(added) > 0 {
+		drift = append(drift, fmt.Sprintf("自有面出现快照没有的错误码（新增须更新快照并说明）: %v", added))
+	}
+	if len(removed) > 0 {
+		drift = append(drift, fmt.Sprintf("快照错误码从自有面消失（删除/改名走 WAC-402/502）: %v", removed))
+	}
+	if golden.RouteCount != currentRouteCount {
+		drift = append(drift, fmt.Sprintf("自有面路由数漂移: 快照 %d vs 当前 %d", golden.RouteCount, currentRouteCount))
+	}
+	if !maps.EqualFunc(golden.ByEndpoint, currentByEndpoint, slices.Equal) {
+		drift = append(drift, "错误码按端点归属漂移")
+	}
+	return drift
 }
 
 // TestWACWischoicerHandlersStayOnOwnFace 守卫（RFC v2 保留，v3 口径收敛）：

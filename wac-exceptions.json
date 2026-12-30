@@ -34,14 +34,23 @@
    "query:start_timestamp",
    "query:task_keyword",
    "query:time_granularity",
-   "response:envelope.data.features",
-   "response:envelope.data.granularity",
-   "response:envelope.data.points",
-   "response:envelope.data.totals",
+   "response:envelope.data.features.cost_rmb",
+   "response:envelope.data.features.feature_code",
+   "response:envelope.data.features.feature_name",
+   "response:envelope.data.features.first_seen",
+   "response:envelope.data.features.last_seen",
+   "response:envelope.data.features.request_count",
+   "response:envelope.data.features.token_used",
+   "response:envelope.data.points.bucket_label",
+   "response:envelope.data.points.bucket_ts",
+   "response:envelope.data.points.cost_rmb",
+   "response:envelope.data.points.feature_code",
+   "response:envelope.data.points.feature_name",
+   "response:envelope.data.points.request_count",
+   "response:envelope.data.points.token_used",
    "response:envelope.data.totals.avg_rpm",
    "response:envelope.data.totals.avg_tpm",
    "response:envelope.data.totals.cost_rmb",
-   "response:envelope.data.totals.quota",
    "response:envelope.data.totals.request_count",
    "response:envelope.data.totals.token_used"
   ],
@@ -64,24 +73,23 @@
   ],
   "items": [
    "response:envelope.$nested",
-   "response:envelope.data.quota",
    "response:envelope.data.quota.$nested",
-   "response:envelope.data.subscription",
    "response:envelope.data.subscription.active_remaining",
    "response:envelope.data.subscription.active_total",
    "response:envelope.data.subscription.active_used",
-   "response:envelope.data.subscription.buckets",
+   "response:envelope.data.subscription.buckets.allow_wallet_overflow",
+   "response:envelope.data.subscription.buckets.end_time",
+   "response:envelope.data.subscription.buckets.grant_key",
+   "response:envelope.data.subscription.buckets.start_time",
+   "response:envelope.data.subscription.buckets.subscription_id",
    "response:envelope.data.subscription.earliest_expires_at",
    "response:envelope.data.total_available",
    "response:envelope.data.used_quota",
    "response:envelope.data.used_quota.$nested",
-   "response:envelope.data.wallet",
-   "response:envelope.data.wallet.remaining",
    "response:envelope.data.wallet.remaining.$nested",
-   "response:envelope.data.wallet.used",
    "response:envelope.data.wallet.used.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/internal/wischoicer/fees/:id/balance",
@@ -120,16 +128,32 @@
    "query:task_keyword",
    "query:token_id",
    "response:envelope.$nested",
-   "response:envelope.data.items",
    "response:envelope.data.items.$nested",
-   "response:envelope.data.page",
+   "response:envelope.data.items.app_user_id",
+   "response:envelope.data.items.billing_stage",
+   "response:envelope.data.items.biz_task_id",
+   "response:envelope.data.items.biz_task_title",
+   "response:envelope.data.items.completion_tokens",
+   "response:envelope.data.items.cost_rmb",
+   "response:envelope.data.items.created_at",
+   "response:envelope.data.items.feature_code",
+   "response:envelope.data.items.feature_name",
+   "response:envelope.data.items.log_id",
+   "response:envelope.data.items.log_type",
+   "response:envelope.data.items.operation_code",
+   "response:envelope.data.items.operation_name",
+   "response:envelope.data.items.prompt_tokens",
+   "response:envelope.data.items.provider_task_id",
+   "response:envelope.data.items.sub_task_id",
+   "response:envelope.data.items.task_id",
+   "response:envelope.data.items.token_id",
+   "response:envelope.data.items.token_name",
    "response:envelope.data.page.$nested",
    "response:envelope.data.page_size",
    "response:envelope.data.page_size.$nested",
-   "response:envelope.data.total",
    "response:envelope.data.total.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/internal/wischoicer/fees/:id/details",
@@ -164,15 +188,16 @@
    "query:operation_code",
    "query:start_timestamp",
    "query:task_keyword",
-   "response:envelope.data.features",
-   "response:envelope.data.totals",
+   "response:envelope.data.features.cost_rmb",
+   "response:envelope.data.features.feature_code",
+   "response:envelope.data.features.feature_name",
+   "response:envelope.data.features.first_seen",
+   "response:envelope.data.features.last_seen",
+   "response:envelope.data.features.request_count",
+   "response:envelope.data.features.task_count",
    "response:envelope.data.totals.cost_rmb",
-   "response:envelope.data.totals.quota",
    "response:envelope.data.totals.request_count",
-   "response:envelope.data.uncategorized",
    "response:envelope.data.uncategorized.cost_rmb",
-   "response:envelope.data.uncategorized.present",
-   "response:envelope.data.uncategorized.quota",
    "response:envelope.data.uncategorized.request_count"
   ],
   "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
@@ -203,10 +228,18 @@
    "query:start_timestamp",
    "query:task_keyword",
    "query:token_id",
-   "response:envelope.data.items",
-   "response:envelope.data.page",
-   "response:envelope.data.page_size",
-   "response:envelope.data.total"
+   "response:envelope.data.items.app_user_id",
+   "response:envelope.data.items.biz_task_id",
+   "response:envelope.data.items.biz_task_title",
+   "response:envelope.data.items.cost_rmb",
+   "response:envelope.data.items.feature_code",
+   "response:envelope.data.items.feature_name",
+   "response:envelope.data.items.first_seen",
+   "response:envelope.data.items.last_seen",
+   "response:envelope.data.items.log_id",
+   "response:envelope.data.items.request_count",
+   "response:envelope.data.items.token_id",
+   "response:envelope.data.page_size"
   ],
   "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
@@ -230,19 +263,6 @@
    "error:map[success,message].success"
   ],
   "reason": "存量错误体非平铺 code/message（wischoicer-user 积分只读链路（内部服务令牌，WIS-1079））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/internal/wischoicer/recharge-credits/:orderNo",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.cacheStatus",
-   "response:map[success,data].data.orderNo",
-   "response:map[success,data].data.status",
-   "response:map[success,data].data.transactionId"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-billing 充值协议（内部服务令牌））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
  {
   "endpoint": "GET /api/internal/wischoicer/recharge-credits/:orderNo",
@@ -273,12 +293,10 @@
    "response:envelope.data.already_voided",
    "response:envelope.data.amount_total",
    "response:envelope.data.amount_used",
-   "response:envelope.data.duplicate",
    "response:envelope.data.end_time",
    "response:envelope.data.grant_key",
    "response:envelope.data.product_code",
    "response:envelope.data.start_time",
-   "response:envelope.data.status",
    "response:envelope.data.subscription_id",
    "response:envelope.data.voided_at"
   ],
@@ -317,14 +335,23 @@
    "query:start_timestamp",
    "query:task_keyword",
    "query:time_granularity",
-   "response:envelope.data.features",
-   "response:envelope.data.granularity",
-   "response:envelope.data.points",
-   "response:envelope.data.totals",
+   "response:envelope.data.features.cost_rmb",
+   "response:envelope.data.features.feature_code",
+   "response:envelope.data.features.feature_name",
+   "response:envelope.data.features.first_seen",
+   "response:envelope.data.features.last_seen",
+   "response:envelope.data.features.request_count",
+   "response:envelope.data.features.token_used",
+   "response:envelope.data.points.bucket_label",
+   "response:envelope.data.points.bucket_ts",
+   "response:envelope.data.points.cost_rmb",
+   "response:envelope.data.points.feature_code",
+   "response:envelope.data.points.feature_name",
+   "response:envelope.data.points.request_count",
+   "response:envelope.data.points.token_used",
    "response:envelope.data.totals.avg_rpm",
    "response:envelope.data.totals.avg_tpm",
    "response:envelope.data.totals.cost_rmb",
-   "response:envelope.data.totals.quota",
    "response:envelope.data.totals.request_count",
    "response:envelope.data.totals.token_used"
   ],
@@ -357,16 +384,32 @@
    "query:task_keyword",
    "query:token_id",
    "response:envelope.$nested",
-   "response:envelope.data.items",
    "response:envelope.data.items.$nested",
-   "response:envelope.data.page",
+   "response:envelope.data.items.app_user_id",
+   "response:envelope.data.items.billing_stage",
+   "response:envelope.data.items.biz_task_id",
+   "response:envelope.data.items.biz_task_title",
+   "response:envelope.data.items.completion_tokens",
+   "response:envelope.data.items.cost_rmb",
+   "response:envelope.data.items.created_at",
+   "response:envelope.data.items.feature_code",
+   "response:envelope.data.items.feature_name",
+   "response:envelope.data.items.log_id",
+   "response:envelope.data.items.log_type",
+   "response:envelope.data.items.operation_code",
+   "response:envelope.data.items.operation_name",
+   "response:envelope.data.items.prompt_tokens",
+   "response:envelope.data.items.provider_task_id",
+   "response:envelope.data.items.sub_task_id",
+   "response:envelope.data.items.task_id",
+   "response:envelope.data.items.token_id",
+   "response:envelope.data.items.token_name",
    "response:envelope.data.page.$nested",
    "response:envelope.data.page_size",
    "response:envelope.data.page_size.$nested",
-   "response:envelope.data.total",
    "response:envelope.data.total.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台积分视图（workstation-web 经网关））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台积分视图（workstation-web 经网关））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/log/self/feature-usage/details",
@@ -401,15 +444,16 @@
    "query:operation_code",
    "query:start_timestamp",
    "query:task_keyword",
-   "response:envelope.data.features",
-   "response:envelope.data.totals",
+   "response:envelope.data.features.cost_rmb",
+   "response:envelope.data.features.feature_code",
+   "response:envelope.data.features.feature_name",
+   "response:envelope.data.features.first_seen",
+   "response:envelope.data.features.last_seen",
+   "response:envelope.data.features.request_count",
+   "response:envelope.data.features.task_count",
    "response:envelope.data.totals.cost_rmb",
-   "response:envelope.data.totals.quota",
    "response:envelope.data.totals.request_count",
-   "response:envelope.data.uncategorized",
    "response:envelope.data.uncategorized.cost_rmb",
-   "response:envelope.data.uncategorized.present",
-   "response:envelope.data.uncategorized.quota",
    "response:envelope.data.uncategorized.request_count"
   ],
   "reason": "存量契约字段/路径段/查询名 `见 items`（工作台积分视图（workstation-web 经网关））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
@@ -440,10 +484,18 @@
    "query:start_timestamp",
    "query:task_keyword",
    "query:token_id",
-   "response:envelope.data.items",
-   "response:envelope.data.page",
-   "response:envelope.data.page_size",
-   "response:envelope.data.total"
+   "response:envelope.data.items.app_user_id",
+   "response:envelope.data.items.biz_task_id",
+   "response:envelope.data.items.biz_task_title",
+   "response:envelope.data.items.cost_rmb",
+   "response:envelope.data.items.feature_code",
+   "response:envelope.data.items.feature_name",
+   "response:envelope.data.items.first_seen",
+   "response:envelope.data.items.last_seen",
+   "response:envelope.data.items.log_id",
+   "response:envelope.data.items.request_count",
+   "response:envelope.data.items.token_id",
+   "response:envelope.data.page_size"
   ],
   "reason": "存量契约字段/路径段/查询名 `见 items`（工作台积分视图（workstation-web 经网关））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
@@ -496,15 +548,11 @@
   ],
   "items": [
    "response:envelope.$nested",
-   "response:envelope.data.items",
    "response:envelope.data.items.$nested",
-   "response:envelope.data.page",
-   "response:envelope.data.pageSize",
    "response:envelope.data.pageSize.$nested",
-   "response:envelope.data.total",
    "response:envelope.data.total.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（管理后台结算复核（administrator-web））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/task-settlement-reviews",
@@ -536,7 +584,7 @@
    "response:map[success,message,data].$nested",
    "response:map[success,message,data].data.$nested"
   ],
-  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/user/token",
@@ -568,7 +616,6 @@
   ],
   "items": [
    "response:envelope.data.created_at",
-   "response:envelope.data.exists",
    "response:envelope.data.last_used_at",
    "response:envelope.data.last_used_ip",
    "response:envelope.data.token_hint",
@@ -600,17 +647,6 @@
  {
   "endpoint": "GET /api/wallet/recharge-capabilities",
   "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.legacyAvailable",
-   "response:map[success,data].data.unifiedAvailable"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
- },
- {
-  "endpoint": "GET /api/wallet/recharge-capabilities",
-  "rules": [
    "WAC-302"
   ],
   "items": [
@@ -636,12 +672,10 @@
   ],
   "items": [
    "response:map[success,data].$nested",
-   "response:map[success,data].data.items",
    "response:map[success,data].data.items.$nested",
-   "response:map[success,data].data.nextCursor",
    "response:map[success,data].data.nextCursor.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/wallet/recharge-history",
@@ -663,25 +697,6 @@
    "error:map[success,message].success"
   ],
   "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharge-history/:orderNo",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.amountCents",
-   "response:map[success,data].data.codeUrl",
-   "response:map[success,data].data.createTime",
-   "response:map[success,data].data.currency",
-   "response:map[success,data].data.discountBasisPoints",
-   "response:map[success,data].data.expireTime",
-   "response:map[success,data].data.orderNo",
-   "response:map[success,data].data.paidTime",
-   "response:map[success,data].data.payAmountCents",
-   "response:map[success,data].data.status"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
  {
   "endpoint": "GET /api/wallet/recharge-history/:orderNo",
@@ -711,14 +726,12 @@
   ],
   "items": [
    "response:map[success,data].$nested",
-   "response:map[success,data].data.items",
    "response:map[success,data].data.items.$nested",
-   "response:map[success,data].data.nextCursor",
    "response:map[success,data].data.nextCursor.$nested",
    "response:map[success,message].$nested",
    "response:map[success,message].message.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/wallet/recharges",
@@ -748,20 +761,10 @@
    "WAC-301"
   ],
   "items": [
-   "response:map[success,data].data.amountCents",
-   "response:map[success,data].data.codeUrl",
-   "response:map[success,data].data.createTime",
-   "response:map[success,data].data.currency",
-   "response:map[success,data].data.discountBasisPoints",
-   "response:map[success,data].data.expireTime",
-   "response:map[success,data].data.orderNo",
-   "response:map[success,data].data.paidTime",
-   "response:map[success,data].data.payAmountCents",
-   "response:map[success,data].data.status",
    "response:map[success,message].$nested",
    "response:map[success,message].message.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /api/wallet/recharges/:orderNo",
@@ -788,20 +791,6 @@
  {
   "endpoint": "GET /api/wallet/recharges/:orderNo/credit",
   "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.amountCents",
-   "response:map[success,data].data.creditedQuota",
-   "response:map[success,data].data.orderNo",
-   "response:map[success,data].data.paidTime",
-   "response:map[success,data].data.status"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/:orderNo/credit",
-  "rules": [
    "WAC-302"
   ],
   "items": [
@@ -822,19 +811,6 @@
  {
   "endpoint": "GET /api/wallet/recharges/config",
   "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.allowedAmountCents",
-   "response:map[success,data].data.currency",
-   "response:map[success,data].data.quotaPerCny",
-   "response:map[success,data].data.userId"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/config",
-  "rules": [
    "WAC-302"
   ],
   "items": [
@@ -851,21 +827,6 @@
    "error:map[success,code,message].success"
   ],
   "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/promotion",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.active",
-   "response:map[success,data].data.campaignName",
-   "response:map[success,data].data.currency",
-   "response:map[success,data].data.discountBasisPoints",
-   "response:map[success,data].data.endAt",
-   "response:map[success,data].data.startAt"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
  {
   "endpoint": "GET /api/wallet/recharges/promotion",
@@ -887,18 +848,6 @@
    "error:map[success,message].success"
   ],
   "reason": "存量错误体非平铺 code/message（工作台收银台（workstation-web 经 BFF/网关，#123 契约））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "GET /api/wallet/recharges/solvency",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.negativeTokenCount",
-   "response:map[success,data].data.positiveTokenQuotaSum",
-   "response:map[success,data].data.userQuota"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
  {
   "endpoint": "GET /api/wallet/recharges/solvency",
@@ -929,16 +878,13 @@
    "path:task_id",
    "response:ImageTaskObject.$nested",
    "response:ImageTaskObject.created_at",
-   "response:ImageTaskObject.error.code",
-   "response:ImageTaskObject.error.message",
    "response:ImageTaskObject.result.content_url",
    "response:ImageTaskObject.result.expires_at",
    "response:ImageTaskObject.result.mime_type",
-   "response:ImageTaskObject.result.sha256",
    "response:ImageTaskObject.result.size_bytes",
    "response:ImageTaskObject.updated_at"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /v1/image-tasks/:task_id",
@@ -979,13 +925,10 @@
   "items": [
    "path:request_id",
    "response:map[error].$nested",
-   "response:map[error].error.code",
-   "response:map[error].error.message",
    "response:map[error].error.message.$nested",
-   "response:map[error].error.type",
    "response:opaque.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端同步回执协议（API key 对外，#88 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端同步回执协议（API key 对外，#88 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /v1/task-submits/receipt",
@@ -995,13 +938,10 @@
   "items": [
    "query:idempotency_key",
    "response:map[error].$nested",
-   "response:map[error].error.code",
-   "response:map[error].error.message",
    "response:map[error].error.message.$nested",
-   "response:map[error].error.type",
    "response:opaque.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端提交回执协议（API key 对外，#88 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端提交回执协议（API key 对外，#88 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /v1/tasks/:key/receipt",
@@ -1010,13 +950,10 @@
   ],
   "items": [
    "response:map[error].$nested",
-   "response:map[error].error.code",
-   "response:map[error].error.message",
    "response:map[error].error.message.$nested",
-   "response:map[error].error.type",
    "response:opaque.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端任务协议（API key 对外；_auto 为插件自动路由））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /v1/tasks/image-models",
@@ -1027,7 +964,7 @@
    "response:map[object,data].$nested",
    "response:map[object,data].data.$nested"
   ],
-  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "GET /v1/tasks/image-models",
@@ -1058,7 +995,7 @@
    "response:map[cloud_id,user_id,token_id,key,user_group,group].user_id",
    "response:map[cloud_id,user_id,token_id,key,user_group,group].user_id.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 身份同步（内部服务令牌；#106/#115/#31 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 身份同步（内部服务令牌；#106/#115/#31 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/internal/wischoicer/identity/enterprise-detach",
@@ -1088,7 +1025,7 @@
    "response:map[cloud_id,user_id,token_id,key,user_group,group,revoked].user_group.$nested",
    "response:map[cloud_id,user_id,token_id,key,user_group,group,revoked].user_id"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 身份同步（内部服务令牌；#106/#115/#31 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 身份同步（内部服务令牌；#106/#115/#31 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/internal/wischoicer/identity/password",
@@ -1121,7 +1058,7 @@
    "response:map[cloud_id,user_id,token_id,key,user_group,group].user_group.$nested",
    "response:map[cloud_id,user_id,token_id,key,user_group,group].user_id"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 身份同步（内部服务令牌；#106/#115/#31 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 身份同步（内部服务令牌；#106/#115/#31 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/internal/wischoicer/identity/revoke",
@@ -1206,18 +1143,6 @@
  {
   "endpoint": "POST /api/internal/wischoicer/recharge-credits",
   "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.credited",
-   "response:map[success,data].data.duplicate",
-   "response:map[success,data].data.orderNo"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-billing 充值协议（内部服务令牌））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
- },
- {
-  "endpoint": "POST /api/internal/wischoicer/recharge-credits",
-  "rules": [
    "WAC-302"
   ],
   "items": [
@@ -1248,16 +1173,6 @@
  {
   "endpoint": "POST /api/internal/wischoicer/recharge-reservations/:orderNo/release",
   "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.released"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-billing 充值协议（内部服务令牌））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
- },
- {
-  "endpoint": "POST /api/internal/wischoicer/recharge-reservations/:orderNo/release",
-  "rules": [
    "WAC-302"
   ],
   "items": [
@@ -1284,12 +1199,10 @@
    "response:envelope.data.already_voided",
    "response:envelope.data.amount_total",
    "response:envelope.data.amount_used",
-   "response:envelope.data.duplicate",
    "response:envelope.data.end_time",
    "response:envelope.data.grant_key",
    "response:envelope.data.product_code",
    "response:envelope.data.start_time",
-   "response:envelope.data.status",
    "response:envelope.data.subscription_id",
    "response:envelope.data.voided_at"
   ],
@@ -1324,12 +1237,10 @@
    "response:envelope.data.already_voided",
    "response:envelope.data.amount_total",
    "response:envelope.data.amount_used",
-   "response:envelope.data.duplicate",
    "response:envelope.data.end_time",
    "response:envelope.data.grant_key",
    "response:envelope.data.product_code",
    "response:envelope.data.start_time",
-   "response:envelope.data.status",
    "response:envelope.data.subscription_id",
    "response:envelope.data.voided_at"
   ],
@@ -1373,15 +1284,13 @@
    "response:map[data].data.funding_source",
    "response:map[data].data.includes_output_tokens",
    "response:map[data].data.max_tokens_source",
-   "response:map[data].data.message",
    "response:map[data].data.pricing_mode",
    "response:map[data].data.prompt_tokens",
    "response:map[data].data.quote_kind",
-   "response:map[data].data.reason",
    "response:map[data].data.required_display",
    "response:map[data].data.required_quota"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 预检报价门面（WIS-460/#83 契约，冻结面透传））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-user 预检报价门面（WIS-460/#83 契约，冻结面透传））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/preflight-quote",
@@ -1483,11 +1392,9 @@
   "items": [
    "$response",
    "response:envelope.$nested",
-   "response:envelope.data.ledgerId",
-   "response:envelope.data.ledgerId.$nested",
-   "response:envelope.data.state"
+   "response:envelope.data.ledgerId.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（管理后台结算复核（administrator-web））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（管理后台结算复核（administrator-web））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/task-settlement-reviews/:id/resolutions",
@@ -1509,21 +1416,6 @@
    "error:envelope.success"
   ],
   "reason": "存量错误体非平铺 code/message（管理后台结算复核（administrator-web））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "POST /api/token/:id/quota",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.appliedDelta",
-   "response:map[success,data].data.delta",
-   "response:map[success,data].data.duplicate",
-   "response:map[success,data].data.remainQuota",
-   "response:map[success,data].data.status",
-   "response:map[success,data].data.tokenId"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（额度调额原语（wischoicer-user QuotaCentsConverter 链路））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
  {
   "endpoint": "POST /api/token/:id/quota",
@@ -1558,20 +1450,15 @@
    "request:ShouldBindJSON.unlimited_quota",
    "request:ShouldBindJSON.user_id",
    "response:map[success,message,data].$nested",
-   "response:map[success,message,data].data.group",
    "response:map[success,message,data].data.group.$nested",
-   "response:map[success,message,data].data.id",
    "response:map[success,message,data].data.id.$nested",
-   "response:map[success,message,data].data.key",
    "response:map[success,message,data].data.key.$nested",
-   "response:map[success,message,data].data.name",
    "response:map[success,message,data].data.name.$nested",
-   "response:map[success,message,data].data.status",
    "response:map[success,message,data].data.status.$nested",
    "response:map[success,message].$nested",
    "response:map[success,message].message.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（企业专用 PAT 管理面（wischoicer-user，#31））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（企业专用 PAT 管理面（wischoicer-user，#31））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/token/admin/",
@@ -1595,23 +1482,6 @@
    "error:map[success,message].success"
   ],
   "reason": "存量错误体非平铺 code/message（企业专用 PAT 管理面（wischoicer-user，#31））：success 信封、缺 code/message 或多出非白名单键；调用方依赖，收敛走 WAC-502。"
- },
- {
-  "endpoint": "POST /api/token/ensure",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.created",
-   "response:map[success,data].data.id",
-   "response:map[success,data].data.key",
-   "response:map[success,data].data.name",
-   "response:map[success,data].data.remainQuota",
-   "response:map[success,data].data.status",
-   "response:map[success,data].data.usedQuota",
-   "response:map[success,data].data.userId"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（成员子 Key 补建（wischoicer-user 经企业 PAT 调用，#38-cw 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
  },
  {
   "endpoint": "POST /api/token/ensure",
@@ -1663,7 +1533,7 @@
    "response:map[success,message,data].$nested",
    "response:map[success,message,data].data.$nested"
   ],
-  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/user/token",
@@ -1694,20 +1564,10 @@
    "WAC-301"
   ],
   "items": [
-   "response:map[success,data].data.amountCents",
-   "response:map[success,data].data.codeUrl",
-   "response:map[success,data].data.createTime",
-   "response:map[success,data].data.currency",
-   "response:map[success,data].data.discountBasisPoints",
-   "response:map[success,data].data.expireTime",
-   "response:map[success,data].data.orderNo",
-   "response:map[success,data].data.paidTime",
-   "response:map[success,data].data.payAmountCents",
-   "response:map[success,data].data.status",
    "response:map[success,message].$nested",
    "response:map[success,message].message.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（工作台收银台（workstation-web 经 BFF/网关，#123 契约））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "`$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /api/wallet/recharges",
@@ -1750,16 +1610,13 @@
    "path:task_id",
    "response:ImageTaskObject.$nested",
    "response:ImageTaskObject.created_at",
-   "response:ImageTaskObject.error.code",
-   "response:ImageTaskObject.error.message",
    "response:ImageTaskObject.result.content_url",
    "response:ImageTaskObject.result.expires_at",
    "response:ImageTaskObject.result.mime_type",
-   "response:ImageTaskObject.result.sha256",
    "response:ImageTaskObject.result.size_bytes",
    "response:ImageTaskObject.updated_at"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /v1/image-tasks/:task_id/cancel",
@@ -1780,16 +1637,13 @@
    "$response",
    "response:ImageTaskObject.$nested",
    "response:ImageTaskObject.created_at",
-   "response:ImageTaskObject.error.code",
-   "response:ImageTaskObject.error.message",
    "response:ImageTaskObject.result.content_url",
    "response:ImageTaskObject.result.expires_at",
    "response:ImageTaskObject.result.mime_type",
-   "response:ImageTaskObject.result.sha256",
    "response:ImageTaskObject.result.size_bytes",
    "response:ImageTaskObject.updated_at"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /v1/image-tasks/edits",
@@ -1810,16 +1664,13 @@
    "$response",
    "response:ImageTaskObject.$nested",
    "response:ImageTaskObject.created_at",
-   "response:ImageTaskObject.error.code",
-   "response:ImageTaskObject.error.message",
    "response:ImageTaskObject.result.content_url",
    "response:ImageTaskObject.result.expires_at",
    "response:ImageTaskObject.result.mime_type",
-   "response:ImageTaskObject.result.sha256",
    "response:ImageTaskObject.result.size_bytes",
    "response:ImageTaskObject.updated_at"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端异步生图协议（API key 对外，WIS-383 已验证））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "POST /v1/image-tasks/generations",
@@ -1851,18 +1702,7 @@
    "response:TaskError.StatusCode",
    "response:opaque.$nested"
   ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端任务协议（API key 对外；_auto 为插件自动路由））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构），形状由评审核对，触碰该端点时展开或收敛。"
- },
- {
-  "endpoint": "PUT /api/internal/wischoicer/recharge-reservations/:orderNo",
-  "rules": [
-   "WAC-301"
-  ],
-  "items": [
-   "response:map[success,data].data.duplicate",
-   "response:map[success,data].data.reserved"
-  ],
-  "reason": "存量契约字段/路径段/查询名 `见 items`（wischoicer-billing 充值协议（内部服务令牌））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。"
+  "reason": "存量契约字段/路径段/查询名 `见 items`（AI 客户端任务协议（API key 对外；_auto 为插件自动路由））非 camelCase；调用方依赖，camelCase 化是破坏性兼容变更，需按 WAC-502 协调发版。PR-A 不改运行时。 `$nested` 项是静态提取无法展开的嵌套子对象（内部聚合结构或数组 map 元素），形状由评审核对，触碰该端点时展开或收敛。"
  },
  {
   "endpoint": "PUT /api/internal/wischoicer/recharge-reservations/:orderNo",
@@ -1905,15 +1745,9 @@
    "response:map[success,message,data].data.created_time",
    "response:map[success,message,data].data.cross_group_retry",
    "response:map[success,message,data].data.expired_time",
-   "response:map[success,message,data].data.group",
-   "response:map[success,message,data].data.hidden",
-   "response:map[success,message,data].data.id",
-   "response:map[success,message,data].data.key",
    "response:map[success,message,data].data.model_limits",
    "response:map[success,message,data].data.model_limits_enabled",
-   "response:map[success,message,data].data.name",
    "response:map[success,message,data].data.remain_quota",
-   "response:map[success,message,data].data.status",
    "response:map[success,message,data].data.strict_quota_cap",
    "response:map[success,message,data].data.unlimited_quota",
    "response:map[success,message,data].data.used_quota",

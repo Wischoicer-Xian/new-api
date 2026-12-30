@@ -6,6 +6,7 @@ package archtest
 // 防止后续改动悄悄放宽。
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,6 +29,8 @@ func TestWACNamingLintCoversEveryPullRequest(t *testing.T) {
 	require.Contains(t, workflow, "fetch-depth: 0", "必须取全量历史才能算 merge-base")
 	require.Contains(t, workflow, "git merge-base origin/develop HEAD", "新增行基线必须是 PR 实际 base/head 的 merge-base")
 	require.Contains(t, workflow, "--new-from-rev", "必须按新增行上报")
+	// main.go 的 //go:embed web/dist：无占位则整个仓库无法 typecheck（复审 P1 实证）。
+	require.Contains(t, workflow, "mkdir -p web/dist", "lint 运行前必须建 web/dist 占位（对齐 ci.yml）")
 	// 版本钉死 + checksum 校验
 	require.Contains(t, workflow, "VERSION=2.16.0", "版本必须钉死（升级时同步本测试与 .golangci.yml）")
 	require.Contains(t, workflow, "WANT_SHA=9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758", "安装包 sha256 必须钉死官方 checksums.txt 的值")
@@ -44,18 +47,53 @@ func TestWACNamingLintConfigIsST1003Only(t *testing.T) {
 	require.Contains(t, config, "max-same-issues: 0")
 }
 
-// TestWACUpstreamGoldenCoversFrozenFace 上游对照必须覆盖引擎冻结面：当前引擎里
-// 每条上游面路由都要能在对照清单里找到，否则对照已过期，需要重导上游快照。
+// TestWACUpstreamGoldenCoversFrozenFace 上游对照必须与引擎冻结面双向集合相等：
+// 引擎冻结面的每条路由都要在对照清单里（对照过期即失败，需重导上游快照）；
+// 对照清单也不得混入引擎冻结面之外的路由（清单污染即失败）。
 func TestWACUpstreamGoldenCoversFrozenFace(t *testing.T) {
-	loadUpstreamGolden(t)
-	routes := buildEngineFace(t)
-	_, frozen := splitOwnFace(routes)
-	require.NotEmpty(t, frozen)
-	// 冻结面定义即「在对照清单里」，这里核对引擎冻结面数量与清单一致，
-	// 防止清单被静默缩小（引擎路由只会增多）。
 	golden := loadUpstreamGolden(t)
-	require.GreaterOrEqual(t, len(golden.Routes), len(frozen),
-		"上游对照清单小于引擎冻结面：上游同步带入新路由后必须重导 upstream-routes.golden.json 并更新 upstreamSha")
+	routes := buildEngineFace(t)
+	own, frozen := splitOwnFace(routes)
+	require.NotEmpty(t, frozen)
+	require.NotEmpty(t, own, "自有面不应为空——engine 构建或归属判定失效")
+	goldenSet := make(map[string]bool, len(golden.Routes))
+	for _, r := range golden.Routes {
+		goldenSet[r] = true
+	}
+	frozenSet := make(map[string]bool, len(frozen))
+	for endpoint := range frozen {
+		frozenSet[endpoint] = true
+	}
+	ownSet := make(map[string]bool, len(own))
+	for endpoint := range own {
+		ownSet[endpoint] = true
+	}
+	require.Subset(t, goldenSet, frozenSet,
+		"引擎冻结面里有对照清单没有的路由（上游对照过期或清单被缩小）——重导 upstream-routes.golden.json 并更新 upstreamSha")
+	var extra []string
+	for r := range goldenSet {
+		if !frozenSet[r] {
+			extra = append(extra, r)
+		}
+	}
+	require.Empty(t, extra,
+		"对照清单里有不在引擎冻结面的路由（清单被污染，混入了 fork 自有面）：%v",
+		extra)
+	require.Empty(t, intersectKeys(ownSet, goldenSet),
+		"自有面路由不得同时出现在上游对照清单里（归属判定与对照互相矛盾）：%v",
+		intersectKeys(ownSet, goldenSet))
+}
+
+// intersectKeys 返回两个集合的交集（排序后），供集合相等断言输出细节。
+func intersectKeys(a, b map[string]bool) []string {
+	var out []string
+	for k := range a {
+		if b[k] {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // TestWACExceptionReasonsAreSubstantive 例外条目必须带实质 reason（禁止空话）。
