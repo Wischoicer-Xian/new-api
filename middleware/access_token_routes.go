@@ -228,17 +228,17 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/authz/catalog": accessTokenScopeRule("user:read"),
 
 	// router/api-router.go: /api/wallet（Wischoicer 钱包 façade，机器调用方持 Scoped PAT）
-	"POST /api/wallet/recharges":                accessTokenScopeRule("wallet:write"),
-	"GET /api/wallet/recharges":                 accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/config":          accessTokenScopeRule("wallet:read"),
-	"GET /api/wallet/recharges/promotion":       accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/solvency":        accessTokenScopeRule("wallet:read"),
-	"GET /api/wallet/recharges/:orderNo":        accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharges/:orderNo/credit": accessTokenScopeRule("wallet:read"),
 	// router/api-router.go: /api/wallet（#244 只读能力与充值历史：会话或持 wallet:read 的 Scoped PAT）
 	"GET /api/wallet/recharge-capabilities":     accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharge-history":          accessTokenScopeRule("wallet:read"),
 	"GET /api/wallet/recharge-history/:orderNo": accessTokenScopeRule("wallet:read"),
+	// router/api-router.go: /api/wallet（#123/#125 统一收银台：仅浏览器会话，拒绝一切访问令牌）
+	"POST /api/wallet/unified-recharges":                           accessTokenSessionRule,
+	"GET /api/wallet/unified-recharges/:orderNo":                   accessTokenSessionRule,
+	"POST /api/wallet/unified-recharges/:orderNo/payment-attempts": accessTokenSessionRule,
 	// router/api-router.go: /api/token
 	"GET /api/token/":                  accessTokenScopeRule("api_key:read"),
 	"GET /api/token/search":            accessTokenScopeRule("api_key:read"),

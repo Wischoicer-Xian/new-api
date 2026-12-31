@@ -698,7 +698,7 @@ func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 	router.GET("/api/wallet/recharges/config", UserAuth(), ok)
 	router.GET("/api/wallet/recharges/solvency", UserAuth(), ok)
 	router.GET("/api/wallet/recharges/:orderNo/credit", UserAuth(), ok)
-	router.POST("/api/wallet/recharges", UserAuth(), ok)
+	router.POST("/api/user/topup", UserAuth(), ok)
 	router.POST("/api/token/ensure", UserAuth(), ensureStub)
 	router.POST("/api/token/:id/quota", UserAuth(), ok)
 	router.GET("/api/token/:id/usage-summary", UserAuth(), ok)
@@ -721,8 +721,8 @@ func TestUserAuthAppliesScopedRulesToWalletAndTokenPrimitives(t *testing.T) {
 		{"wallet:read on solvency", http.MethodGet, "/api/wallet/recharges/solvency", reader, http.StatusOK, `{"id":`},
 		{"wallet:read on credit", http.MethodGet, "/api/wallet/recharges/ORD-1/credit", reader, http.StatusOK, `{"id":`},
 		{"wallet:write does not grant wallet reads", http.MethodGet, "/api/wallet/recharges/config", writer, http.StatusForbidden, routeDenied},
-		{"wallet:read does not grant wallet writes", http.MethodPost, "/api/wallet/recharges", reader, http.StatusForbidden, routeDenied},
-		{"wallet:write on the create route", http.MethodPost, "/api/wallet/recharges", writer, http.StatusOK, `{"id":`},
+		{"wallet:read does not grant wallet writes", http.MethodPost, "/api/user/topup", reader, http.StatusForbidden, routeDenied},
+		{"wallet:write on the topup route", http.MethodPost, "/api/user/topup", writer, http.StatusOK, `{"id":`},
 		{"api_key:read cannot ensure", http.MethodPost, "/api/token/ensure", keyReader, http.StatusForbidden, routeDenied},
 		{"api_key:write alone passes the route rule but not the handler", http.MethodPost, "/api/token/ensure", keyWriter, http.StatusForbidden, `"denied":"handler"`},
 		{"api_key:write with reveal passes both", http.MethodPost, "/api/token/ensure", revealer, http.StatusOK, `{"id":`},

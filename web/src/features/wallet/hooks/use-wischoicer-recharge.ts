@@ -23,12 +23,10 @@ import { toast } from 'sonner'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
-  createWischoicerRecharge,
   createWischoicerUnifiedPaymentAttempt,
   createWischoicerUnifiedRecharge,
   getWischoicerRechargeCapabilities,
   getWischoicerRechargeHistoryDetail,
-  getWischoicerRechargePromotion,
   getWischoicerUnifiedRecharge,
 } from '../api'
 import {
@@ -50,7 +48,6 @@ import {
   resolveCreateIntent,
   resolveRecoveryAction,
   resolveWischoicerOrderChannel,
-  toSafePromotion,
   toSafeRechargeCapabilities,
   toSafeRechargeView,
   withPaymentCodeSwitch,
@@ -63,7 +60,6 @@ import {
   type WischoicerPaymentAttemptResult,
   type WischoicerRechargeCapabilities,
   type WischoicerRechargePhase,
-  type WischoicerRechargePromotion,
   type WischoicerWalletRechargeView,
 } from '../lib/wischoicer-recharge'
 
@@ -135,8 +131,8 @@ const sameCode = (a: LiveCode | null, b: LiveCode | null): boolean =>
   a?.codeUrl === b?.codeUrl && a?.attemptSeq === b?.attemptSeq
 
 export interface UseWischoicerRechargeResult {
-  /** null while probing; true once an ordering channel is confirmed available
-   * (#244: unifiedAvailable || legacyAvailable), false otherwise. */
+  /** null while probing; true once unified ordering is confirmed available
+   * (`unifiedAvailable`), false otherwise. */
   available: boolean | null
   /** #244: the server-reported ordering capabilities, or null while probing /
    * when the capabilities endpoint could not be read (404 / 5xx / malformed —
@@ -173,23 +169,13 @@ export interface UseWischoicerRechargeResult {
   recovering: boolean
   /** Safe, user-facing error message (never an internal code). */
   error: string | null
-  /** Read-only promotion config; null while probing or when unavailable
-   * (availability gated by `promotionUnavailable`). */
-  promotion: WischoicerRechargePromotion | null
-  /** True while the promotion config request is still in flight: the price is
-   * not yet confirmed, so ordering stays disabled (fail-closed). */
-  promotionLoading: boolean
-  /** True when the promotion config could not be read: ordering is disabled. */
-  promotionUnavailable: boolean
   /** Create an order for a tier (amountCents). Returns true on success. */
   createOrder: (amountCents: number) => Promise<boolean>
   /** #125: fetch/re-fetch the QR code for the active unified order (§E.4
    * first-code/re-code entry). Resolves the discriminated protocol outcome so
    * the dialog can message precisely; legacy orders always carry a code and
    * never need this. */
-  fetchQrCode: (
-    orderNo: string
-  ) => Promise<WischoicerPaymentAttemptResult>
+  fetchQrCode: (orderNo: string) => Promise<WischoicerPaymentAttemptResult>
   /** Drop the active order so the user can pick another tier. A held intent
    * (unknown create result / unreadable order) is kept — it is never the UI's
    * call to discard an order that may exist. */
@@ -201,11 +187,10 @@ export interface UseWischoicerRechargeResult {
  * Drives the WeChat Native wallet recharge lifecycle against the new-api wallet
  * façade.
  *
- * Channel selection (#244): the mount probe reads the capabilities endpoint,
- * never the legacy list. While the server reports unified available, orders
- * are placed on the unified chain ONLY — a unified failure (non-201, 404, 5xx,
- * network) never falls back to the legacy POST. A new legacy order exists only
- * in the explicit compat mode (unifiedAvailable:false + legacyAvailable:true).
+ * Channel selection (C-RBR-003): orders always go to the unified checkout,
+ * only while the capabilities endpoint confirms `unifiedAvailable`. A unified
+ * failure (non-201, 404, 5xx, network) never falls back to any other chain,
+ * and promotion config is never queried or gated on.
  * Capabilities missing / 404 / 5xx / malformed → no order is created at all.
  *
  * Idempotency invariant: one recharge intent owns one clientRequestId, and an
@@ -289,12 +274,7 @@ export function useWischoicerRecharge(
   // dialog renders its precise copy and honours the server backoff.
   const [attemptResult, setAttemptResult] =
     useState<WischoicerPaymentAttemptResult | null>(null)
-  const [promotion, setPromotion] = useState<WischoicerRechargePromotion | null>(null)
-  // Start as loading: until the config lands, the price is unconfirmed and no
-  // order may be created (#98 acceptance ④).
-  const [promotionLoading, setPromotionLoading] = useState(true)
-  const [promotionUnavailable, setPromotionUnavailable] = useState(false)
-  // #244 R3: the probes (capabilities, price) ran once for this mount. From
+  // Capabilities probe ran once for this mount. From
   // then on the recovery runs for whoever is signed in — and again for each
   // user who signs in while the hook stays mounted.
   const [probed, setProbed] = useState(false)
@@ -855,55 +835,23 @@ export function useWischoicerRecharge(
     })
   }, [loginSubject, syncLiveCode])
 
-  // Mount: probe the ordering capabilities (#244) and the price — once per
-  // mount. #244 R3: the recovery of a persisted intent is separate (below): it
-  // belongs to the signed-in user, not to the mount.
+  // Mount: probe the ordering capabilities once per mount. Capabilities null /
+  // failed → fail-closed: no ordering. The recovery below belongs to the signed-in
+  // user, not to the mount.
   useEffect(() => {
     let cancelled = false
-    // #244 R3: the intent on record at mount, for the user signed in at
-    // mount — what the recovery below starts from once the probes settled.
     const atMount = mountedSubjectRef.current
     recoveryStartRef.current = {
       subject: atMount,
       own: atMount ? readPendingRecharge(atMount) : null,
     }
     void (async () => {
-      // #244: the capability endpoint replaces the legacy-list probe. Anything
-      // but a readable 200 envelope (404 / 5xx / timeout / malformed) is
-      // fail-closed: no ordering, no recovery, never a legacy attempt.
       const capsRes = await getWischoicerRechargeCapabilities()
       if (cancelled || !mountedRef.current) return
       const caps = toSafeRechargeCapabilities(capsRes.status, capsRes.body)
       capabilitiesRef.current = caps
       setCapabilities(caps)
-      setAvailable(caps ? caps.unifiedAvailable || caps.legacyAvailable : false)
-      if (!caps) return
-
-      // Read-only promotion config. Fail-closed: any failure disables ordering
-      // so no order is created at an unverified price.
-      try {
-        const res = await getWischoicerRechargePromotion()
-        if (cancelled || !mountedRef.current) return
-        setPromotionLoading(false)
-        if (res?.success && res.data) {
-          const promotion = toSafePromotion(res.data)
-          if (promotion) {
-            setPromotion(promotion)
-          } else {
-            // Invalid config (e.g. out-of-range basis points on HTTP 200):
-            // fail closed instead of assuming full price.
-            setPromotionUnavailable(true)
-          }
-        } else {
-          setPromotionUnavailable(true)
-        }
-      } catch {
-        if (!cancelled && mountedRef.current) {
-          setPromotionLoading(false)
-          setPromotionUnavailable(true)
-        }
-      }
-      if (cancelled || !mountedRef.current) return
+      setAvailable(caps ? caps.unifiedAvailable : false)
       setProbed(true)
     })()
     return () => {
@@ -1262,11 +1210,8 @@ export function useWischoicerRecharge(
         return false
       }
 
-      // #244 fail-closed channel selection: an order is placed ONLY on a chain
-      // the capabilities endpoint confirmed. Unknown capabilities or both
-      // chains off → no order at all; the legacy POST is never a fallback of a
-      // failed unified attempt. Checked before the price gates so a direct
-      // call against a closed wallet surfaces the honest refusal.
+      // Fail-closed channel check: an order is placed only while the capabilities
+      // endpoint confirmed unified available. Otherwise refuse (never legacy).
       const channel = resolveWischoicerOrderChannel(capabilitiesRef.current)
       if (!channel) {
         const msg = i18next.t(
@@ -1277,22 +1222,8 @@ export function useWischoicerRecharge(
         return false
       }
 
-      // Fail-closed: never create an order when pricing is unavailable.
-      if (promotionUnavailable) {
-        const msg = i18next.t('Price unavailable, please try again later')
-        setError(msg)
-        toast.error(msg)
-        return false
-      }
-      // Still in flight: the price is not confirmed yet, so silently refuse
-      // (the disabled tier buttons make this a backstop for direct calls).
-      if (promotionLoading) {
-        return false
-      }
-
-      // UI guard only (#125): any whole yuan within the unified bounds — the
-      // server still enforces its authoritative gate per chain (the legacy
-      // six-tier gate rejects non-tier amounts when the unified façade is off).
+      // UI guard: any whole yuan within the unified bounds — the server still
+      // enforces its authoritative gate too.
       if (!isWischoicerUnifiedAmountCents(amountCents)) {
         const msg = i18next.t(
           'Recharge amount must be a whole number between 1 and 100000 yuan'
@@ -1362,7 +1293,7 @@ export function useWischoicerRecharge(
             clientRequestId,
             amountCents,
             uid: subject,
-            ...(channel === 'unified' ? { unified: true } : {}),
+            unified: true,
           })
           if (!stored) return { kind: 'not-stored' }
           // A fresh key is a new intent: whatever this session issued for an
@@ -1434,8 +1365,7 @@ export function useWischoicerRecharge(
       // meanwhile name another tab's order (same amount, other key), and that
       // order must never be shown, polled or cleared under another one's
       // number.
-      const knownRecord =
-        reused && ownIntent?.orderNo ? ownIntent : null
+      const knownRecord = reused && ownIntent?.orderNo ? ownIntent : null
       const knownOrder =
         knownRecord && orderRef.current?.orderNo === knownRecord.orderNo
           ? orderRef.current
@@ -1454,36 +1384,18 @@ export function useWischoicerRecharge(
       // returned early above must not take the flag from the one in flight.
       const run = ++createRunRef.current
       try {
-        const isUnified = channel === 'unified'
         let outcome: WischoicerCreateOutcome
         try {
-          if (isUnified) {
             const unifiedRes = await createWischoicerUnifiedRecharge({
               clientRequestId,
               amountCents,
             })
-            // A reused key repeats an earlier attempt: only an order answers
-            // it (see classifyWischoicerCreateOutcome).
             outcome = classifyWischoicerCreateOutcome(
               'unified',
               unifiedRes.status,
               unifiedRes.body,
               reused
             )
-          } else {
-            // Explicit legacy compat mode: the server reported
-            // unifiedAvailable:false AND legacyAvailable:true.
-            const res = await createWischoicerRecharge({
-              clientRequestId,
-              amountCents,
-            })
-            outcome = classifyWischoicerCreateOutcome(
-              'legacy',
-              res.status,
-              res.body,
-              reused
-            )
-          }
         } catch {
           // Not even an HTTP status came back (network / timeout): the request
           // may still have reached the server — an unknown result, never "no
@@ -1575,7 +1487,7 @@ export function useWischoicerRecharge(
                 clientRequestId,
                 amountCents,
                 uid: subject,
-                ...(isUnified ? { unified: true } : {}),
+                unified: true,
               },
               knownRecord ? 'unresolved-order' : 'unknown-result'
             )
@@ -1588,20 +1500,9 @@ export function useWischoicerRecharge(
             setPhase(getWischoicerRechargePhase(knownOrder.status))
             tickCountdown(nowSeconds())
           }
-          // Server already mapped any internal code to a safe message. The one
-          // exception is an unknown result on a key-only LEGACY intent: the
-          // server copy says "try again later", which is exactly what must not
-          // be done — the verification notice replaces it.
-          const fallback =
-            isUnified || knownOrderKept
-              ? i18next.t('Recharge failed, please try again')
-              : i18next.t(
-                  'Your previous recharge is pending verification. Please check your recharge history or contact support.'
-                )
+          // Server already mapped any internal code to a safe message.
           const msg =
-            (isUnified || outcome.kind === 'rejected') && outcome.message
-              ? outcome.message
-              : fallback
+            outcome.message || i18next.t('Recharge failed, please try again')
           setError(msg)
           toast.error(msg)
           return false
@@ -1633,9 +1534,7 @@ export function useWischoicerRecharge(
           // #244 R3: a code the slot already holds for this very order is
           // still the live one — the same rule as mount recovery (a switch
           // closes the code the user may already be scanning).
-          const live = isUnified
-            ? liveCodeFor(clientRequestId, answered.orderNo)
-            : null
+          const live = liveCodeFor(clientRequestId, answered.orderNo)
           const safe = toSafeRechargeView(
             live ? { ...answered, codeUrl: live.codeUrl } : answered
           )
@@ -1649,8 +1548,8 @@ export function useWischoicerRecharge(
               uid: subject,
               orderNo: safe.orderNo,
               expireTime: safe.expireTime,
-              ...(isUnified ? { unified: true } : {}),
-              ...(isUnified && safe.codeUrl
+              unified: true,
+              ...(safe.codeUrl
                 ? { codeUrl: safe.codeUrl, attemptSeq: live?.attemptSeq }
                 : {}),
             })
@@ -1673,15 +1572,14 @@ export function useWischoicerRecharge(
         clientRequestIdRef.current = clientRequestId
         const { safe, nextPhase } = applyOrder(landed.safe)
         attemptSeqRef.current = landed.live?.attemptSeq
-        unifiedRef.current = isUnified
-        setIsUnified(isUnified)
+        unifiedRef.current = true
+        setIsUnified(true)
         releaseHold()
         // A unified order carries no QR code: fetch it right away so the
         // dialog can render — unless the live code the slot already held was
         // kept above. Failure keeps the order (polling continues) and
         // surfaces a safe retryable message.
         if (
-          isUnified &&
           !isWischoicerRechargeTerminal(nextPhase) &&
           safe.orderNo &&
           !safe.codeUrl
@@ -1727,8 +1625,6 @@ export function useWischoicerRecharge(
       holdIntent,
       isStaleAnswer,
       liveCodeFor,
-      promotionLoading,
-      promotionUnavailable,
       releaseHold,
       settleStaleAnswer,
       tickCountdown,
@@ -1864,9 +1760,6 @@ export function useWischoicerRecharge(
     heldIntent,
     recovering,
     error,
-    promotion,
-    promotionLoading,
-    promotionUnavailable,
     createOrder,
     fetchQrCode,
     reset,

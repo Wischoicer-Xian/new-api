@@ -177,9 +177,7 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 	origWallet := WischoicerWalletRechargeEnabled
 	origTest := WischoicerRechargeTestUserIDs
 	origQuotaPerCny := WischoicerRechargeQuotaPerCny
-	origUnified := WischoicerUnifiedRechargeEnabled
 	origUnifiedSku := WischoicerUnifiedRechargeSkuID
-	origLegacy := WischoicerLegacyOrderRoutesEnabled
 	origWalletReadToken := WischoicerBillingWalletReadToken
 	origWalletRead := WischoicerWalletReadEnabled
 	return func() {
@@ -192,9 +190,7 @@ func snapshotWischoicerConfig(t *testing.T) func() {
 		WischoicerWalletRechargeEnabled = origWallet
 		WischoicerRechargeTestUserIDs = origTest
 		WischoicerRechargeQuotaPerCny = origQuotaPerCny
-		WischoicerUnifiedRechargeEnabled = origUnified
 		WischoicerUnifiedRechargeSkuID = origUnifiedSku
-		WischoicerLegacyOrderRoutesEnabled = origLegacy
 		WischoicerBillingWalletReadToken = origWalletReadToken
 		WischoicerWalletReadEnabled = origWalletRead
 	}
@@ -390,65 +386,25 @@ func TestIsUnifiedRechargeAmountAllowed_UnchangedByUnifiedPath(t *testing.T) {
 	assert.True(t, IsWischoicerRechargeAmountAllowed(10000, 9999), "¥100 tier still allowed on legacy path")
 }
 
-// TestInitWischoicerRechargeConfig_UnifiedRechargeFlag 钉住新链路开关解析：
-// 默认 false（legacy 行为完全不变）；显式 true 才放行；显式回滚值 "false"/"0" 必须
-// 恒 false（不能「环境变量非空即 true」）；开关与 SKU 统一 TrimSpace；非法值
-// fail-fast 拒启动；开启且 SKU 非空时启动期校验形态（超长/空白字符拒启动）。
-func TestInitWischoicerRechargeConfig_UnifiedRechargeFlag(t *testing.T) {
+// TestInitWischoicerRechargeConfig_UnifiedSkuConfig 钉住统一链路常驻后的 SKU 配置：
+// SKU 与旧开关无关——非空 SKU 始终 TrimSpace 并在启动期校验形态（>64 字符、含空白
+// 或控制字符 fail-fast）；空 SKU 不 fail-fast（handler fail-closed 503）。
+func TestInitWischoicerRechargeConfig_UnifiedSkuConfig(t *testing.T) {
 	save := snapshotWischoicerConfig(t)
 	t.Cleanup(save)
 
-	// 未配置 => 默认 false。
-	require.NoError(t, os.Unsetenv(EnvWischoicerUnifiedRechargeEnabled))
 	require.NoError(t, os.Unsetenv(EnvWischoicerUnifiedRechargeSkuID))
 	require.NoError(t, initWischoicerRechargeConfig())
-	assert.False(t, WischoicerUnifiedRechargeEnabled, "unset flag defaults to false (legacy six-tier intact)")
-	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "unset sku id stays empty (handler fail-closed)")
+	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "unset sku id stays empty (handler fail-closed 503)")
 
-	// 纯空白等同于未配置（TrimSpace 口径与 SKU 一致）。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "   ")
 	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "   ")
 	require.NoError(t, initWischoicerRechargeConfig())
-	assert.False(t, WischoicerUnifiedRechargeEnabled, "whitespace-only flag is unset")
 	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "whitespace-only sku id trims to empty")
 
-	// 显式 true => 放行；skuId 同步解析（首尾空白 TrimSpace）。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, " true ")
 	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "  sku-quota-topup  ")
 	require.NoError(t, initWischoicerRechargeConfig())
-	assert.True(t, WischoicerUnifiedRechargeEnabled, "true with surrounding whitespace parses true")
 	assert.Equal(t, "sku-quota-topup", WischoicerUnifiedRechargeSkuID, "sku id is TrimSpace-d")
 
-	// 非法布尔值 => fail-fast，不得静默按 false 处理（配置错误必须显式暴露）。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "yes-please")
-	assert.Error(t, initWischoicerRechargeConfig(), "invalid boolean must fail-fast")
-
-	// 大小写标准形式被 ParseBool 接受；空 SKU 复位（幂等 re-init）。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "1")
-	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "")
-	require.NoError(t, initWischoicerRechargeConfig())
-	assert.True(t, WischoicerUnifiedRechargeEnabled)
-	assert.Equal(t, "", WischoicerUnifiedRechargeSkuID, "empty env resets sku id (idempotent re-init)")
-
-	// 显式回滚值 "false" / "0" => 恒 false；同一轮 façade 环境齐备（生产回退形态：
-	// 钱包 façade 开、新链路开关显式关），联合断言回退语义不依赖「环境变量非空即 true」。
-	require.NoError(t, os.Setenv(EnvNewApiToBillingServiceToken, "token-A"))
-	require.NoError(t, os.Setenv(EnvWischoicerBillingBaseURL, "http://127.0.0.1:8080"))
-	t.Cleanup(func() {
-		_ = os.Unsetenv(EnvNewApiToBillingServiceToken)
-		_ = os.Unsetenv(EnvWischoicerBillingBaseURL)
-	})
-	for _, raw := range []string{"false", "0", "FALSE", " false "} {
-		t.Setenv(EnvWischoicerUnifiedRechargeEnabled, raw)
-		t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "sku-quota-topup")
-		require.NoError(t, initWischoicerRechargeConfig(), "raw=%q", raw)
-		assert.False(t, WischoicerUnifiedRechargeEnabled, "explicit rollback value %q must parse false", raw)
-		assert.True(t, WischoicerWalletRechargeEnabled, "façade stays mounted (rollback posture)")
-	}
-
-	// 启动期 SKU 形态校验：开关开启且 SKU 非空时，超 64 字符/含空白或控制字符
-	// fail-fast（服务端配置错误不留给运行期误报成用户 400）；开关关闭时不校验。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "true")
 	for _, bad := range []string{
 		strings.Repeat("s", 65),
 		"sku with space",
@@ -456,100 +412,11 @@ func TestInitWischoicerRechargeConfig_UnifiedRechargeFlag(t *testing.T) {
 		"sku-\ttab",
 	} {
 		t.Setenv(EnvWischoicerUnifiedRechargeSkuID, bad)
-		assert.Error(t, initWischoicerRechargeConfig(), "bad sku %q must fail-fast when enabled", bad)
+		assert.Error(t, initWischoicerRechargeConfig(), "bad sku %q must fail-fast with unified always on", bad)
 	}
 	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, strings.Repeat("s", 64))
 	require.NoError(t, initWischoicerRechargeConfig(), "64-char sku id is the allowed boundary")
 	assert.Len(t, WischoicerUnifiedRechargeSkuID, 64)
-	// 开关关闭时同样的坏 SKU 不 fail-fast（未启用配置不阻塞启动）。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "false")
-	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, strings.Repeat("s", 65))
-	require.NoError(t, initWischoicerRechargeConfig(), "invalid sku is only validated while enabled")
-	assert.False(t, WischoicerUnifiedRechargeEnabled)
-}
-
-// TestParseWischoicerUnifiedRechargeEnabled_Table 钉住解析器口径（路由挂载联合
-// 断言共用同一解析函数，防止两处漂移）。
-func TestParseWischoicerUnifiedRechargeEnabled_Table(t *testing.T) {
-	cases := []struct {
-		raw     string
-		want    bool
-		wantErr bool
-	}{
-		{"", false, false},
-		{"   ", false, false},
-		{"false", false, false},
-		{"0", false, false},
-		{" false ", false, false},
-		{"true", true, false},
-		{"1", true, false},
-		{" TRUE ", true, false},
-		{"yes-please", false, true},
-		{"2", false, true},
-	}
-	for _, tc := range cases {
-		got, err := ParseWischoicerUnifiedRechargeEnabled(tc.raw)
-		if tc.wantErr {
-			require.Error(t, err, "raw=%q", tc.raw)
-			continue
-		}
-		require.NoError(t, err, "raw=%q", tc.raw)
-		assert.Equal(t, tc.want, got, "raw=%q", tc.raw)
-	}
-}
-
-// TestParseWischoicerLegacyOrderRoutesEnabled_Table 钉住 K 的严格解析口径（#244）：
-// 仅原始字符串 "true" 开、"false" 关；缺失与空串关；其余任何取值（含大小写变体、
-// 1/T/yes、带首尾空白）一律关并报告非法——拼错或写宽永远开不了。
-func TestParseWischoicerLegacyOrderRoutesEnabled_Table(t *testing.T) {
-	for _, tc := range []struct {
-		raw     string
-		enabled bool
-		invalid bool
-	}{
-		{"", false, false},
-		{"false", false, false},
-		{"true", true, false},
-		{"1", false, true},
-		{"TRUE", false, true},
-		{"True", false, true},
-		{"T", false, true},
-		{"t", false, true},
-		{"yes", false, true},
-		{"on", false, true},
-		{" true", false, true},
-		{"true ", false, true},
-		{" true ", false, true},
-		{"\ttrue", false, true},
-		{"tru", false, true},
-		{"true\n", false, true},
-	} {
-		enabled, invalid := ParseWischoicerLegacyOrderRoutesEnabled(tc.raw)
-		assert.Equal(t, tc.enabled, enabled, "enabled raw=%q", tc.raw)
-		assert.Equal(t, tc.invalid, invalid, "invalid raw=%q", tc.raw)
-	}
-}
-
-// TestInitWischoicerRechargeConfig_LegacyOrderRoutesSwitch 钉住 K 在启动期的行为：
-// 默认关（旧入口撤下）；非法取值不 fail-fast（关着就是安全态）但保持关闭；只有显式
-// "true" 才进入兼容模式；重新初始化不残留上一次的值。
-func TestInitWischoicerRechargeConfig_LegacyOrderRoutesSwitch(t *testing.T) {
-	save := snapshotWischoicerConfig(t)
-	t.Cleanup(save)
-
-	t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, "true")
-	require.NoError(t, initWischoicerRechargeConfig())
-	assert.True(t, WischoicerLegacyOrderRoutesEnabled, "exactly \"true\" enters compat mode")
-
-	require.NoError(t, os.Unsetenv(EnvWischoicerLegacyOrderRoutesEnabled))
-	require.NoError(t, initWischoicerRechargeConfig())
-	assert.False(t, WischoicerLegacyOrderRoutesEnabled, "unset must reset to CLOSED on re-init")
-
-	for _, raw := range []string{"", "false", "1", "TRUE", "yes", " true", "true "} {
-		t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, raw)
-		require.NoError(t, initWischoicerRechargeConfig(), "raw=%q must not block startup", raw)
-		assert.False(t, WischoicerLegacyOrderRoutesEnabled, "raw=%q must keep the legacy order routes CLOSED", raw)
-	}
 }
 
 // warnCapture 收集 SysWarn 写入错误流的启动告警；写方（SysWarn）持 LogWriterMu.RLock，
@@ -583,153 +450,42 @@ func (c *warnCapture) lines() []string {
 	return strings.Split(trimmed, " \n")
 }
 
-// TestParseWischoicerLegacyOrderRoutesState_Table 钉住 K 的完整类别：未配置与空串分开
-// 报告（处置不同：补配置 / 清掉空占位），两者与其余非法取值一律关闭且需要告警；只有
-// 显式 true/false 是无需告警的姿态，且只有原始 "true" 能开。
-func TestParseWischoicerLegacyOrderRoutesState_Table(t *testing.T) {
-	for _, tc := range []struct {
-		raw    string
-		set    bool
-		enable bool
-		state  WischoicerLegacyOrderRoutesState
-		warn   bool
-	}{
-		{"", false, false, LegacyOrderRoutesUnset, true},
-		{"true", false, false, LegacyOrderRoutesUnset, true},
-		{"", true, false, LegacyOrderRoutesEmpty, true},
-		{"false", true, false, LegacyOrderRoutesExplicitFalse, false},
-		{"true", true, true, LegacyOrderRoutesExplicitTrue, false},
-		{"1", true, false, LegacyOrderRoutesInvalid, true},
-		{"TRUE", true, false, LegacyOrderRoutesInvalid, true},
-		{" true", true, false, LegacyOrderRoutesInvalid, true},
-		{"true ", true, false, LegacyOrderRoutesInvalid, true},
-		{"yes", true, false, LegacyOrderRoutesInvalid, true},
-	} {
-		enabled, state := ParseWischoicerLegacyOrderRoutesState(tc.raw, tc.set)
-		assert.Equal(t, tc.enable, enabled, "enabled raw=%q set=%t", tc.raw, tc.set)
-		assert.Equal(t, tc.state, state, "state raw=%q set=%t", tc.raw, tc.set)
-		assert.Equal(t, tc.warn, state.NeedsWarning(), "warn raw=%q set=%t", tc.raw, tc.set)
-	}
-	// 旧签名等价于「变量存在」的完整解析，invalid 只认非法取值（缺失与空串不算）。
-	for _, tc := range []struct {
-		raw     string
-		enabled bool
-		invalid bool
-	}{
-		{"", false, false},
-		{"false", false, false},
-		{"true", true, false},
-		{"1", false, true},
-		{"TRUE", false, true},
-		{" true", false, true},
-	} {
-		enabled, invalid := ParseWischoicerLegacyOrderRoutesEnabled(tc.raw)
-		assert.Equal(t, tc.enabled, enabled, "enabled raw=%q", tc.raw)
-		assert.Equal(t, tc.invalid, invalid, "invalid raw=%q", tc.raw)
-	}
-}
-
-// TestInitWischoicerRechargeConfig_LegacyOrderRoutesSwitchWarns 钉住 RFC v2 §3 的 Warn
-// 语义（#244 评审契约差异）：缺失、空串、非法取值都关闭，并各打恰一条 WARN——带
-// WARN 级别、只报类别、绝不回显原值；显式 false / true 是有意的姿态，不为 K 告警。
-// 目标姿态（W=1、U=1）下 K 缺失原先没有任何告警，是本用例守住的回归点。
-func TestInitWischoicerRechargeConfig_LegacyOrderRoutesSwitchWarns(t *testing.T) {
+// TestInitWischoicerRechargeConfig_RetiredOrderSwitchesAreInert 钉住 C-RBR-003：
+// WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED 与 WISCHOICER_UNIFIED_RECHARGE_ENABLED 已退场——残留
+// 配置（含 "true"、"false"、"0" 与任意垃圾串）既不阻断启动、也不改变钱包 façade
+// 或统一链路挂载（只由 W = Token A + 合法基址决定），且不产生任何相关 WARN。
+func TestInitWischoicerRechargeConfig_RetiredOrderSwitchesAreInert(t *testing.T) {
 	save := snapshotWischoicerConfig(t)
 	t.Cleanup(save)
-	// 先登记一次，保证用例结束时恢复进程原值；随后可以自由 Unsetenv。
-	t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, "false")
-	capture := captureWarnStream(t)
-
-	switchWarns := func() []string {
-		var lines []string
-		for _, line := range capture.lines() {
-			if strings.Contains(line, EnvWischoicerLegacyOrderRoutesEnabled+" is ") {
-				lines = append(lines, line)
-			}
-		}
-		return lines
-	}
-
-	require.NoError(t, os.Unsetenv(EnvWischoicerLegacyOrderRoutesEnabled))
-	_, ok := os.LookupEnv(EnvWischoicerLegacyOrderRoutesEnabled)
-	require.False(t, ok)
-	require.NoError(t, initWischoicerRechargeConfig())
-	assert.False(t, WischoicerLegacyOrderRoutesEnabled)
-	require.Len(t, switchWarns(), 1, "unset must warn exactly once")
-	assert.True(t, strings.HasPrefix(switchWarns()[0], "[WARN] "), switchWarns()[0])
-	assert.Contains(t, switchWarns()[0], EnvWischoicerLegacyOrderRoutesEnabled+" is unset; the legacy order routes stay CLOSED")
-
-	// 误粘进开关的内容（看起来像凭据）绝不能进日志：只报「非法」。
-	const pastedMarker = "sk-live-MARKER-7f3a9c"
-	for _, tc := range []struct{ raw, state, mustNotEcho string }{
-		{"", "empty", ""},
-		{"1", "invalid", ""},
-		{"TRUE", "invalid", "TRUE"},
-		{" true", "invalid", " true"},
-		{pastedMarker, "invalid", pastedMarker},
-	} {
-		before := len(switchWarns())
-		t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, tc.raw)
-		require.NoError(t, initWischoicerRechargeConfig(), "raw=%q must not block startup", tc.raw)
-		assert.False(t, WischoicerLegacyOrderRoutesEnabled, "raw=%q must keep the legacy order routes CLOSED", tc.raw)
-		lines := switchWarns()
-		require.Len(t, lines, before+1, "raw=%q: exactly one WARN per init", tc.raw)
-		assert.True(t, strings.HasPrefix(lines[before], "[WARN] "), lines[before])
-		assert.Contains(t, lines[before], EnvWischoicerLegacyOrderRoutesEnabled+" is "+tc.state+"; the legacy order routes stay CLOSED")
-		if tc.mustNotEcho != "" {
-			assert.NotContains(t, strings.Join(capture.lines(), "\n"), tc.mustNotEcho, "the raw value must never be echoed")
-		}
-	}
-
-	for _, raw := range []string{"false", "true"} {
-		before := len(switchWarns())
-		t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, raw)
-		require.NoError(t, initWischoicerRechargeConfig(), "raw=%q must not block startup", raw)
-		assert.Equal(t, raw == "true", WischoicerLegacyOrderRoutesEnabled)
-		assert.Len(t, switchWarns(), before, "explicit %q adds no WARN for K", raw)
-	}
-	assert.Len(t, switchWarns(), 6, "unset + 5 non-explicit values warn; explicit false/true never do")
-}
-
-// TestInitWischoicerRechargeConfig_PostureWarningsAreWarnLevel 钉住姿态告警与只读发送槽
-// 缺配都走 WARN 级别（此前是无级别的 [SYS] 行，告警规则检索不到）。
-func TestInitWischoicerRechargeConfig_PostureWarningsAreWarnLevel(t *testing.T) {
-	save := snapshotWischoicerConfig(t)
-	t.Cleanup(save)
-	capture := captureWarnStream(t)
 
 	t.Setenv(EnvNewApiToBillingServiceToken, "token-A")
 	t.Setenv(EnvWischoicerBillingBaseURL, "http://127.0.0.1:8080")
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "true")
-	t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, "false")
-	require.NoError(t, os.Unsetenv(EnvWischoicerBillingWalletReadToken))
-	require.NoError(t, initWischoicerRechargeConfig())
-
-	// 目标姿态（W=1、U=1、K 显式 false）：K 与姿态都不告警；发送槽缺失仍是一条 WARN。
-	var postureLines, switchLines []string
-	for _, line := range capture.lines() {
-		assert.True(t, strings.HasPrefix(line, "[WARN] "), line)
-		switch {
-		case strings.Contains(line, "wischoicer recharge posture:"):
-			postureLines = append(postureLines, line)
-		case strings.Contains(line, EnvWischoicerLegacyOrderRoutesEnabled+" is "):
-			switchLines = append(switchLines, line)
+	t.Setenv(EnvWischoicerBillingWalletReadToken, "wallet-read")
+	t.Setenv(EnvWischoicerUnifiedRechargeSkuID, "sku-quota-topup")
+	t.Setenv("WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED", "false")
+	for _, pair := range [][2]string{
+		{"true", "not-a-bool"},
+		{"false", "false"},
+		{"1", "0"},
+	} {
+		t.Setenv("WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED", pair[0])
+		t.Setenv("WISCHOICER_UNIFIED_RECHARGE_ENABLED", pair[1])
+		capture := captureWarnStream(t)
+		require.NoError(t, initWischoicerRechargeConfig(), "retired switches must never fail startup")
+		assert.True(t, WischoicerWalletRechargeEnabled)
+		for _, line := range capture.lines() {
+			assert.NotContains(t, line, "WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED")
+			assert.NotContains(t, line, "WISCHOICER_UNIFIED_RECHARGE_ENABLED")
+			assert.NotContains(t, line, "wischoicer recharge posture:")
 		}
 	}
-	assert.Empty(t, postureLines, "the release-target posture has no warning")
-	assert.Empty(t, switchLines)
-	assert.Len(t, capture.lines(), 1)
-	assert.Contains(t, capture.lines()[0], EnvWischoicerBillingWalletReadToken+" is empty; the wallet read-only history answers 503")
 
-	// 停单姿态（W=1、U=0、K=0）：唯一一条姿态告警是 read-only，且为 WARN 级别。
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "false")
-	t.Setenv(EnvWischoicerBillingWalletReadToken, "wallet-read")
+	// façade 未就绪（基址缺失）仍 fail-closed 不挂载钱包，与旧开关取值无关。
+	t.Setenv("WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED", "true")
+	t.Setenv("WISCHOICER_UNIFIED_RECHARGE_ENABLED", "true")
+	t.Setenv(EnvWischoicerBillingBaseURL, "")
 	require.NoError(t, initWischoicerRechargeConfig())
-	assert.True(t, WischoicerWalletReadEnabled)
-	lines := capture.lines()
-	require.Len(t, lines, 2, "read-only posture adds exactly one WARN")
-	assert.True(t, strings.HasPrefix(lines[1], "[WARN] "), lines[1])
-	assert.Contains(t, lines[1], "wischoicer recharge posture: "+postureWarningReadOnly)
+	assert.False(t, WischoicerWalletRechargeEnabled)
 }
 
 // TestInitWischoicerRechargeConfig_WalletReadSendingSlot 钉住钱包只读发送槽（#244）：
@@ -744,8 +500,6 @@ func TestInitWischoicerRechargeConfig_WalletReadSendingSlot(t *testing.T) {
 
 	t.Setenv(EnvNewApiToBillingServiceToken, "token-A")
 	t.Setenv(EnvWischoicerBillingBaseURL, "http://127.0.0.1:8080")
-	t.Setenv(EnvWischoicerUnifiedRechargeEnabled, "false")
-	t.Setenv(EnvWischoicerLegacyOrderRoutesEnabled, "false")
 
 	// 发送槽缺失：façade 已挂载，但只读历史不可用。
 	require.NoError(t, os.Unsetenv(EnvWischoicerBillingWalletReadToken))
@@ -789,38 +543,4 @@ func TestInitWischoicerRechargeConfig_WalletReadSendingSlot(t *testing.T) {
 	require.NoError(t, initWischoicerRechargeConfig())
 	assert.False(t, WischoicerWalletRechargeEnabled)
 	assert.False(t, WischoicerWalletReadEnabled, "no validated base URL means the read chain cannot be used")
-}
-
-// TestResolveWischoicerRechargePosture_TruthTable 钉住 #244 RFC v2 §3 的 W×U×K 真值表：
-// 能力接口的两个布尔与组合告警同源。W=0 时 U、K 都不生效；目标姿态（W=1、U=1、
-// K=0）无告警；其余组合各有一条可检索的告警。
-func TestResolveWischoicerRechargePosture_TruthTable(t *testing.T) {
-	type row struct {
-		name            string
-		wallet, unified bool
-		legacy          bool
-		wantUnified     bool
-		wantLegacy      bool
-		wantNoWarnings  bool
-		wantWarnings    []string
-	}
-	for _, tc := range []row{
-		{"off/off/off", false, false, false, false, false, false, []string{postureWarningFacadeOff}},
-		{"off/off/on", false, false, true, false, false, false, []string{postureWarningFacadeOff, postureWarningLegacyIneffect}},
-		{"off/on/off", false, true, false, false, false, false, []string{postureWarningFacadeOff, postureWarningUnifiedIneffect}},
-		{"off/on/on", false, true, true, false, false, false, []string{postureWarningFacadeOff, postureWarningUnifiedIneffect, postureWarningLegacyIneffect}},
-		{"on/off/off = read-only", true, false, false, false, false, false, []string{postureWarningReadOnly}},
-		{"on/off/on = legacy compat", true, false, true, false, true, false, []string{postureWarningLegacyCompat}},
-		{"on/on/off = release target", true, true, false, true, false, true, nil},
-		{"on/on/on = dual compat", true, true, true, true, true, false, []string{postureWarningDualCompat}},
-	} {
-		posture := ResolveWischoicerRechargePosture(tc.wallet, tc.unified, tc.legacy)
-		assert.Equal(t, tc.wantUnified, posture.UnifiedAvailable, tc.name)
-		assert.Equal(t, tc.wantLegacy, posture.LegacyAvailable, tc.name)
-		if tc.wantNoWarnings {
-			assert.Empty(t, posture.Warnings, tc.name)
-		} else {
-			assert.Equal(t, tc.wantWarnings, posture.Warnings, tc.name)
-		}
-	}
 }

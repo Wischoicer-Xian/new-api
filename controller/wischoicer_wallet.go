@@ -19,51 +19,21 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Wischoicer 钱包 UserAuth façade —— 浏览器 ↔ new-api 钱包（Token A 下游）
+// Wischoicer 钱包 UserAuth façade —— 浏览器 ↔ new-api 钱包
 // ---------------------------------------------------------------------------
 //
 // 浏览器只和这个 façade 说话。它从 **UserAuth context** 取 numeric user ID，
-// 绝不从 request body/header 接收 newApiUserId/user_id；然后以服务身份调用 billing
-// 内部订单接口（Token A）。返回给浏览器的只有安全字段：人民币金额、orderNo、面向
-// 用户的状态、codeUrl、expireTime——绝不返回 quota、内部错误码、服务名或 token。
+// 绝不从 request body/header 接收 newApiUserId/user_id。返回给浏览器的只有安全字段：
+// 人民币金额、orderNo、面向用户的状态、codeUrl、expireTime——绝不返回 quota、内部
+// 错误码、服务名或 token。统一收银台三端点随钱包 façade（common.WischoicerWalletRechargeEnabled）
+// 常驻（C-RBR-003），旧 Token A 建单/查单/活动端点已删除。
 //
 // 安全边界（WIS-547 契约 §1/§3）：
 //   - newApiUserID 仅来自 c.GetInt("id")（UserAuth）。
-//   - 金额档位由服务端权威门禁（common.IsWischoicerRechargeAmountAllowed）；
-//     前端无法改金额/quota/用户归属，绕过前端直接构造越界金额一律被拒。
+//   - 统一链路金额边界为任意整数元 1..100000（common.IsUnifiedRechargeQuantityAllowed）。
 //   - billing 内部错误码一律映射为用户文案，不透传 code/HTTP/quota/token。
-//
-// #244：旧建单 / 旧列表 / 旧详情三条入口默认撤下，只在 K=1 显式兼容模式挂载
-// （WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED），handler 另有同构的第二道闸。钱包历史与
-// 旧单刷新改走只读的 /api/wallet/recharge-history*（controller/wischoicer_wallet_history.go）；
-// credit 的归属校验同样改经只读历史链的详情。
 
-// wischoicerBillingClientInstance 是钱包 façade 使用的 billing Token A client
-// （包级单例，E2E 依赖 S3 端点就绪；测试可经 injectMockBillingClient 注入）。
-// wischoicerBillingClientMu 保护它的惰性初始化与测试注入：生产并发首次调用只创建
-// 一次，读用 RLock、写（初始化 / 注入）用 Lock，杜绝读/写竞争（WIS-550 R3 race 返修）。
-var (
-	wischoicerBillingClientMu       sync.RWMutex
-	wischoicerBillingClientInstance service.WischoicerBillingClient
-)
-
-func getWischoicerBillingClient() service.WischoicerBillingClient {
-	wischoicerBillingClientMu.RLock()
-	c := wischoicerBillingClientInstance
-	wischoicerBillingClientMu.RUnlock()
-	if c != nil {
-		return c
-	}
-
-	wischoicerBillingClientMu.Lock()
-	defer wischoicerBillingClientMu.Unlock()
-	// 拿到写锁后必须复查：等待期间可能已有别的 goroutine 完成初始化。
-	if wischoicerBillingClientInstance != nil {
-		return wischoicerBillingClientInstance
-	}
-	wischoicerBillingClientInstance = service.NewWischoicerBillingClient()
-	return wischoicerBillingClientInstance
-}
+const wischoicerClientRequestIDMaxLen = 64
 
 // walletRechargeView 是投影给浏览器的安全订单视图。不含 quota、内部状态码、
 // 服务名或 token。
@@ -104,196 +74,6 @@ func projectWalletRechargeView(o *service.BillingRechargeOrder) walletRechargeVi
 	}
 }
 
-type createWalletRechargeRequest struct {
-	// ClientRequestID 是钱包侧幂等键（可选）。为空时由 façade 生成；浏览器重试必须复用
-	// 同一值，billing 按 (newApiUserId, clientRequestId) 返回原订单。它不是身份字段。
-	ClientRequestID string `json:"clientRequestId"`
-	// AmountCents 是人民币分。仅接受服务端档位（¥10/20/50/100/200/500），¥1 仅白名单测试用户。
-	AmountCents int64 `json:"amountCents"`
-	// 注意：故意不绑定 newApiUserId / user_id —— 用户归属只从 UserAuth context 派生。
-}
-
-const wischoicerClientRequestIDMaxLen = 64
-
-// requireLegacyOrderRoutes 是旧订单入口的第二道闸（#244 纵深防御）：旧建单 / 列表 /
-// 详情只在钱包 façade 已挂载且 K=1 显式兼容模式时可达，与路由挂载条件同构；被误挂载
-// 时按路由不存在回应，绝不进入旧逻辑。
-func requireLegacyOrderRoutes(c *gin.Context) bool {
-	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerLegacyOrderRoutesEnabled {
-		walletErrorResponse(c, http.StatusNotFound, "充值入口暂不可用")
-		return false
-	}
-	return true
-}
-
-// CreateWischoicerWalletRecharge — POST /api/wallet/recharges
-//
-// 创建或重取充值订单。newApiUserID 仅来自 UserAuth context；金额档位服务端门禁；
-// clientRequestId 缺省时生成。响应只投影安全字段。
-func CreateWischoicerWalletRecharge(c *gin.Context) {
-	if !requireLegacyOrderRoutes(c) {
-		return
-	}
-	userID := c.GetInt("id")
-	if userID <= 0 {
-		// UserAuth 中间件已保证 id 非空；走到这里说明鉴权异常，fail-closed。
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
-		return
-	}
-
-	var req createWalletRechargeRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		walletErrorResponse(c, http.StatusBadRequest, "充值请求参数有误，请刷新重试")
-		return
-	}
-
-	// 服务端金额档位门禁：拒绝越界金额（含普通用户构造 amountCents=100、或自定义金额）。
-	if !common.IsWischoicerRechargeAmountAllowed(req.AmountCents, userID) {
-		walletErrorResponse(c, http.StatusBadRequest, "充值金额不在可选档位内")
-		return
-	}
-
-	// 幂等键：缺省生成；浏览器重试复用同一值。
-	clientRequestID := req.ClientRequestID
-	if clientRequestID == "" {
-		clientRequestID = common.GetUUID()
-	} else if len(clientRequestID) > wischoicerClientRequestIDMaxLen {
-		walletErrorResponse(c, http.StatusBadRequest, "充值请求参数有误，请刷新重试")
-		return
-	}
-
-	order, err := getWischoicerBillingClient().CreateRechargeOrder(c.Request.Context(), service.BillingCreateOrderRequest{
-		NewApiUserID:    userID, // 仅来自 UserAuth
-		ClientRequestID: clientRequestID,
-		AmountCents:     req.AmountCents,
-	})
-	if err != nil {
-		walletRespondBillingError(c, err)
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data":    projectWalletRechargeView(order),
-	})
-}
-
-// GetWischoicerWalletRecharge — GET /api/wallet/recharges/:orderNo
-//
-// 查单。newApiUserID 仅来自 UserAuth；billing 侧按归属过滤，跨用户查单返回
-// ORDER_NOT_FOUND（防枚举）。响应只投影安全字段。
-func GetWischoicerWalletRecharge(c *gin.Context) {
-	if !requireLegacyOrderRoutes(c) {
-		return
-	}
-	userID := c.GetInt("id")
-	if userID <= 0 {
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
-		return
-	}
-	orderNo := c.Param("orderNo")
-	if orderNo == "" {
-		walletErrorResponse(c, http.StatusBadRequest, "订单参数有误")
-		return
-	}
-
-	order, err := getWischoicerBillingClient().GetRechargeOrder(c.Request.Context(), orderNo, userID)
-	if err != nil {
-		walletRespondBillingError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data":    projectWalletRechargeView(order),
-	})
-}
-
-// ListWischoicerWalletRecharges — GET /api/wallet/recharges?cursor=&limit=
-//
-// 订单历史/恢复。newApiUserID 仅来自 UserAuth；limit 钳制到 1–50。
-func ListWischoicerWalletRecharges(c *gin.Context) {
-	if !requireLegacyOrderRoutes(c) {
-		return
-	}
-	userID := c.GetInt("id")
-	if userID <= 0 {
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
-		return
-	}
-	cursor := c.Query("cursor")
-	limit := 20
-	if v := c.Query("limit"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil {
-			limit = parsed
-		}
-	}
-
-	result, err := getWischoicerBillingClient().ListRechargeOrders(c.Request.Context(), userID, cursor, limit)
-	if err != nil {
-		walletRespondBillingError(c, err)
-		return
-	}
-	items := make([]walletRechargeView, 0, len(result.Items))
-	for i := range result.Items {
-		items = append(items, projectWalletRechargeView(&result.Items[i]))
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": gin.H{
-			"items":      items,
-			"nextCursor": result.NextCursor,
-		},
-	})
-}
-
-// walletPromotionView 是只读活动配置的安全投影：活动名、折扣基点、起止时间
-// 与人民币口径。10000 基点 = 无活动；active=false 时前端不显示优惠区块。
-// 绝不暴露 quota、内部状态码、服务名或 token。
-type walletPromotionView struct {
-	Currency            string `json:"currency"`
-	CampaignName        string `json:"campaignName,omitempty"`
-	DiscountBasisPoints uint32 `json:"discountBasisPoints"`
-	StartAt             int64  `json:"startAt,omitempty"`
-	EndAt               int64  `json:"endAt,omitempty"`
-	Active              bool   `json:"active"`
-}
-
-// GetWischoicerWalletRechargePromotion — GET /api/wallet/recharges/promotion
-//
-// 只读活动配置透出。用户身份只来自 UserAuth 上下文（numeric id 由中间件保证）；
-// billing 不可达、Token A 失败或配置读取失败时 fail-closed：返回「价格暂不可用，
-// 请稍后再试」，绝不返回默认折扣或 0 折扣。
-func GetWischoicerWalletRechargePromotion(c *gin.Context) {
-	userID := c.GetInt("id")
-	if userID <= 0 {
-		walletErrorResponse(c, http.StatusUnauthorized, "请先登录")
-		return
-	}
-	promotion, err := getWischoicerBillingClient().GetRechargePromotion(c.Request.Context())
-	if err != nil {
-		// 统一的 billing 错误映射不透传内部 code；活动配置类故障统一升级为
-		// 「价格不可用」语义，前端据此禁用下单、绝不按错误价格收款。
-		common.SysError("wischoicer wallet promotion unavailable: user=" + strconv.Itoa(userID))
-		walletErrorResponse(c, http.StatusServiceUnavailable, "价格暂不可用，请稍后再试")
-		return
-	}
-	if promotion == nil {
-		walletErrorResponse(c, http.StatusServiceUnavailable, "价格暂不可用，请稍后再试")
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": walletPromotionView{
-			Currency:            "CNY",
-			CampaignName:        promotion.CampaignName,
-			DiscountBasisPoints: promotion.DiscountBasisPoints,
-			StartAt:             promotion.StartAt,
-			EndAt:               promotion.EndAt,
-			Active:              promotion.Active,
-		},
-	})
-}
-
 // ---------------------------------------------------------------------------
 // 机器调用方端点（Scoped PAT）：返回 quota，浏览器会话一律 403
 // ---------------------------------------------------------------------------
@@ -320,9 +100,8 @@ func walletMachineError(c *gin.Context, status int, code string, message string)
 
 // walletMachineBillingError 把 billing 只读查单的错误映射为带稳定 code 的响应。
 // 只读查单（#244 钱包只读历史链详情）只有两个终态业务结果可透出：入参非法
-// INVALID_ARGUMENT 与订单不属于本钱包 / 不存在 ORDER_NOT_FOUND；状态码与文案和
-// walletRespondBillingError 一致。空错误码（重定向、响应无法解码）、其余任何码
-// （含旧 Token A 查单才会出现的 ORDER_CONFLICT 等）以及传输与鉴权故障一律归为
+// INVALID_ARGUMENT 与订单不属于本钱包 / 不存在 ORDER_NOT_FOUND。空错误码（重定向、
+// 响应无法解码）、其余任何码以及传输与鉴权故障一律归为
 // UPSTREAM_UNAVAILABLE——未确认归属时不返回到账数据。可重试的传输状态优先于响应体里可能带着的业务码：
 // 调用方对 503 只会原样重试，不会被一个与 HTTP 状态对不上的业务码带进终态分支。
 // billing 的 message 不透传。
@@ -504,31 +283,6 @@ func GetWischoicerWalletSolvency(c *gin.Context) {
 // 错误映射：billing 内部错误码 → 用户安全文案 + 粗粒度 HTTP 状态
 // ---------------------------------------------------------------------------
 
-// walletRespondBillingError 把 billing 错误映射为面向用户的安全响应。
-// 绝不透传 billing code、message、quota、服务名或 token；只返回用户文案。
-func walletRespondBillingError(c *gin.Context, err error) {
-	var berr *service.BillingRechargeError
-	if errors.As(err, &berr) {
-		// UNAUTHORIZED / 传输错误属于服务侧异常：对用户表现为「暂不可用」，
-		// 不暴露鉴权细节；内部记 SysError 供 SRE 排查（绝不记 token）。
-		if berr.Code == service.BillingErrUnauthorized || berr.Retryable {
-			common.SysError("wischoicer wallet billing unavailable: code=" + berr.Code +
-				" http=" + strconv.Itoa(berr.HTTPStatus) + " user=" + strconv.Itoa(c.GetInt("id")))
-			walletErrorResponse(c, http.StatusServiceUnavailable, "充值服务暂不可用，请稍后再试")
-			return
-		}
-		httpStatus, msg := walletUserMessageForCode(berr.Code)
-		c.JSON(httpStatus, gin.H{
-			"success": false,
-			"message": msg,
-		})
-		return
-	}
-	// 非 *BillingRechargeError：未预期错误，不泄露细节。
-	common.SysError("wischoicer wallet unexpected error: " + err.Error())
-	walletErrorResponse(c, http.StatusInternalServerError, "充值失败，请稍后再试")
-}
-
 // walletUserMessageForCode 把稳定错误码映射为 (HTTP 状态, 用户文案)。
 func walletUserMessageForCode(code string) (int, string) {
 	switch code {
@@ -536,12 +290,6 @@ func walletUserMessageForCode(code string) (int, string) {
 		return http.StatusBadRequest, "充值金额或参数有误，请刷新重试"
 	case service.BillingErrOrderNotFound:
 		return http.StatusNotFound, "订单不存在"
-	case service.BillingErrOrderConflict:
-		return http.StatusConflict, "存在一笔相同金额的未支付订单，请刷新查看或使用原订单"
-	case service.BillingErrQuotaCapacityExceeded:
-		return http.StatusConflict, "已达账户额度上限，请消耗后再充值或联系客服"
-	case service.BillingErrCreditUserUnavailable:
-		return http.StatusForbidden, "账户当前不可用，请联系客服"
 	default:
 		return http.StatusInternalServerError, "充值失败，请稍后再试"
 	}
@@ -559,14 +307,13 @@ func walletErrorResponse(c *gin.Context, status int, message string) {
 // 统一收银台新链路 façade（#123）— POST /api/wallet/unified-recharges
 // ---------------------------------------------------------------------------
 //
-// 与旧链路（CreateWischoicerWalletRecharge，六档门禁）严格分离：
-//   - 挂载由服务端开关 common.WischoicerUnifiedRechargeEnabled 控制并叠加钱包
-//     façade 前提（Token A + 基址齐备），默认 false 路由不挂载，handler 内另有
-//     同构双闸纵深守卫 404；浏览器 body 没有任何能切换链路或绕过门禁的字段——
+// 统一收银台是唯一充值链路（C-RBR-003）：
+//   - 挂载随钱包 façade（common.WischoicerWalletRechargeEnabled：Token A + 基址
+//     齐备），handler 内另有同构纵深守卫 404；浏览器 body 没有任何能绕过门禁的字段——
 //     身份只来自 UserAuth context，SKU 来自服务端策略配置。
 //   - 金额边界按任意整数元 1..100000（common.IsUnifiedRechargeQuantityAllowed）
 //     服务端权威校验，quantity = amountCents/100 由服务端换算；Billing 侧再按
-//     SKU 版本 benefitSpec 做第二层校验。绝不经旧六档 IsWischoicerRechargeAmountAllowed。
+//     SKU 版本 benefitSpec 做第二层校验。
 //   - 身份只来自 UserAuth context，并经受信映射解析为统一账号自然人 ID 作为
 //     owner.id 与 operatorUserId（契约 §3；无绑定 fail-closed 409
 //     WALLET_MAPPING_NOT_FOUND，绝不回退本地钱包 ID）；SKU 来自服务端策略配置。
@@ -646,8 +393,8 @@ const (
 // 只含安全字段。
 func CreateWischoicerWalletUnifiedRecharge(c *gin.Context) {
 	// 纵深防御：与路由挂载双闸同构的第二道闸——钱包 façade 未就绪（Token A/基址
-	// 缺失）或新链路开关关闭时，即便被误挂载也拒绝。
-	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerUnifiedRechargeEnabled {
+	// 缺失）时，即便被误挂载也拒绝。
+	if !common.WischoicerWalletRechargeEnabled {
 		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "充值入口暂不可用")
 		return
 	}
@@ -670,10 +417,10 @@ func CreateWischoicerWalletUnifiedRecharge(c *gin.Context) {
 		return
 	}
 
-	// 服务端策略 SKU：开关开启但未配置时 fail-closed，绝不猜测 SKU 建单。
+	// 服务端策略 SKU：未配置时 fail-closed，绝不猜测 SKU 建单。
 	skuID := common.WischoicerUnifiedRechargeSkuID
 	if skuID == "" {
-		common.SysError("wischoicer unified recharge enabled but sku id unconfigured: user=" + strconv.Itoa(userID))
+		common.SysError("wischoicer unified recharge sku id unconfigured: user=" + strconv.Itoa(userID))
 		walletUnifiedError(c, http.StatusServiceUnavailable, walletUnifiedCodeServiceUnavailable, "充值服务暂不可用，请稍后再试")
 		return
 	}
@@ -775,8 +522,8 @@ type walletUnifiedBillingErrorMapping struct {
 
 // walletUnifiedBillingErrorTable 是新链路专用映射表（#123 复审 I1 / A-3）：键是
 // billing PR #26 internal/api/handler/internal_payorders.go mapPayOrderError 的
-// 真实线码全集（commit a7998280）；对客码来自上方 WAC 封闭集合。绝不复用 legacy
-// walletUserMessageForCode / billingCodeForStatus（其 404→ORDER_NOT_FOUND 会误报
+// 真实线码全集（commit a7998280）；对客码来自上方 WAC 封闭集合。绝不复用
+// walletUserMessageForCode（其 404→ORDER_NOT_FOUND 会误报
 // 「订单不存在」）。未列出的码一律 fail-closed 503 SERVICE_UNAVAILABLE。
 var walletUnifiedBillingErrorTable = map[string]walletUnifiedBillingErrorMapping{
 	service.BillingErrInvalidArgument:          {http.StatusBadRequest, walletUnifiedCodeInvalidArgument, "充值金额或参数有误，请刷新重试"},
@@ -796,10 +543,10 @@ var walletUnifiedBillingErrorTable = map[string]walletUnifiedBillingErrorMapping
 }
 
 // walletUnifiedRespondBillingError 把 billing 新链路错误映射为 WAC 平铺安全错误体。
-//   - 请求上下文取消/超时：503 SERVICE_UNAVAILABLE（与 legacy 一致），不记
+//   - 请求上下文取消/超时：503 SERVICE_UNAVAILABLE（与钱包只读链一致），不记
 //     unexpected error（#123 复审 B-2）。
 //   - 传输/5xx 重试耗尽、下游鉴权失败（401）、无 JSON 错误体（含 404 路由未挂载
-//     的纯文本，Code 为空）：503 SERVICE_UNAVAILABLE + SysError；绝不按 legacy 码表
+//     的纯文本，Code 为空）：503 SERVICE_UNAVAILABLE + SysError；绝不按 HTTP 状态
 //     推断业务码（#123 复审 I1：create 404 不得报 ORDER_NOT_FOUND）。
 //   - 表中已映射的 wire 码：按表输出；业务 4xx 分支记结构化 Warn（code/http/user，
 //     不记 message 原文、不记 token）；503 结果分支记 SysError。
@@ -949,8 +696,8 @@ func projectWalletUnifiedOrderDetailView(d *service.BillingUnifiedOrderDetail) w
 // 新链路订单轮询/恢复。归属先经 fetchUnifiedOrderForUser 校验；响应只投影
 // 冻结安全字段。
 func GetWischoicerWalletUnifiedRecharge(c *gin.Context) {
-	// 纵深防御：与路由挂载双闸同构（同 CreateWischoicerWalletUnifiedRecharge）。
-	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerUnifiedRechargeEnabled {
+	// 纵深防御：与路由挂载条件一致（同 CreateWischoicerWalletUnifiedRecharge）。
+	if !common.WischoicerWalletRechargeEnabled {
 		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "充值入口暂不可用")
 		return
 	}
@@ -996,7 +743,7 @@ type walletUnifiedPaymentAttemptView struct {
 // 首取码与换码同一入口（§E.4）。归属先校验（防跨用户刷码）；每次调用都可能
 // 推进真实换码，client 由 service 层保证不自动重试，重试由浏览器显式发起。
 func CreateWischoicerUnifiedPaymentAttempt(c *gin.Context) {
-	if !common.WischoicerWalletRechargeEnabled || !common.WischoicerUnifiedRechargeEnabled {
+	if !common.WischoicerWalletRechargeEnabled {
 		walletUnifiedError(c, http.StatusNotFound, walletUnifiedCodeNotFound, "充值入口暂不可用")
 		return
 	}

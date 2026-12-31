@@ -20,11 +20,6 @@ For commercial licensing, please contact support@quantumnous.com
 // Wallet Type Definitions
 // ============================================================================
 
-import type {
-  WischoicerRechargePromotion,
-  WischoicerWalletRechargeView,
-} from './lib/wischoicer-recharge'
-
 /**
  * Generic API response
  */
@@ -299,8 +294,7 @@ export interface CompleteOrderRequest {
 // Wischoicer WeChat Native wallet recharge (WIS-545 S5)
 //
 // Browser-facing types for the new-api wallet UserAuth façade
-// (`POST /api/wallet/recharges` — explicit compat mode only, #244 — plus the
-// unified-checkout routes). Only browser-safe fields are modelled here —
+// (`/api/wallet/unified-recharges*` plus read-only history/capabilities). Only browser-safe fields are modelled here —
 // quota / token / internal error codes / service names are never part of
 // these types and are additionally stripped by `toSafeRechargeView` in
 // `lib/wischoicer-recharge`.
@@ -309,17 +303,9 @@ export interface CompleteOrderRequest {
 /**
  * Create / idempotent re-fetch order request. `clientRequestId` is the
  * wallet-side idempotency key (omitted only when the browser lets the façade
- * generate one); `amountCents` must be a server tier (¥50/100/200/500).
+ * generate one); `amountCents` is any whole yuan within 1..100000 yuan.
  */
 export interface WischoicerCreateRechargeRequest {
   clientRequestId?: string
   amountCents: number
 }
-
-/** Single recharge order response (create / get). */
-export type WischoicerRechargeResponse =
-  ApiResponse<WischoicerWalletRechargeView>
-
-/** Read-only promotion config response (GET /api/wallet/recharges/promotion). */
-export type WischoicerRechargePromotionResponse =
-  ApiResponse<WischoicerRechargePromotion>

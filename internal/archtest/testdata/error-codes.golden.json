@@ -54,7 +54,7 @@
   "UNAVAILABLE",
   "request_body_too_large"
  ],
- "routeCount": 70,
+ "routeCount": 66,
  "byEndpoint": {
   "DELETE /api/user/token": [
    "ACCOUNT_ALREADY_BOUND",

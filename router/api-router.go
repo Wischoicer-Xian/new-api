@@ -149,53 +149,28 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/verify/methods", middleware.UserAuth(), middleware.DisableCache(), controller.GetVerificationMethods)
 		apiRouter.POST("/verify", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("security-verification"), middleware.DisableCache(), controller.UniversalVerify)
 
-		// Wischoicer 钱包 UserAuth façade（WIS-545 S2）：浏览器 ↔ new-api 钱包。
+		// Wischoicer 钱包 UserAuth façade（WIS-545 S2 / C-RBR-003）：浏览器 ↔ new-api 钱包。
 		// 仅在 Token A + billing 基址配置齐全时挂载（fail-closed）；UserAuth 保护，
-		// numeric user ID 只从登录上下文派生；金额档位服务端门禁。浏览器永远拿不到
-		// billing 地址/token/内部错误码（详见 controller/wischoicer_wallet.go）。
+		// numeric user ID 只从登录上下文派生。统一收银台 /unified-recharges* 随钱包
+		// façade 常驻，无放行开关；旧 /recharges 建单/查单与 /recharges/promotion 已退场。
 		// config / solvency / credit 会返回 quota，只面向持访问令牌的机器调用方
 		// （controller 内校验），Scoped PAT 经 middleware/access_token_routes.go 放行。
-		//
-		// #244 旧订单入口撤下：旧建单 / 旧列表 / 旧详情三条路由只在
-		// WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED 显式为 "true" 的兼容模式注册，默认撤下
-		// （路由不存在即 404，鉴权或业务拒绝都不算撤路由）。活动、solvency、config、
-		// credit 与下面三条只读端点不随该开关闭合。钱包 W×U×K 的生效姿态见
-		// common.ResolveWischoicerRechargePosture。
 		if common.WischoicerWalletRechargeEnabled {
 			walletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
 			{
 				walletRoute.GET("/recharges/config", middleware.DisableCache(), controller.GetWischoicerWalletRechargeConfig)
-				// 只读活动配置透出（浏览器会话可用；fail-closed 见 controller）。
-				walletRoute.GET("/recharges/promotion", middleware.DisableCache(), controller.GetWischoicerWalletRechargePromotion)
 				walletRoute.GET("/recharges/solvency", middleware.DisableCache(), controller.GetWischoicerWalletSolvency)
-				if common.WischoicerLegacyOrderRoutesEnabled {
-					walletRoute.POST("/recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletRecharge)
-					walletRoute.GET("/recharges", controller.ListWischoicerWalletRecharges)
-					walletRoute.GET("/recharges/:orderNo", controller.GetWischoicerWalletRecharge)
-				}
 				walletRoute.GET("/recharges/:orderNo/credit", middleware.DisableCache(), controller.GetWischoicerWalletRechargeCredit)
-				// #244 只读能力与充值历史：取代旧列表探活与旧详情查单，钱包 ID 只来自登录态。
 				walletRoute.GET("/recharge-capabilities", middleware.DisableCache(), controller.GetWischoicerWalletRechargeCapabilities)
 				walletRoute.GET("/recharge-history", middleware.DisableCache(), controller.ListWischoicerWalletRechargeHistory)
 				walletRoute.GET("/recharge-history/:orderNo", middleware.DisableCache(), controller.GetWischoicerWalletRechargeHistory)
-			}
-		}
 
-		// Wischoicer 统一收银台新链路充值入口（#123）：仅在钱包 façade 已挂载
-		// （Token A + 基址齐备）且新链路开关显式开启时挂载（开关关闭时本块整体
-		// 不存在）。金额边界按任意整数元 1..100000 由
-		// 服务端权威校验（见 controller/wischoicer_wallet.go），浏览器 body 无任何
-		// 切换链路或绕过门禁的字段。#125 补齐查单轮询与首取码/换码代理：新链路
-		// 建单响应不含 codeUrl，二维码经 payment-attempts 唯一入口获取，归属由
-		// façade 先校验（billing 内部链只锚 Token product）。
-		if common.WischoicerWalletRechargeEnabled && common.WischoicerUnifiedRechargeEnabled {
-			unifiedWalletRoute := apiRouter.Group("/wallet", middleware.UserAuth())
-			unifiedWalletRoute.POST("/unified-recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletUnifiedRecharge)
-			unifiedWalletRoute.GET("/unified-recharges/:orderNo", controller.GetWischoicerWalletUnifiedRecharge)
-			// #125 R1（m1）：取码是资金敏感动作且一次充值会多次调用（首码 + 显式
-			// 重试），与登录共用的按 IP CriticalRateLimit 桶会被同一出口 IP 的取码
-			// 重试挤占；改为按用户 ID 的独立 scope 桶（UserAuth 之后的按用户限流）。
-			unifiedWalletRoute.POST("/unified-recharges/:orderNo/payment-attempts", middleware.UserCriticalRateLimit("unified-recharge"), controller.CreateWischoicerUnifiedPaymentAttempt)
+				walletRoute.POST("/unified-recharges", middleware.CriticalRateLimit(), controller.CreateWischoicerWalletUnifiedRecharge)
+				walletRoute.GET("/unified-recharges/:orderNo", controller.GetWischoicerWalletUnifiedRecharge)
+				// 取码是资金敏感动作且一次充值会多次调用（首码 + 显式重试），与登录
+				// 共用的按 IP CriticalRateLimit 桶会被同一出口 IP 的取码重试挤占；改按用户 ID 独立桶。
+				walletRoute.POST("/unified-recharges/:orderNo/payment-attempts", middleware.UserCriticalRateLimit("unified-recharge"), controller.CreateWischoicerUnifiedPaymentAttempt)
+			}
 		}
 
 		userRoute := apiRouter.Group("/user")

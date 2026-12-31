@@ -21,7 +21,13 @@ For commercial licensing, please contact support@quantumnous.com
 // only (`vi.spyOn(api, 'post'/'get')`), covering: quick-pick fills without
 // ordering, whole-yuan ordering, disabled states, the unified get-code entry,
 // precise protocol messaging, and the #244 capabilities-driven posture.
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { AxiosError } from 'axios'
 import i18next, { createInstance } from 'i18next'
 import { initReactI18next } from 'react-i18next'
@@ -95,14 +101,6 @@ function mockReads() {
         throw httpError(capabilitiesStatus, capabilitiesResponse)
       }
       return { status: 200, data: capabilitiesResponse } as never
-    }
-    if (url === '/api/wallet/recharges/promotion') {
-      return {
-        data: {
-          success: true,
-          data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
-        },
-      } as never
     }
     if (url.startsWith('/api/wallet/unified-recharges/')) {
       // Unified detail polling: answered by the per-test post spy's scenario.
@@ -181,7 +179,8 @@ it('a quick-pick tier only fills the input and places no order', async () => {
 it('entering a whole yuan amount orders exactly that amount', async () => {
   mockReads()
   const expire = expireSoon()
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       return {
@@ -209,7 +208,8 @@ it('entering a whole yuan amount orders exactly that amount', async () => {
       }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
 
   await renderCard()
   await submitYuan('230')
@@ -254,7 +254,8 @@ it('disables the submit button for empty, fractional and out-of-range input', as
 it('a codeless unified order offers the get-code entry and renders its protocol outcome with the backoff', async () => {
   mockReads()
   const expire = expireSoon()
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       return {
@@ -269,7 +270,9 @@ it('a codeless unified order offers the get-code entry and renders its protocol 
       }
     }
     if (url === '/api/wallet/unified-recharges/USW/payment-attempts') {
-      if (calls.filter((c) => c.url.endsWith('/payment-attempts')).length === 1) {
+        if (
+          calls.filter((c) => c.url.endsWith('/payment-attempts')).length === 1
+        ) {
         // First fetch: the previous attempt is still closing.
         return {
           status: 409,
@@ -280,7 +283,8 @@ it('a codeless unified order offers the get-code entry and renders its protocol 
       return { status: 409, data: { code: 'ORDER_EXPIRED' } }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
 
   unifiedPollBody = () => ({
     orderNo: 'USW',
@@ -303,15 +307,17 @@ it('a codeless unified order offers the get-code entry and renders its protocol 
   // inside the dialog.
   await waitFor(
     () => {
-      expect(within(dialog).getByRole('button', { name: '获取二维码' })).toBeEnabled()
+      expect(
+        within(dialog).getByRole('button', { name: '获取二维码' })
+      ).toBeEnabled()
     },
     { timeout: 4000 }
   )
   fireEvent.click(within(dialog).getByRole('button', { name: '获取二维码' }))
   await within(dialog).findByText('订单已过期，请重新下单')
-  expect(
-    calls.filter((c) => c.url.endsWith('/payment-attempts')).length
-  ).toBe(2)
+  expect(calls.filter((c) => c.url.endsWith('/payment-attempts')).length).toBe(
+    2
+  )
 })
 
 // #125 R2 (B2): a SECOND switching answer re-arms the backoff — the countdown
@@ -323,7 +329,8 @@ it('re-arms the backoff countdown on every new switching answer (retryAfter 5)',
     { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 2 },
     { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 5 },
   ]
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       return {
@@ -338,10 +345,17 @@ it('re-arms the backoff countdown on every new switching answer (retryAfter 5)',
       }
     }
     if (url === '/api/wallet/unified-recharges/UB2/payment-attempts') {
-      return { status: 409, data: attemptAnswers.shift() ?? { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 5 } }
+        return {
+          status: 409,
+          data: attemptAnswers.shift() ?? {
+            code: 'ATTEMPT_SWITCH_IN_PROGRESS',
+            retryAfter: 5,
+          },
+        }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
   unifiedPollBody = () => ({
     orderNo: 'UB2',
     amountCents: 20000,
@@ -359,7 +373,9 @@ it('re-arms the backoff countdown on every new switching answer (retryAfter 5)',
   // First backoff runs out → the button re-enables…
   await waitFor(
     () => {
-      expect(within(dialog).getByRole('button', { name: '获取二维码' })).toBeEnabled()
+      expect(
+        within(dialog).getByRole('button', { name: '获取二维码' })
+      ).toBeEnabled()
     },
     { timeout: 4000 }
   )
@@ -369,9 +385,9 @@ it('re-arms the backoff countdown on every new switching answer (retryAfter 5)',
   const getButton = within(dialog).getByRole('button', { name: '获取二维码' })
   expect(getButton).toBeDisabled()
   expect(within(dialog).getByText('5 秒后可重试')).toBeVisible()
-  expect(
-    calls.filter((c) => c.url.endsWith('/payment-attempts')).length
-  ).toBe(2)
+  expect(calls.filter((c) => c.url.endsWith('/payment-attempts')).length).toBe(
+    2
+  )
 }, 20000)
 
 // #125 R2 (B3): a failure first, a switching answer after — the backoff must
@@ -384,7 +400,8 @@ it('arms the backoff when switching arrives after a failure', async () => {
     { code: 'SERVICE_UNAVAILABLE', message: '充值服务暂不可用，请稍后再试' },
     { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 2 },
   ]
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       return {
@@ -399,12 +416,19 @@ it('arms the backoff when switching arrives after a failure', async () => {
       }
     }
     if (url === '/api/wallet/unified-recharges/UB3/payment-attempts') {
-      const next = attemptAnswers.shift() ?? { code: 'ATTEMPT_SWITCH_IN_PROGRESS', retryAfter: 2 }
+        const next = attemptAnswers.shift() ?? {
+          code: 'ATTEMPT_SWITCH_IN_PROGRESS',
+          retryAfter: 2,
+        }
       // Wire shape: switching rides 409; the generic failure rides 503.
-      return { status: next.code === 'ATTEMPT_SWITCH_IN_PROGRESS' ? 409 : 503, data: next }
+        return {
+          status: next.code === 'ATTEMPT_SWITCH_IN_PROGRESS' ? 409 : 503,
+          data: next,
+        }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
   unifiedPollBody = () => ({
     orderNo: 'UB3',
     amountCents: 20000,
@@ -451,42 +475,59 @@ it('does not order scientific-notation or trailing-zero inputs', async () => {
 
 // #125 R2 (II-3): a legacy in-flight order without a code gets NO get-code
 // entry and no unified request.
-it('legacy codeless in-flight order shows no get-code entry and fires no unified call', async () => {
+it('legacyAvailable:true with unifiedAvailable:true still uses unified checkout and never legacy POST (C-RBR-003)', async () => {
   mockReads()
   const expire = expireSoon()
-  // #244: explicit legacy compat mode from the capabilities endpoint.
   capabilitiesResponse = {
     success: true,
-    data: { unifiedAvailable: false, legacyAvailable: true },
+    data: { unifiedAvailable: true, legacyAvailable: true },
   }
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  const getSpy = vi.mocked(api.get)
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
-    if (url === '/api/wallet/recharges') {
+      if (url === '/api/wallet/unified-recharges') {
       return {
-        status: 200,
-        data: {
-          success: true,
+          status: 201,
           data: {
-            orderNo: 'LEG-NC',
+            orderNo: 'U-NO-LEGACY',
             amountCents: 10000,
             currency: 'CNY',
-            status: 'PENDING_PAYMENT',
-            // billing falls back to expireTime without a live attempt → no code
+            status: 'PENDING_PAY',
+            payAmountCents: 10000,
             expireTime: expire,
           },
+        }
+      }
+      if (
+        url === '/api/wallet/unified-recharges/U-NO-LEGACY/payment-attempts'
+      ) {
+        return {
+          status: 201,
+          data: {
+            orderNo: 'U-NO-LEGACY',
+            attemptSeq: 1,
+            codeUrl: 'weixin://wxpay/bizpayurl?pr=nolg',
+            expireTime: expire,
         },
       }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
 
   await renderCard()
-  fireEvent.click(screen.getByRole('button', { name: '¥100' }))
-  const dialog = await screen.findByRole('dialog')
-  // Pending + codeless on the legacy chain: status hint only, no fetch entry.
-  await within(dialog).findByText('待支付')
-  expect(within(dialog).queryByRole('button', { name: '获取二维码' })).toBeNull()
-  expect(calls.every((c) => !c.url.includes('/unified-recharges/'))).toBe(true)
+  // Unified posture UI: custom whole-yuan input present; no promotion or legacy read.
+  expect(screen.getByLabelText('自定义金额（¥1 - ¥100000）')).toBeVisible()
+  expect(
+    getSpy.mock.calls.some((c) => String(c[0]).includes('/recharges/promotion'))
+  ).toBe(false)
+  await submitYuan('100')
+  await screen.findByText('二维码将在倒计时结束后失效')
+  expect(calls.map((c) => c.url)).toEqual([
+    '/api/wallet/unified-recharges',
+    '/api/wallet/unified-recharges/U-NO-LEGACY/payment-attempts',
+  ])
 })
 
 // #125 R2 (II-5): a refund-in-flight order (phase unknown) whose countdown
@@ -494,7 +535,8 @@ it('legacy codeless in-flight order shows no get-code entry and fires no unified
 it('refund-in-flight orders never render the QR-expired copy', async () => {
   mockReads()
   const expire = expireSoon()
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       return {
@@ -509,7 +551,8 @@ it('refund-in-flight orders never render the QR-expired copy', async () => {
       }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
   unifiedPollBody = () => ({
     orderNo: 'UREF',
     amountCents: 20000,
@@ -524,7 +567,9 @@ it('refund-in-flight orders never render the QR-expired copy', async () => {
   // Unknown phase → neutral processing copy even though the countdown elapsed.
   await within(dialog).findByText('正在更新订单状态，请稍候')
   expect(within(dialog).queryByText('二维码已过期')).toBeNull()
-  expect(within(dialog).queryByText('支付窗口已关闭，请重新发起充值')).toBeNull()
+  expect(
+    within(dialog).queryByText('支付窗口已关闭，请重新发起充值')
+  ).toBeNull()
 })
 
 // #125 R2: the remaining protocol outcomes render inside the dialog (not just
@@ -537,7 +582,8 @@ it('renders notPayable, notFound and generic error inside the dialog', async () 
     { code: 'PAY_ORDER_NOT_PAYABLE' },
     { code: 'NOT_FOUND' },
   ]
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       return {
@@ -562,7 +608,8 @@ it('renders notPayable, notFound and generic error inside the dialog', async () 
       return { status, data: next }
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
   unifiedPollBody = () => ({
     orderNo: 'UROT',
     amountCents: 20000,
@@ -580,67 +627,43 @@ it('renders notPayable, notFound and generic error inside the dialog', async () 
   await within(dialog).findByText('订单当前不可支付，请联系客服')
   fireEvent.click(within(dialog).getByRole('button', { name: '获取二维码' }))
   await within(dialog).findByText('订单不存在')
-  expect(
-    calls.filter((c) => c.url.endsWith('/payment-attempts')).length
-  ).toBe(3)
+  expect(calls.filter((c) => c.url.endsWith('/payment-attempts')).length).toBe(
+    3
+  )
 }, 20000)
 
 // ---------------------------------------------------------------------------
 // #244: capabilities-driven posture (I-1)
 // ---------------------------------------------------------------------------
 
-it('renders the legacy posture in explicit compat mode: six direct-order tiers, no custom input', async () => {
+it('renders no legacy posture when only legacyAvailable is true: no order controls, no legacy POST (C-RBR-003)', async () => {
   mockReads()
-  const expire = expireSoon()
   capabilitiesResponse = {
     success: true,
     data: { unifiedAvailable: false, legacyAvailable: true },
   }
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
-    calls.push({ url, body })
-    if (url === '/api/wallet/recharges') {
-      return {
-        status: 200,
-        data: {
-          success: true,
-          data: {
-            orderNo: 'LEG-Q',
-            amountCents: 5000,
-            currency: 'CNY',
-            status: 'PENDING_PAYMENT',
-            codeUrl: 'weixin://wxpay/bizpayurl?pr=legq',
-            expireTime: expire,
-          },
-        },
-      }
-    }
-    throw new Error(`unexpected POST ${url}`)
-  })
-
+  const post = vi.spyOn(api, 'post')
   await renderCard()
-  // Honest legacy copy; no unified whole-yuan invitation or custom input.
-  expect(screen.getByText('单笔充值最低 ¥10，最高 ¥500')).toBeVisible()
-  expect(
-    screen.queryByLabelText('自定义金额（¥1 - ¥100000）')
-  ).toBeNull()
-  expect(screen.queryByText('单笔充值支持 ¥1 至 ¥100000 的任意整数元')).toBeNull()
-
-  // One click orders directly on the legacy chain — and NEVER via the unified
-  // façade.
-  fireEvent.click(screen.getByRole('button', { name: '¥50' }))
-  await screen.findByText('二维码将在倒计时结束后失效')
-  expect(calls.map((c) => c.url)).toEqual(['/api/wallet/recharges'])
+  // 钱包已挂载但统一收银台不可建单：只给只读提示与历史入口，绝不给旧六档直下单。
+  expect(screen.queryByLabelText('自定义金额（¥1 - ¥100000）')).toBeNull()
+  for (const name of ['¥10', '¥20', '¥50', '¥100', '¥200', '¥500']) {
+    expect(screen.queryByRole('button', { name })).toBeNull()
+  }
+  expect(screen.getByRole('button', { name: '充值记录' })).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
 })
 
 it('never falls back to legacy when the unified façade answers 404', async () => {
   mockReads()
-  vi.spyOn(api, 'post').mockImplementation(async (url: string, body: unknown) => {
+  vi.spyOn(api, 'post').mockImplementation(
+    async (url: string, body: unknown) => {
     calls.push({ url, body })
     if (url === '/api/wallet/unified-recharges') {
       throw httpError(404, { code: 'NOT_FOUND', message: '充值入口暂不可用' })
     }
     throw new Error(`unexpected POST ${url}`)
-  })
+    }
+  )
 
   await renderCard()
   // The unified posture stays rendered (capabilities said unified available).
@@ -663,14 +686,6 @@ it('shows a safe notice and no ordering UI when both chains are off, but keeps h
   vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
     if (url === '/api/wallet/recharge-capabilities') {
       return { status: 200, data: capabilitiesResponse } as never
-    }
-    if (url === '/api/wallet/recharges/promotion') {
-      return {
-        data: {
-          success: true,
-          data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
-        },
-      } as never
     }
     if (url.startsWith('/api/wallet/recharge-history?')) {
       return {
@@ -746,14 +761,6 @@ it('read-only stop-order keeps a stock in-flight order visible with its code, an
         },
       } as never
     }
-    if (url === '/api/wallet/recharges/promotion') {
-      return {
-        data: {
-          success: true,
-          data: { currency: 'CNY', discountBasisPoints: 10000, active: false },
-        },
-      } as never
-    }
     throw new Error(`unexpected GET ${url}`)
   })
   const post = vi.spyOn(api, 'post')
@@ -812,46 +819,22 @@ it('read-only stop-order shows a key-only legacy intent as pending verification 
   })
 })
 
-it('a lost LEGACY response locks ordering: no retry POST, the request key is shown for verification (#244)', async () => {
+it('a lost UNIFIED create response never falls back to a legacy POST (C-RBR-003)', async () => {
   mockReads()
-  capabilitiesResponse = {
-    success: true,
-    data: { unifiedAvailable: false, legacyAvailable: true },
-  }
   vi.spyOn(api, 'post').mockImplementation(
     async (url: string, body: unknown) => {
       calls.push({ url, body })
-      // The request may well have been persisted — no response came back.
       throw new AxiosError('Network Error', 'ERR_NETWORK')
     }
   )
 
   await renderCard()
-  fireEvent.click(screen.getByRole('button', { name: '¥50' }))
-  expect(
-    (
-      await screen.findAllByText(
-        '您有一笔充值正在核实中，请查看充值记录或联系客服。'
-      )
-    ).length
-  ).toBeGreaterThan(0)
-  expect(calls.length).toBe(1)
-  const key = (calls[0].body as { clientRequestId: string }).clientRequestId
-  expect(screen.getByText(key)).toBeVisible()
-
-  // Every tier is disabled: an ordinary retry must not place a second order,
-  // and the original key + channel stay persisted verbatim.
-  for (const name of ['¥10', '¥20', '¥50', '¥100', '¥200', '¥500']) {
-    expect(screen.getByRole('button', { name })).toBeDisabled()
-  }
-  fireEvent.click(screen.getByRole('button', { name: '¥50' }))
-  expect(calls.length).toBe(1)
-  expect(calls[0].url).toBe('/api/wallet/recharges')
-  expect(JSON.parse(localStorage.getItem(SLOT_KEY) ?? 'null')).toEqual({
-    clientRequestId: key,
-    amountCents: 5000,
-    uid: USER_UID,
-  })
+  fireEvent.click(screen.getByRole('button', { name: '¥50' })) // 快捷档位只填金额
+  expect(calls.length).toBe(0)
+  await submitYuan('50')
+  await waitFor(() => expect(calls.length).toBeGreaterThan(0))
+  expect(calls[0].url).toBe('/api/wallet/unified-recharges')
+  expect(calls.every((c) => c.url !== '/api/wallet/recharges')).toBe(true)
 })
 
 it('a lost UNIFIED response only allows the identical retry: the amount is pre-filled and other amounts cannot be submitted (#244)', async () => {
@@ -962,7 +945,7 @@ it('a key-only intent of the previous build that names no user is held for verif
   expect(localStorage.getItem(SLOT_KEY)).toBeNull()
 })
 
-it('compat mode (unified off): a held key-only UNIFIED intent offers no retry — the identical re-POST has nowhere to go (#244 R3)', async () => {
+it('unified unavailable: a held key-only UNIFIED intent offers no retry and never falls back (#244 R3)', async () => {
   mockReads()
   const post = vi.spyOn(api, 'post')
   capabilitiesResponse = {
@@ -983,12 +966,10 @@ it('compat mode (unified off): a held key-only UNIFIED intent offers no retry �
   await screen.findByText('您有一笔充值正在核实中，请查看充值记录或联系客服。')
   expect(screen.getByText('rc-held-unified')).toBeVisible()
   // The hook refuses the identical unified re-POST while the unified chain is
-  // off, and never re-routes the intent to the legacy chain: the card must
-  // not offer a retry that can only fail. In compat mode the six tiers ARE
-  // the ordering controls (there is no custom amount input).
+  // unavailable, and never re-routes to a legacy chain: no ordering controls.
   expect(screen.queryByLabelText('自定义金额（¥1 - ¥100000）')).toBeNull()
   for (const name of ['¥10', '¥20', '¥50', '¥100', '¥200', '¥500']) {
-    expect(screen.getByRole('button', { name })).toBeDisabled()
+    expect(screen.queryByRole('button', { name })).toBeNull()
   }
   expect(post).not.toHaveBeenCalled()
   expect(JSON.parse(localStorage.getItem(SLOT_KEY) ?? 'null')).toEqual({

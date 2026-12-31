@@ -69,8 +69,8 @@ var (
 	WischoicerSubscriptionGrantEnabled = false
 
 	// NewApiToBillingServiceToken 持有解析后的 Token A current（new-api → billing：
-	// /internal/new-api/v1/recharge-orders* 内部订单接口）。方向语义明确：仅 new-api
-	// 持有并发送，billing 仅用于验证 internal order 路由。为空时钱包 façade 不挂载（fail-closed）。
+	// 内部服务链 /internal/billing/* 的 productId="token" 凭据）。方向语义明确：仅
+	// new-api 持有并发送，billing 仅用于验证该内部服务链。为空时钱包 façade 不挂载（fail-closed）。
 	NewApiToBillingServiceToken = ""
 
 	// NewApiToBillingServiceTokenNext 是 Token A 的 next 槽（WIS-547 R3 锁定的 current/next
@@ -109,28 +109,10 @@ var (
 	// WischoicerCacheRetryInterval 是缓存删除后台扫描任务的执行间隔（秒）。
 	WischoicerCacheRetryInterval = 60
 
-	// WischoicerUnifiedRechargeEnabled 是「统一收银台新链路」放行开关（#123/#125）：
-	// 开启后钱包 façade 挂载建单/查单/取码三端点（POST /api/wallet/unified-recharges、
-	// GET /api/wallet/unified-recharges/:orderNo、POST /api/wallet/unified-recharges/:orderNo/payment-attempts），
-	// 金额边界按任意整数元 1..100000（IsUnifiedRechargeQuantityAllowed）服务端权威
-	// 校验，不经旧六档门禁。默认 false。开关只由服务端环境变量控制，浏览器请求体里的
-	// 任何标志都不能切换链路。#244 起 U=1 时始终优先统一：浏览器经
-	// GET /api/wallet/recharge-capabilities 读取能力，任何失败都不回落旧链；旧入口
-	// 只在 K=1 的显式兼容模式下可达。
-	WischoicerUnifiedRechargeEnabled = false
-
 	// WischoicerUnifiedRechargeSkuID 是新链路建单使用的 QUOTA_TOPUP SKU ID（billing
 	// SKU 字典中的productId="token" 商品）。它是服务端策略配置，绝不由浏览器指定；
-	// 开关开启但此项为空时新链路 handler fail-closed（503），绝不猜测 SKU。
+	// 此项为空时新链路 handler fail-closed（503），绝不猜测 SKU。
 	WischoicerUnifiedRechargeSkuID = ""
-
-	// WischoicerLegacyOrderRoutesEnabled 是旧订单入口开关 K（#244）：控制旧建单、
-	// 旧列表、旧详情三条路由（POST /api/wallet/recharges、GET /api/wallet/recharges、
-	// GET /api/wallet/recharges/:orderNo）。默认关——三条路由不注册（404），钱包历史
-	// 改走只读的 /api/wallet/recharge-history*。仅原始字符串 "true" 进入兼容模式
-	// （ParseWischoicerLegacyOrderRoutesEnabled）；拼错永远开不了。活动、solvency、
-	// config、credit 与只读历史不随 K 关闭。
-	WischoicerLegacyOrderRoutesEnabled = false
 
 	// WischoicerBillingWalletReadToken 是钱包只读历史链的发送槽（#244）：new-api →
 	// billing GET /internal/billing/wallet-orders[/{orderNo}]，只发单个
@@ -171,12 +153,9 @@ const (
 	EnvWischoicerMaxUserQuota           = "WISCHOICER_MAX_USER_QUOTA"
 	EnvWischoicerCacheSecondDeleteDelay = "WISCHOICER_CACHE_SECOND_DELETE_DELAY"
 	EnvWischoicerCacheRetryInterval     = "WISCHOICER_CACHE_RETRY_INTERVAL"
-	// #123 统一收银台新链路：放行开关 + 服务端策略 SKU。
-	EnvWischoicerUnifiedRechargeEnabled = "WISCHOICER_UNIFIED_RECHARGE_ENABLED"
 	EnvWischoicerUnifiedRechargeSkuID   = "WISCHOICER_UNIFIED_RECHARGE_SKU_ID"
-	// #244 旧订单入口开关 K + 钱包只读历史链发送槽。
-	EnvWischoicerLegacyOrderRoutesEnabled = "WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED"
-	EnvWischoicerBillingWalletReadToken   = "WISCHOICER_BILLING_WALLET_READ_TOKEN"
+	// #244 钱包只读历史链发送槽。
+	EnvWischoicerBillingWalletReadToken = "WISCHOICER_BILLING_WALLET_READ_TOKEN"
 )
 
 // WischoicerRechargeAllowedAmountCents 是钱包对普通用户开放的固定人民币档位（分）：
@@ -306,35 +285,15 @@ func initWischoicerRechargeConfig() error {
 		WischoicerCacheRetryInterval = 60
 	}
 
-	// #123 新链路开关：未配置恒为 false（legacy 行为不变）；非法布尔值 fail-fast，
-	// 绝不静默回退 false（配置错误必须在启动时暴露）。开关与 SKU 统一 TrimSpace。
-	rawEnabled := os.Getenv(EnvWischoicerUnifiedRechargeEnabled)
-	enabled, err := ParseWischoicerUnifiedRechargeEnabled(rawEnabled)
-	if err != nil {
-		return fmt.Errorf("%s must be a boolean, got %q", EnvWischoicerUnifiedRechargeEnabled, strings.TrimSpace(rawEnabled))
-	}
-	WischoicerUnifiedRechargeEnabled = enabled
 	WischoicerUnifiedRechargeSkuID = strings.TrimSpace(os.Getenv(EnvWischoicerUnifiedRechargeSkuID))
-	// 开关开启且 SKU 已配置时在启动期校验形态：超长/含空白或控制字符的 SKU 若放
+	// SKU 非空时在启动期校验形态：超长/含空白或控制字符的 SKU 若放
 	// 到运行期，会被 client 本地校验拒成 400 INVALID_ARGUMENT（把服务端配置错误
-	// 误报成用户参数错误）。空 SKU 不 fail-fast——由 handler fail-closed 503（可
-	// 在录价准备期先开开关再补 SKU，行为见 handler SysError）。
-	if WischoicerUnifiedRechargeEnabled && WischoicerUnifiedRechargeSkuID != "" {
+	// 误报成用户参数错误）。空 SKU 不 fail-fast——由 handler fail-closed 503（补
+	// SKU 后重启即可）。
+	if WischoicerUnifiedRechargeSkuID != "" {
 		if err := validateUnifiedRechargeSkuID(WischoicerUnifiedRechargeSkuID); err != nil {
 			return fmt.Errorf("%s invalid: %w", EnvWischoicerUnifiedRechargeSkuID, err)
 		}
-	}
-
-	// #244 旧订单入口开关 K（RFC v2 §3）：仅原始字符串 "true" 开、"false" 关；缺失、
-	// 空串与其余任何取值一律关并 Warn。非法取值不 fail-fast——关着就是安全态（旧入口
-	// 撤下）；绝不 trim、不走 ParseBool，拼错永远开不了。告警只报类别，不回显原值；
-	// 区分「未配置」与「配了空占位」，两者的处置不同（补配置 / 清掉空值）。
-	legacyRaw, legacySet := os.LookupEnv(EnvWischoicerLegacyOrderRoutesEnabled)
-	legacyEnabled, legacyState := ParseWischoicerLegacyOrderRoutesState(legacyRaw, legacySet)
-	WischoicerLegacyOrderRoutesEnabled = legacyEnabled
-	if legacyState.NeedsWarning() {
-		SysWarn(LogText("wischoicer recharge config: %s is %s; the legacy order routes stay CLOSED",
-			EnvWischoicerLegacyOrderRoutesEnabled, legacyState))
 	}
 
 	// #244 钱包只读历史链发送槽：原样读取（billing 侧同样不 trim，两端必须配同一份）。
@@ -357,71 +316,10 @@ func initWischoicerRechargeConfig() error {
 		}
 	}
 
-	posture := ResolveWischoicerRechargePosture(WischoicerWalletRechargeEnabled, WischoicerUnifiedRechargeEnabled, WischoicerLegacyOrderRoutesEnabled)
-	SysLog(LogText("wischoicer recharge posture: wallet=%t unified=%t legacy=%t wallet_read=%t",
-		WischoicerWalletRechargeEnabled, posture.UnifiedAvailable, posture.LegacyAvailable, WischoicerWalletReadEnabled))
-	for _, warning := range posture.Warnings {
-		SysWarn(LogText("wischoicer recharge posture: %s", warning))
-	}
+	SysLog(LogText("wischoicer wallet facade mounted=%t wallet_read=%t",
+		WischoicerWalletRechargeEnabled, WischoicerWalletReadEnabled))
 
 	return nil
-}
-
-// WischoicerLegacyOrderRoutesState 是 K 的解析类别（#244 RFC v2 §3）。只进日志：
-// 用类别名取代原值，拼错的开关或误粘进来的其他内容不会被回显。
-type WischoicerLegacyOrderRoutesState string
-
-const (
-	// LegacyOrderRoutesUnset：变量不存在。
-	LegacyOrderRoutesUnset WischoicerLegacyOrderRoutesState = "unset"
-	// LegacyOrderRoutesEmpty：变量存在但为空串（如照抄了 .env.example 的空占位）。
-	LegacyOrderRoutesEmpty WischoicerLegacyOrderRoutesState = "empty"
-	// LegacyOrderRoutesInvalid：设置了但既不是 true 也不是 false。
-	LegacyOrderRoutesInvalid WischoicerLegacyOrderRoutesState = "invalid"
-	// LegacyOrderRoutesExplicitTrue / LegacyOrderRoutesExplicitFalse：显式姿态，
-	// 不告警（兼容模式另有姿态日志）。
-	LegacyOrderRoutesExplicitTrue  WischoicerLegacyOrderRoutesState = "explicit_true"
-	LegacyOrderRoutesExplicitFalse WischoicerLegacyOrderRoutesState = "explicit_false"
-)
-
-// NeedsWarning 报告该类别是否属于「并非有意关闭」：缺失、空串与非法取值一律关闭并
-// 告警（RFC v2 §3），显式 true/false 是运维选定的姿态。
-func (s WischoicerLegacyOrderRoutesState) NeedsWarning() bool {
-	switch s {
-	case LegacyOrderRoutesUnset, LegacyOrderRoutesEmpty, LegacyOrderRoutesInvalid:
-		return true
-	default:
-		return false
-	}
-}
-
-// ParseWischoicerLegacyOrderRoutesEnabled 解析 K（WISCHOICER_LEGACY_ORDER_ROUTES_ENABLED，
-// #244）：仅原始字符串 "true" 开、其余一律关（含空串、"false"、"1"/"TRUE"/"T"/"yes"/
-// " true"/"true "）。不 trim、不使用 strconv.ParseBool——拼错或写宽永远开不了。
-// invalid 报告「设置了但既不是 true 也不是 false」。导出供配置测试与路由挂载测试共用
-// 同一解析口径；需要区分缺失与空串时用 ParseWischoicerLegacyOrderRoutesState。
-func ParseWischoicerLegacyOrderRoutesEnabled(raw string) (enabled, invalid bool) {
-	enabled, state := ParseWischoicerLegacyOrderRoutesState(raw, true)
-	return enabled, state == LegacyOrderRoutesInvalid
-}
-
-// ParseWischoicerLegacyOrderRoutesState 是 K 的完整解析：set 报告变量是否存在
-// （os.LookupEnv 的 ok），据此区分「未配置」与「配置了但为空」。关停口径与
-// ParseWischoicerLegacyOrderRoutesEnabled 完全一致——除原始 "true" 外没有任何输入能开。
-func ParseWischoicerLegacyOrderRoutesState(raw string, set bool) (enabled bool, state WischoicerLegacyOrderRoutesState) {
-	if !set {
-		return false, LegacyOrderRoutesUnset
-	}
-	switch raw {
-	case "":
-		return false, LegacyOrderRoutesEmpty
-	case "true":
-		return true, LegacyOrderRoutesExplicitTrue
-	case "false":
-		return false, LegacyOrderRoutesExplicitFalse
-	default:
-		return false, LegacyOrderRoutesInvalid
-	}
 }
 
 // walletReadTokenConflict 报告钱包只读发送槽与本进程哪一族凭据同值，不同值返回 ""。
@@ -445,69 +343,6 @@ func walletReadTokenConflict(token string) string {
 		}
 	}
 	return ""
-}
-
-// WischoicerRechargePosture 是钱包充值入口的生效姿态（#244 RFC v2 §3 真值表）。W/U/K 的含义：
-//
-//	W = 钱包 façade 已挂载（Token A + 合法 billing 基址）
-//	U = 统一收银台开关
-//	K = 旧订单入口开关（兼容模式）
-//
-// W=0 时 U、K 都不生效（整组钱包路由不挂载）；W=1 时统一三路随 U、旧三路随 K。
-// 只读能力、活动、solvency、credit 与只读历史在 W=1 时始终挂载。
-type WischoicerRechargePosture struct {
-	// UnifiedAvailable 是能力接口的 unifiedAvailable（统一建单/详情/换码是否可达）。
-	UnifiedAvailable bool
-	// LegacyAvailable 是能力接口的 legacyAvailable（旧建单/列表/详情是否可达）。
-	LegacyAvailable bool
-	// Warnings 是组合告警（稳定的英文日志键），目标姿态（W=1、U=1、K=0）为空。
-	Warnings []string
-}
-
-const (
-	postureWarningFacadeOff       = "the wallet facade is not mounted (Token A or billing base URL missing); the first release requires it on"
-	postureWarningUnifiedIneffect = "the unified switch is on while the wallet facade is off, so it has no effect"
-	postureWarningLegacyIneffect  = "the legacy order routes switch is on while the wallet facade is off, so it has no effect"
-	postureWarningReadOnly        = "read-only: unified and legacy order entries are both off, no recharge order can be created"
-	postureWarningLegacyCompat    = "legacy compat: only the legacy order entries accept new orders"
-	postureWarningDualCompat      = "dual compat: unified and legacy order entries are both mounted"
-)
-
-// ResolveWischoicerRechargePosture 由 W/U/K 计算生效姿态与组合告警。纯函数，路由挂载、能力接口与
-// 启动日志共用同一份真值表。
-func ResolveWischoicerRechargePosture(walletFacade, unified, legacy bool) WischoicerRechargePosture {
-	if !walletFacade {
-		posture := WischoicerRechargePosture{Warnings: []string{postureWarningFacadeOff}}
-		if unified {
-			posture.Warnings = append(posture.Warnings, postureWarningUnifiedIneffect)
-		}
-		if legacy {
-			posture.Warnings = append(posture.Warnings, postureWarningLegacyIneffect)
-		}
-		return posture
-	}
-	posture := WischoicerRechargePosture{UnifiedAvailable: unified, LegacyAvailable: legacy}
-	switch {
-	case !unified && !legacy:
-		posture.Warnings = []string{postureWarningReadOnly}
-	case !unified:
-		posture.Warnings = []string{postureWarningLegacyCompat}
-	case legacy:
-		posture.Warnings = []string{postureWarningDualCompat}
-	}
-	return posture
-}
-
-// ParseWischoicerUnifiedRechargeEnabled 解析 WISCHOICER_UNIFIED_RECHARGE_ENABLED
-// 取值（TrimSpace 后）：空串/未设置按未配置处理恒 false（显式回滚默认，含
-// "false"/"0"）；其余按 strconv.ParseBool 语义（true/1/T 等）；非法值返回错误，
-// 由 InitEnv fail-fast。导出供配置测试与路由挂载测试共用同一解析口径。
-func ParseWischoicerUnifiedRechargeEnabled(raw string) (bool, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return false, nil
-	}
-	return strconv.ParseBool(raw)
 }
 
 // wischoicerUnifiedRechargeSkuIDMaxLen 与 billing 侧 create.go validateShape 的

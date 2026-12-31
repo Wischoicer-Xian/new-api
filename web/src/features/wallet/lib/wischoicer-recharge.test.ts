@@ -53,12 +53,10 @@ import {
   resolveCreateIntent,
   resolveRecoveryAction,
   resolveWischoicerOrderChannel,
-  SAFE_PROMOTION_KEYS,
   SAFE_RECHARGE_VIEW_KEYS,
   authoritativePayAmountCents,
   onPendingRechargeChange,
   rechargeSavingsCents,
-  toSafePromotion,
   toSafeRechargeCapabilities,
   toSafeRechargeList,
   toSafeRechargeView,
@@ -1162,8 +1160,21 @@ describe('wischoicer recharge — no-leak projection', () => {
     expect(items[1]).not.toHaveProperty('internalTrace')
     // Mixed workbench + API orders (#99): createTime survives, source never does.
     const mixed = toSafeRechargeList([
-      { orderNo: 'W', amountCents: 1, status: 'SUCCESS', createTime: 10, paidTime: 11, source: 'workbench' },
-      { orderNo: 'A', amountCents: 1, status: 'PENDING_PAYMENT', createTime: 12, codeUrl: 'weixin://x' },
+      {
+        orderNo: 'W',
+        amountCents: 1,
+        status: 'SUCCESS',
+        createTime: 10,
+        paidTime: 11,
+        source: 'workbench',
+      },
+      {
+        orderNo: 'A',
+        amountCents: 1,
+        status: 'PENDING_PAYMENT',
+        createTime: 12,
+        codeUrl: 'weixin://x',
+      },
     ])
     expect(mixed.map((m) => m.createTime)).toEqual([10, 12])
     for (const m of mixed) {
@@ -1178,7 +1189,7 @@ describe('wischoicer recharge — no-leak projection', () => {
   })
 })
 
-describe('wischoicer recharge — authoritative payment & promotion config (#98)', () => {
+describe('wischoicer recharge — authoritative payment amount (#98)', () => {
   it('projects only the authoritative pay fields and never derives pay from a discount', () => {
     const view = toSafeRechargeView({
       orderNo: 'ORD-P',
@@ -1197,12 +1208,24 @@ describe('wischoicer recharge — authoritative payment & promotion config (#98)
     // coincidentally match here, but the source is the response field only.
     expect(authoritativePayAmountCents(view)).toBe(4500)
     expect(rechargeSavingsCents(view)).toBe(500)
-    expect(authoritativePayAmountCents(toSafeRechargeView({
-      orderNo: 'ORD-NO-PAY', amountCents: 5000, discountBasisPoints: 0,
-    }))).toBe(5000)
-    expect(rechargeSavingsCents(toSafeRechargeView({
-      orderNo: 'ORD-NO-PAY', amountCents: 5000, discountBasisPoints: 0,
-    }))).toBe(0)
+    expect(
+      authoritativePayAmountCents(
+        toSafeRechargeView({
+          orderNo: 'ORD-NO-PAY',
+          amountCents: 5000,
+          discountBasisPoints: 0,
+        })
+      )
+    ).toBe(5000)
+    expect(
+      rechargeSavingsCents(
+        toSafeRechargeView({
+          orderNo: 'ORD-NO-PAY',
+          amountCents: 5000,
+          discountBasisPoints: 0,
+        })
+      )
+    ).toBe(0)
     const allowed = new Set<string>(SAFE_RECHARGE_VIEW_KEYS)
     for (const key of Object.keys(view)) {
       expect(allowed.has(key)).toBe(true)
@@ -1210,47 +1233,6 @@ describe('wischoicer recharge — authoritative payment & promotion config (#98)
     expect(view).not.toHaveProperty('quota')
     expect(view).not.toHaveProperty('token')
     expect(view).not.toHaveProperty('serviceName')
-  })
-
-  it('projects only the display-safe promotion config fields', () => {
-    const view = toSafePromotion({
-      currency: 'CNY',
-      campaignName: '九折活动',
-      discountBasisPoints: 9000,
-      startAt: 1_700_000_000,
-      endAt: 1_700_086_400,
-      active: true,
-      quota: 987654321,
-      token: 't',
-      billingService: 'wischoicer-billing',
-      internalCode: 'PROMOTION_UNAVAILABLE',
-    })
-    expect(view.campaignName).toBe('九折活动')
-    expect(view.discountBasisPoints).toBe(9000)
-    expect(view.startAt).toBe(1_700_000_000)
-    expect(view.endAt).toBe(1_700_086_400)
-    expect(view.active).toBe(true)
-    const allowed = new Set<string>(SAFE_PROMOTION_KEYS)
-    for (const key of Object.keys(view)) {
-      expect(allowed.has(key)).toBe(true)
-    }
-    // No activity means full price and no promotion block.
-    expect(toSafePromotion({ discountBasisPoints: 10000, active: false })).toEqual({
-      currency: 'CNY',
-      discountBasisPoints: 10000,
-      active: false,
-    })
-  })
-
-  it('fail-closes on a 200 body with a missing or out-of-range discount (never a default discount)', () => {
-    // 无效配置一律返回 null，调用方据此禁用下单，绝不退化成默认折扣。
-    expect(toSafePromotion(null)).toBeNull()
-    expect(toSafePromotion(undefined)).toBeNull()
-    expect(toSafePromotion({ campaignName: 'bad', active: true })).toBeNull()
-    expect(toSafePromotion({ discountBasisPoints: 0, active: true })).toBeNull()
-    expect(toSafePromotion({ discountBasisPoints: 4999, active: true })).toBeNull()
-    expect(toSafePromotion({ discountBasisPoints: 10001, active: true })).toBeNull()
-    expect(toSafePromotion({ discountBasisPoints: Number.NaN })).toBeNull()
   })
 })
 
@@ -1364,19 +1346,25 @@ describe('wischoicer recharge — payment attempt protocol (#125)', () => {
 // ---------------------------------------------------------------------------
 
 describe('wischoicer recharge — capabilities probe (#244)', () => {
-  it('parses a 200 success envelope into the two flags', () => {
+  it('projects a 200 success envelope to unifiedAvailable only', () => {
     expect(
       toSafeRechargeCapabilities(200, {
         success: true,
         data: { unifiedAvailable: true, legacyAvailable: false },
       })
-    ).toEqual({ unifiedAvailable: true, legacyAvailable: false })
+    ).toEqual({ unifiedAvailable: true })
     expect(
       toSafeRechargeCapabilities(200, {
         success: true,
         data: { unifiedAvailable: false, legacyAvailable: true },
       })
-    ).toEqual({ unifiedAvailable: false, legacyAvailable: true })
+    ).toEqual({ unifiedAvailable: false })
+    expect(
+      toSafeRechargeCapabilities(200, {
+        success: true,
+        data: { unifiedAvailable: true },
+      })
+    ).toEqual({ unifiedAvailable: true })
   })
 
   it('fails closed on any non-200 status', () => {
@@ -1414,38 +1402,23 @@ describe('wischoicer recharge — capabilities probe (#244)', () => {
   })
 })
 
-describe('wischoicer recharge — channel selection (#244)', () => {
+describe('wischoicer recharge — channel selection (C-RBR-003)', () => {
   it('orders unified whenever the server reports it available', () => {
-    expect(
-      resolveWischoicerOrderChannel({
-        unifiedAvailable: true,
-        legacyAvailable: true,
-      })
-    ).toBe('unified')
-    expect(
-      resolveWischoicerOrderChannel({
-        unifiedAvailable: true,
-        legacyAvailable: false,
-      })
-    ).toBe('unified')
+    expect(resolveWischoicerOrderChannel({ unifiedAvailable: true })).toBe(
+      'unified'
+    )
   })
 
-  it('allows a new legacy order only in the explicit compat mode', () => {
+  it('never selects legacy even when a stale response has legacyAvailable:true', () => {
     expect(
-      resolveWischoicerOrderChannel({
-        unifiedAvailable: false,
-        legacyAvailable: true,
-      })
-    ).toBe('legacy')
+      resolveWischoicerOrderChannel({ unifiedAvailable: false } as never)
+    ).toBeNull()
   })
 
-  it('returns null (no order at all) for unknown capabilities or both chains off', () => {
+  it('returns null (no order at all) for unknown capabilities or unified off', () => {
     expect(resolveWischoicerOrderChannel(null)).toBeNull()
     expect(
-      resolveWischoicerOrderChannel({
-        unifiedAvailable: false,
-        legacyAvailable: false,
-      })
+      resolveWischoicerOrderChannel({ unifiedAvailable: false })
     ).toBeNull()
   })
 })

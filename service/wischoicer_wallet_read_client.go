@@ -28,11 +28,36 @@ import (
 // 钱包资金池谓词过滤，跨钱包一律同形 404 ORDER_NOT_FOUND。billing 即便误返 quota 或
 // 归属字段，DTO（BillingRechargeOrder）没有对应字段，反序列化即丢弃。
 
-// WischoicerWalletReadClient 是钱包只读历史链的 client 契约。与 Token A client
-// （WischoicerBillingClient）刻意保持独立接口：旧接口实现与测试 mock 不受影响。
+// BillingRechargeOrder 是 billing 钱包只读历史链返回给 new-api 的订单视图。
+// 它只含浏览器可见的安全字段；billing 即便误返 quota，本结构也无 Quota 字段，
+// 反序列化时被静默丢弃，不会回流到浏览器（契约 §1/§6）。
+type BillingRechargeOrder struct {
+	OrderNo     string `json:"orderNo"`
+	AmountCents int64  `json:"amountCents"`
+	Currency    string `json:"currency"`
+	Status      string `json:"status"`
+	CodeURL     string `json:"codeUrl,omitempty"`
+	ExpireTime  int64  `json:"expireTime,omitempty"`
+	PaidTime    int64  `json:"paidTime,omitempty"`
+	// CreateTime 是订单真实创建时间（Unix 秒，#99）：未支付关闭单没有 paidTime，
+	// 历史记录仍要有时间；绝不能拿二维码 expireTime 冒充创建时间。只供展示，
+	// 不参与状态判断。
+	CreateTime int64 `json:"createTime,omitempty"`
+	// PayAmountCents / DiscountBasisPoints 是含活动的实付金额与折扣基点（10000 = 无折扣），
+	// 仍是人民币口径的安全字段；金额面值 AmountCents 才是入账依据。
+	PayAmountCents      uint64 `json:"payAmountCents,omitempty"`
+	DiscountBasisPoints uint32 `json:"discountBasisPoints,omitempty"`
+}
+
+// BillingListResult 是订单历史/恢复列表结果。
+type BillingListResult struct {
+	Items      []BillingRechargeOrder `json:"items"`
+	NextCursor string                 `json:"nextCursor,omitempty"`
+}
+
+// WischoicerWalletReadClient 是钱包只读历史链的 client 契约。
 type WischoicerWalletReadClient interface {
-	// ListWalletOrders 读钱包的一页充值历史（旧钱包原单 + 统一 token 充值单合并，
-	// create_time DESC, order_no DESC）。cursor 原样透传（billing 签发的 w1 游标）。
+	// ListWalletOrders 读钱包的一页充值历史。cursor 原样透传（billing 签发的 w1 游标）。
 	ListWalletOrders(ctx context.Context, newApiUserID int, cursor string, limit int) (*BillingListResult, error)
 	// GetWalletOrder 读钱包资金池内的一笔订单详情；仅在存量码仍有效时带 codeUrl。
 	GetWalletOrder(ctx context.Context, orderNo string, newApiUserID int) (*BillingRechargeOrder, error)

@@ -274,10 +274,7 @@ export type PendingRechargeSlot =
  * "could not be read". Only `clientRequestId` + `amountCents` are required;
  * `orderNo` / `expireTime` are absent until the create-order response arrives.
  * Corrupt JSON counts as nothing there. */
-function readStoredIntentState(
-  ls: Storage,
-  key: string
-): PendingRechargeSlot {
+function readStoredIntentState(ls: Storage, key: string): PendingRechargeSlot {
   let raw: string | null = null
   try {
     raw = ls.getItem(key)
@@ -691,27 +688,24 @@ export function onPendingRechargeChange(
 }
 
 // ---------------------------------------------------------------------------
-// Ordering capabilities (#244) — the fail-closed channel selector
+// Ordering capabilities — the fail-closed unified selector
 //
-// The server reports the ordering posture explicitly via the read-only
-// session route GET /api/wallet/recharge-capabilities:
-//   unifiedAvailable = W && U, legacyAvailable = W && K
-// (W = wallet façade mounted, U = unified switch, K = legacy compat switch).
-// The browser keeps NO client-side cache of this answer — every mount
-// re-probes, and anything the probe cannot confirm (missing endpoint, 404 /
-// 5xx / timeout, malformed body) means NO order may be created and the
-// legacy POST is never attempted.
+// The server reports the ordering capability via the read-only session route
+// GET /api/wallet/recharge-capabilities. Only `unifiedAvailable` matters: the
+// unified checkout is the single chain (C-RBR-003). The browser keeps NO
+// client-side cache of this answer — every mount re-probes, and anything the
+// probe cannot confirm (404 / 5xx / timeout / malformed) means NO order may be
+// created. `legacyAvailable` in an older response is ignored.
 // ---------------------------------------------------------------------------
 
-/** Server-reported ordering capabilities (#244). */
+/** Server-reported ordering capability (unified checkout). */
 export interface WischoicerRechargeCapabilities {
   unifiedAvailable: boolean
-  legacyAvailable: boolean
 }
 
-/** Project the capabilities HTTP response down to the two flags. Returns null
- * unless the endpoint answered 200 with a success envelope carrying both
- * booleans — an unknown probe is fail-closed, never "assume unified". */
+/** Project the capabilities HTTP response down to `unifiedAvailable`. Returns
+ * null unless the endpoint answered 200 with a success envelope carrying that
+ * boolean — an unknown probe is fail-closed, never "assume unified". */
 export function toSafeRechargeCapabilities(
   status: number,
   payload: unknown
@@ -722,26 +716,20 @@ export function toSafeRechargeCapabilities(
   const data = (o.data ?? null) as Record<string, unknown> | null
   if (!data) return null
   const unified = data.unifiedAvailable
-  const legacy = data.legacyAvailable
-  if (typeof unified !== 'boolean' || typeof legacy !== 'boolean') return null
-  return { unifiedAvailable: unified, legacyAvailable: legacy }
+  if (typeof unified !== 'boolean') return null
+  return { unifiedAvailable: unified }
 }
 
-/** The chain a NEW order may be placed on. */
+/** The chain a NEW order may be placed on (unified only). */
 export type WischoicerOrderChannel = 'unified' | 'legacy'
 
-/** Fail-closed channel selection for a NEW order (#244). Unified first
- * whenever the server says it is available; a new LEGACY order exists only in
- * the explicit compat mode (unified off AND legacy on). Capabilities unknown
- * or both chains off → null: no order is created, and the legacy POST is
- * never attempted as a fallback. */
+/** Channel selection for a NEW order: only the unified chain, and only while
+ * the capabilities probe confirmed `unifiedAvailable`. Never selects legacy. */
 export function resolveWischoicerOrderChannel(
   capabilities: WischoicerRechargeCapabilities | null
-): WischoicerOrderChannel | null {
-  if (!capabilities) return null
-  if (capabilities.unifiedAvailable) return 'unified'
-  if (capabilities.legacyAvailable) return 'legacy'
-  return null
+): 'unified' | null {
+  if (!capabilities || !capabilities.unifiedAvailable) return null
+  return 'unified'
 }
 
 /** Whether a RESOLVED intent's idempotency key (its orderNo is already known)
@@ -991,10 +979,16 @@ export function toSafeRechargeView(raw: unknown): WischoicerWalletRechargeView {
     view.createTime = o.createTime
   }
   // 权威实付与折扣：只投影服务端订单响应里的字段，浏览器绝不自行推算折扣。
-  if (typeof o.payAmountCents === 'number' && Number.isFinite(o.payAmountCents)) {
+  if (
+    typeof o.payAmountCents === 'number' &&
+    Number.isFinite(o.payAmountCents)
+  ) {
     view.payAmountCents = o.payAmountCents
   }
-  if (typeof o.discountBasisPoints === 'number' && Number.isFinite(o.discountBasisPoints)) {
+  if (
+    typeof o.discountBasisPoints === 'number' &&
+    Number.isFinite(o.discountBasisPoints)
+  ) {
     view.discountBasisPoints = o.discountBasisPoints
   }
   return view
@@ -1249,57 +1243,8 @@ export function classifyWischoicerCreateOutcome(
 // Read-only promotion config (#98)
 // ---------------------------------------------------------------------------
 
-/** 只读活动配置的安全投影（GET /api/wallet/recharges/promotion）。
- * 10000 基点 = 无活动。绝不含 quota、内部状态码、服务名或 token。 */
-export interface WischoicerRechargePromotion {
-  currency: string
-  campaignName?: string
-  discountBasisPoints: number
-  startAt?: number
-  endAt?: number
-  active: boolean
-}
-
-export const SAFE_PROMOTION_KEYS = [
-  'currency',
-  'campaignName',
-  'discountBasisPoints',
-  'startAt',
-  'endAt',
-  'active',
-] as const
-
-/** Project an arbitrary promotion payload down to display-safe fields.
- * Returns null when the config is invalid (missing / out-of-range discount
- * basis points): that is an unreadable price, never "no promotion" — callers
- * must disable ordering instead of assuming full price. */
-export function toSafePromotion(raw: unknown): WischoicerRechargePromotion | null {
-  const o = (raw ?? {}) as Record<string, unknown>
-  const basisPoints = o.discountBasisPoints
-  if (
-    typeof basisPoints !== 'number' ||
-    !Number.isFinite(basisPoints) ||
-    basisPoints < 5000 ||
-    basisPoints > 10000
-  ) {
-    return null
-  }
-  const view: WischoicerRechargePromotion = {
-    currency: typeof o.currency === 'string' ? o.currency : 'CNY',
-    discountBasisPoints: basisPoints,
-    active: o.active === true && basisPoints !== 10000,
-  }
-  if (typeof o.campaignName === 'string' && o.campaignName.length > 0) {
-    view.campaignName = o.campaignName
-  }
-  if (typeof o.startAt === 'number' && Number.isFinite(o.startAt)) {
-    view.startAt = o.startAt
-  }
-  if (typeof o.endAt === 'number' && Number.isFinite(o.endAt)) {
-    view.endAt = o.endAt
-  }
-  return view
-}
+// Read-only order amount projection (server payAmountCents is authoritative)
+// ---------------------------------------------------------------------------
 
 /** 权威实付：只取订单响应的 payAmountCents，缺省回退到充值面值。
  * 绝不拿 discountBasisPoints 或活动配置在前端折算。 */
