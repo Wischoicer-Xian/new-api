@@ -1,0 +1,408 @@
+{
+  "contract": {
+    "version": "wischoicer:wallet-consent:v1",
+    "token": "payloadSegment + \".\" + signatureSegment",
+    "base64": "RFC 4648 URL-safe alphabet without padding; trailing pad bits must be zero",
+    "payloadJson": "compact UTF-8 JSON object with exactly six keys in this order: consentId, productCode, accountId, taskRef, maxWalletAmount, expiresAt",
+    "fieldTypes": "consentId / productCode / taskRef are non-empty JSON strings; accountId / maxWalletAmount / expiresAt are positive JSON integers written without fraction or exponent",
+    "units": "accountId is the new-api user id of the hosted account; maxWalletAmount is new-api internal quota (common.QuotaPerUnit per USD), not cents; expiresAt and verifyAt are Unix seconds",
+    "expiry": "rejected once now >= expiresAt; the ten minute lifetime is the issuer's responsibility",
+    "keyDerivation": "derivedKey = HMAC-SHA256(key = UTF8(slotSecret), message = UTF8(version))",
+    "signature": "signature = HMAC-SHA256(key = derivedKey, message = ASCII(payloadSegment))",
+    "slots": "current and next of WISCHOICER_SUBSCRIPTION_GRANT_TOKEN(_NEXT); a token signed by either configured slot verifies while current is set; current empty rejects every token",
+    "expected": "OK, INVALID, SIGNATURE_INVALID, EXPIRED, ACCOUNT_MISMATCH, PRODUCT_MISMATCH or TASK_MISMATCH; the binding is compared only after the signature and the expiry",
+    "secrets": "every slot secret in this file is a public synthetic test value"
+  },
+  "slots": {
+    "current": "vector-current-slot-5f1c0d7e2a4b4c3d8e9f0a1b2c3d4e5f",
+    "next": "vector-next-slot-0a9b8c7d6e5f40312233445566778899"
+  },
+  "derivedKeysHex": {
+    "current": "40075875a180b72f10edefad76761a2c31a795304885a4bfc3d23f20de04fb4f",
+    "next": "df644ee1246bea0ab3417cdbe563626f8382f1135dc6271965a250de8c8d53f7"
+  },
+  "vectors": [
+    {
+      "name": "current-slot",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "b3jZCOS-o8mp_00xnWfxMQlNitKH51lZj8A3S6TDxP8",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.b3jZCOS-o8mp_00xnWfxMQlNitKH51lZj8A3S6TDxP8",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "OK",
+      "claims": {
+        "consentId": "cns_01WALLET0000000000000000001",
+        "productCode": "ws",
+        "accountId": 7001,
+        "taskRef": "task_0001",
+        "maxWalletAmount": 300000,
+        "expiresAt": 1767225660
+      }
+    },
+    {
+      "name": "next-slot-during-rotation",
+      "signedWith": "next",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000002\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":1500000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAyIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MTUwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "4saG5C6JI7d25kbOGUT0mHe4QxV4EVs6h-QaXsJTUpU",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAyIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MTUwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.4saG5C6JI7d25kbOGUT0mHe4QxV4EVs6h-QaXsJTUpU",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "OK",
+      "claims": {
+        "consentId": "cns_01WALLET0000000000000000002",
+        "productCode": "ws",
+        "accountId": 7001,
+        "taskRef": "task_0001",
+        "maxWalletAmount": 1500000,
+        "expiresAt": 1767225660
+      }
+    },
+    {
+      "name": "expired-at-expires-at",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000003\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAzIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "l1VnBuVaE7HvgxAeDVre9aSzNBS58_PoX4Pn9epA5Qg",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAzIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.l1VnBuVaE7HvgxAeDVre9aSzNBS58_PoX4Pn9epA5Qg",
+      "verifyAt": 1767225660,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "EXPIRED",
+      "claims": null
+    },
+    {
+      "name": "expired-one-second-after",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000004\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA0IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "nzPddrN0u25GLngCGLq1oltFazzE19_WB2T4OFzSE3g",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA0IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.nzPddrN0u25GLngCGLq1oltFazzE19_WB2T4OFzSE3g",
+      "verifyAt": 1767225661,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "EXPIRED",
+      "claims": null
+    },
+    {
+      "name": "signature-unknown-slot",
+      "signedWith": "other",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000005\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA1IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "wOZCEhFEmQCVykIzvLmxvLFImTfIPs_N3CFZe6isFzE",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA1IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.wOZCEhFEmQCVykIzvLmxvLFImTfIPs_N3CFZe6isFzE",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "SIGNATURE_INVALID",
+      "claims": null
+    },
+    {
+      "name": "signature-tampered",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000006\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA2IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "oqosAZws6u0ZFbyn8dVqNI6cOBNcIq0GAMdwQMxxm8E",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA2IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.oqosAZws6u0ZFbyn8dVqNI6cOBNcIq0GAMdwQMxxm8E",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "SIGNATURE_INVALID",
+      "claims": null
+    },
+    {
+      "name": "signature-without-purpose-derivation",
+      "signedWith": "raw-current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000007\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA3IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "c6B8yDBd1EgrpayhvdngKZMHAq6RP9bDgfjWMz9ORaE",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA3IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.c6B8yDBd1EgrpayhvdngKZMHAq6RP9bDgfjWMz9ORaE",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "SIGNATURE_INVALID",
+      "claims": null
+    },
+    {
+      "name": "signature-other-purpose-label",
+      "signedWith": "other-label",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000008\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA4IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "lUTM9H7R560-NWW2xukSq3cCaBl4I21vGHQVEI761co",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA4IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.lUTM9H7R560-NWW2xukSq3cCaBl4I21vGHQVEI761co",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "SIGNATURE_INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-tampered-after-signing",
+      "signedWith": "reuse",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000009\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":3000000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA5IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "b3jZCOS-o8mp_00xnWfxMQlNitKH51lZj8A3S6TDxP8",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDA5IiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.b3jZCOS-o8mp_00xnWfxMQlNitKH51lZj8A3S6TDxP8",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "SIGNATURE_INVALID",
+      "claims": null
+    },
+    {
+      "name": "binding-account-mismatch",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000010\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEwIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "6fNdbAaxqMpSqB9DbJh9q6NTWLJOkdBNvoBgoZ3JKgM",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEwIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.6fNdbAaxqMpSqB9DbJh9q6NTWLJOkdBNvoBgoZ3JKgM",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7002,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "ACCOUNT_MISMATCH",
+      "claims": null
+    },
+    {
+      "name": "binding-product-mismatch",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000011\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDExIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "PzhdjYSfR4nlHfIb2e4STYeNcLOa0eVp2o-aRG1lP4U",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDExIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.PzhdjYSfR4nlHfIb2e4STYeNcLOa0eVp2o-aRG1lP4U",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "cw",
+        "taskRef": "task_0001"
+      },
+      "expected": "PRODUCT_MISMATCH",
+      "claims": null
+    },
+    {
+      "name": "binding-task-mismatch",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000012\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEyIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "HrQsZJgMYAjeHmbnSiqeD2HO5jpicSP384IhfBsygU4",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEyIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.HrQsZJgMYAjeHmbnSiqeD2HO5jpicSP384IhfBsygU4",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0002"
+      },
+      "expected": "TASK_MISMATCH",
+      "claims": null
+    },
+    {
+      "name": "payload-unknown-field",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660,\"extra\":\"x\"}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjAsImV4dHJhIjoieCJ9",
+      "signature": "APV6bM9YuTZzVqwyeblAd8WybxdCRGFDicv84493Bic",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjAsImV4dHJhIjoieCJ9.APV6bM9YuTZzVqwyeblAd8WybxdCRGFDicv84493Bic",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-missing-field",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwibWF4V2FsbGV0QW1vdW50IjozMDAwMDAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0",
+      "signature": "JLomOh2iNdlH5joPvUiINubaNo2dABmR5RODmNbLBno",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwibWF4V2FsbGV0QW1vdW50IjozMDAwMDAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0.JLomOh2iNdlH5joPvUiINubaNo2dABmR5RODmNbLBno",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-duplicate-key",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "7nBS1_iat7UspJLc2v3YJIHjj9EdDpy8Ind5VDCoRaY",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.7nBS1_iat7UspJLc2v3YJIHjj9EdDpy8Ind5VDCoRaY",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-integer-as-string",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":\"7001\",\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6IjcwMDEiLCJ0YXNrUmVmIjoidGFza18wMDAxIiwibWF4V2FsbGV0QW1vdW50IjozMDAwMDAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0",
+      "signature": "OLTdBhZnHV0EzVCydCOoa9NTk_i3ITKcCpdnuudee5c",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6IjcwMDEiLCJ0YXNrUmVmIjoidGFza18wMDAxIiwibWF4V2FsbGV0QW1vdW50IjozMDAwMDAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0.OLTdBhZnHV0EzVCydCOoa9NTk_i3ITKcCpdnuudee5c",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-integer-with-fraction",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000.0,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLjAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0",
+      "signature": "2gm4bpfY0UufesPxZnA83G6Z_UTIQwQ3XlsIrO6dKhg",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLjAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0.2gm4bpfY0UufesPxZnA83G6Z_UTIQwQ3XlsIrO6dKhg",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-non-positive-amount",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":0,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "-_F5dsV0jFsyF_JGS5A-n6PxZjHV3wE0O2ITvZiWDis",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.-_F5dsV0jFsyF_JGS5A-n6PxZjHV3wE0O2ITvZiWDis",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-empty-consent-id",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiIiLCJwcm9kdWN0Q29kZSI6IndzIiwiYWNjb3VudElkIjo3MDAxLCJ0YXNrUmVmIjoidGFza18wMDAxIiwibWF4V2FsbGV0QW1vdW50IjozMDAwMDAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0",
+      "signature": "zIDvGzkNBgycLOqNZ4cRITyeHU1AREi_dAZ_bvqZb7o",
+      "token": "eyJjb25zZW50SWQiOiIiLCJwcm9kdWN0Q29kZSI6IndzIiwiYWNjb3VudElkIjo3MDAxLCJ0YXNrUmVmIjoidGFza18wMDAxIiwibWF4V2FsbGV0QW1vdW50IjozMDAwMDAsImV4cGlyZXNBdCI6MTc2NzIyNTY2MH0.zIDvGzkNBgycLOqNZ4cRITyeHU1AREi_dAZ_bvqZb7o",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-consent-id-too-long",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "SU66OrQxD1ucTNyXZgG57FwO5_KxKxTbPyRT9d-QinM",
+      "token": "eyJjb25zZW50SWQiOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.SU66OrQxD1ucTNyXZgG57FwO5_KxKxTbPyRT9d-QinM",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "token-padded-base64",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000013x\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEzeCIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "NyGALZfnwx-ZD7JE2aA7seJLuMWShXNwJhrmXW8zr78",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEzeCIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ==.NyGALZfnwx-ZD7JE2aA7seJLuMWShXNwJhrmXW8zr78",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "token-extra-segment",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000013x\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEzeCIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "NyGALZfnwx-ZD7JE2aA7seJLuMWShXNwJhrmXW8zr78",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEzeCIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.NyGALZfnwx-ZD7JE2aA7seJLuMWShXNwJhrmXW8zr78.tail",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "token-truncated-signature",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000013x\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEzeCIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "NyGALZfnwx-ZD7JE2aA7seJLuMWShXNwJhrmXW8zr78",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDEzeCIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.NyGALZfnwx-ZD7JE2aA7seJLuMWShXNwJhr",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    }
+  ]
+}
