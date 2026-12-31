@@ -270,7 +270,7 @@ func closeSilently(db *gorm.DB) {
 // user_subscriptions, so the integration DB must migrate these for the concurrency matrix.
 // TokenQuotaAdjustment 是令牌幂等调额流水，TokenQuotaHold 是在途预占，随 Token 一起建。
 var wischoicerIntegrationModels = []any{
-	&WischoicerIdentity{}, &WischoicerIdentityTransition{}, &WischoicerWalletConsent{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{},
+	&WischoicerIdentity{}, &WischoicerIdentityTransition{}, &DirectQuotaAccount{}, &DirectOperation{}, &ASRGroup{},
 	&User{},
 	&TopUp{},
 	&WischoicerRechargeCredit{},
