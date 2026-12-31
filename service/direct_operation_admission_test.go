@@ -73,7 +73,7 @@ func setupDirectQuotePrices(t *testing.T) {
 		assert.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
 	})
 	settings.TrustQuotaUSD, common.QuotaPerUnit = 0.5, 100
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"fixture-small":0.001,"fixture-paid":0.25,"fixture-large":0.75}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"fixture-free":0,"fixture-small":0.001,"fixture-paid":0.25,"fixture-large":0.75}`))
 }
 
 func TestDirectQuoteMatchesReservation(t *testing.T) {
