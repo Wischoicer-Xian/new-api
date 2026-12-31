@@ -134,3 +134,48 @@ func TestRealtimeASRRecoveryWithSessionsDisabled(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, receipt.Final)
 }
+
+// TestRealtimeASRSessionsActiveForProduct 钉住使用策略 status 接口读取的在线转写入口判定（workspace #332）：
+// 配置合法、会话入口打开且入口绑定的产品一致才为真；只开回执读口、别的产品、配置缺失或服务令牌不合法都为假。
+func TestRealtimeASRSessionsActiveForProduct(t *testing.T) {
+	const token = "WISCHOICER_REALTIME_ASR_SERVICE_TOKEN"
+	const config = "WISCHOICER_REALTIME_ASR_CONFIG"
+	t.Setenv(token, strings.Repeat("sample", 6))
+	valid := asrSettings{
+		ListenAddress: "127.0.0.1:32101", BackendPeer: "127.0.0.1", Sessions: true,
+		OwnerID: 1, TokenID: 2, ChannelID: 3, ProductCode: "lcqa", Group: "default",
+		Model: qaASRModel, UpstreamURL: "wss://127.0.0.1:32102/v1/realtime",
+		PriceVersion: "qa", QuotaPerSecond: 110, UnitSamples: 1600,
+		Quote: model.ASRQuote{
+			Region: "fixture", ProviderMicrosPerSecond: 110, MultiplierPPM: 1_000_000,
+			QuotaNumerator: 1_000_000, QuotaDenominator: 1, Minimum: "none",
+			Rounding: "cumulative-half-up", Unit: "audio-second",
+		},
+	}
+	raw := func(mutate func(*asrSettings)) string {
+		c := valid
+		mutate(&c)
+		b, err := common.Marshal(c)
+		require.NoError(t, err)
+		return string(b)
+	}
+
+	t.Setenv(config, raw(func(*asrSettings) {}))
+	require.True(t, RealtimeASRSessionsActiveForProduct("lcqa"))
+	require.False(t, RealtimeASRSessionsActiveForProduct("other"))
+
+	t.Setenv(config, raw(func(c *asrSettings) { c.Sessions, c.Receipts = false, true }))
+	require.False(t, RealtimeASRSessionsActiveForProduct("lcqa"), "只开回执读口不算会话入口")
+
+	t.Setenv(config, "")
+	require.False(t, RealtimeASRSessionsActiveForProduct("lcqa"))
+
+	t.Setenv(token, "")
+	t.Setenv(config, raw(func(*asrSettings) {}))
+	require.False(t, RealtimeASRSessionsActiveForProduct("lcqa"), "服务令牌不合法时入口不可用")
+
+	t.Setenv(token, strings.Repeat("sample", 6))
+	t.Setenv(config, raw(func(c *asrSettings) { c.ProductCode = "otherp" }))
+	require.True(t, RealtimeASRSessionsActiveForProduct("otherp"))
+	require.False(t, RealtimeASRSessionsActiveForProduct("lcqa"))
+}

@@ -35,6 +35,29 @@ type asrSettings struct {
 	UnitSamples     int64          `json:"unitSamples"`
 }
 
+// parseRealtimeASRSettings 严格解析在线转写入口的环境配置（WISCHOICER_REALTIME_ASR_CONFIG）。
+// 第二个返回值为 false 表示配置缺失或不合法；本函数不记日志，调用方按自己的场合决定是否记。
+func parseRealtimeASRSettings(raw string) (asrSettings, bool) {
+	if raw == "" {
+		return asrSettings{}, false
+	}
+	var v asrSettings
+	token := os.Getenv("WISCHOICER_REALTIME_ASR_SERVICE_TOKEN")
+	if len(raw) > 4096 || common.AssertJSONObjectNoDuplicateKeys([]byte(raw)) != nil ||
+		common.UnmarshalStrict([]byte(raw), &v) != nil || !v.valid() || len(token) < 32 || len(token) > 256 {
+		return asrSettings{}, false
+	}
+	return v, true
+}
+
+// RealtimeASRSessionsActiveForProduct 报告某产品的在线转写入口是否启用：配置合法、会话入口打开，
+// 且入口绑定的产品就是它（只开回执读口不算入口）。供使用策略的执行状态接口读取（workspace #332）；
+// 只读配置，不改变入口本身的挂载行为。
+func RealtimeASRSessionsActiveForProduct(productCode string) bool {
+	v, ok := parseRealtimeASRSettings(os.Getenv("WISCHOICER_REALTIME_ASR_CONFIG"))
+	return ok && v.Sessions && v.ProductCode == productCode
+}
+
 // ASRInternalHandler 只能挂在单独的内部监听地址，不能注册到对接公网代理的引擎。
 // 跨主机或共享网络须先经受信加密通道，再从本机回环接入。
 func ASRInternalHandler() (string, http.Handler) {
@@ -42,10 +65,8 @@ func ASRInternalHandler() (string, http.Handler) {
 	if raw == "" {
 		return "", nil
 	}
-	var v asrSettings
-	token := os.Getenv("WISCHOICER_REALTIME_ASR_SERVICE_TOKEN")
-	if len(raw) > 4096 || common.AssertJSONObjectNoDuplicateKeys([]byte(raw)) != nil ||
-		common.UnmarshalStrict([]byte(raw), &v) != nil || !v.valid() || len(token) < 32 || len(token) > 256 {
+	v, ok := parseRealtimeASRSettings(raw)
+	if !ok {
 		common.SysError(common.LogText("Invalid internal ASR configuration, routes disabled"))
 		return "", nil
 	}
@@ -54,7 +75,8 @@ func ASRInternalHandler() (string, http.Handler) {
 	}
 	peer, _ := netip.ParseAddr(v.BackendPeer)
 	p := middleware.ASRPolicy{
-		DirectPeer: peer, ServiceToken: token, OwnerID: v.OwnerID, TokenID: v.TokenID,
+		DirectPeer: peer, ServiceToken: os.Getenv("WISCHOICER_REALTIME_ASR_SERVICE_TOKEN"),
+		OwnerID: v.OwnerID, TokenID: v.TokenID,
 		ChannelID: v.ChannelID, ProductCode: v.ProductCode, Group: v.Group,
 		Model: v.Model, UpstreamURL: v.UpstreamURL, AllowSingle: v.AllowSingle,
 	}

@@ -43,6 +43,13 @@ func SetApiRouter(router *gin.Engine) {
 		subGrants.POST("", controller.PostWischoicerSubscriptionGrant)
 		subGrants.GET("/:productCode/:grantKey", controller.GetWischoicerSubscriptionGrant)
 		subGrants.POST("/:productCode/:grantKey/void", controller.PostWischoicerSubscriptionGrantVoid)
+		// 发放窗口调整（workspace #332）：与发放 / 作废同一把内部令牌、同一信任级，不带三元组。
+		subGrants.PUT("/:productCode/:grantKey/window", controller.PutWischoicerSubscriptionGrantWindow)
+		// 使用策略投影（workspace #332）：写入、回读按托管账户，status 只按产品。与发放接口共用令牌与挂载条件。
+		usagePolicies := ssoRouter.Group("/internal/wischoicer/usage-policies", middleware.NoStore(), middleware.WischoicerSubscriptionGrantAuth())
+		usagePolicies.PUT("/:productCode", controller.PutWischoicerUsagePolicy)
+		usagePolicies.GET("/:productCode", controller.GetWischoicerUsagePolicy)
+		usagePolicies.GET("/:productCode/status", controller.GetWischoicerUsagePolicyStatus(RealtimeASRSessionsActiveForProduct))
 	}
 	ssoRouter.POST("/internal/wischoicer/identity/revoke", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(true))
 	ssoRouter.POST("/internal/wischoicer/identity/password", middleware.NoStore(), middleware.WischoicerIdentityAuth(), controller.UpdateManagedCredentials(false))

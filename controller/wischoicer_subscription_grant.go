@@ -26,6 +26,55 @@ type wischoicerSubscriptionVoidPayload struct {
 	Reason string `json:"reason"`
 }
 
+// 窗口调整接口用平铺的 camelCase，不复用上面两个存量载荷的 snake_case：它是新端点，按 WAC 从一开始就合规。
+// 存量发放 / 回查 / 作废三个端点的形状是已发布的契约，保持不变。
+type wischoicerSubscriptionWindowPayload struct {
+	StartTime       int64 `json:"startTime"`
+	EndTime         int64 `json:"endTime"`
+	TimelineVersion int64 `json:"timelineVersion"`
+}
+
+type wischoicerSubscriptionWindowResponse struct {
+	Applied         bool  `json:"applied"`
+	TimelineVersion int64 `json:"timelineVersion"`
+}
+
+// PutWischoicerSubscriptionGrantWindow — PUT /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey/window
+// 按时间轴版本设置一个发放桶的窗口。完整契约（只写更大版本、允许终点已成过去、endTime <= startTime 表示停用、
+// 已作废的桶不调整）见 model.AdjustWischoicerSubscriptionGrantWindow。
+func PutWischoicerSubscriptionGrantWindow(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	var req wischoicerSubscriptionWindowPayload
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_ARGUMENT", "message": "invalid request body"})
+		return
+	}
+	result, err := model.AdjustWischoicerSubscriptionGrantWindow(c.Request.Context(), model.WischoicerGrantWindowRequest{
+		ProductCode:     c.Param("productCode"),
+		GrantKey:        c.Param("grantKey"),
+		StartTime:       req.StartTime,
+		EndTime:         req.EndTime,
+		TimelineVersion: req.TimelineVersion,
+	})
+	switch {
+	case errors.Is(err, model.ErrWischoicerGrantInvalidArgument):
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_ARGUMENT", "message": err.Error()})
+	case errors.Is(err, model.ErrWischoicerGrantNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"code": "GRANT_NOT_FOUND", "message": err.Error()})
+	case errors.Is(err, model.ErrWischoicerGrantInconsistent):
+		common.SysError("wischoicer subscription grant window inconsistent: " + err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "GRANT_INCONSISTENT", "message": "grant state inconsistent"})
+	case err != nil:
+		common.SysError("wischoicer subscription grant window failed: " + err.Error())
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "GRANT_UNAVAILABLE", "message": "window adjust failed"})
+	default:
+		c.JSON(http.StatusOK, wischoicerSubscriptionWindowResponse{
+			Applied:         result.Applied,
+			TimelineVersion: result.TimelineVersion,
+		})
+	}
+}
+
 // PostWischoicerSubscriptionGrant — POST /api/internal/wischoicer/subscriptions/grants
 func PostWischoicerSubscriptionGrant(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")

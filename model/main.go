@@ -410,6 +410,8 @@ func migrateDB() error {
 		&WischoicerIdentityTransition{},
 		// 单次钱包授权的消费事实（workspace #333）：授权编号是主键，同一授权至多消费一次。
 		&WischoicerWalletConsent{},
+		// 使用策略投影（workspace #332）：托管账户 × 产品一行，版本只增；费率扣费接入前没有任何路径读它做扣费。
+		&WischoicerUsagePolicy{},
 		&EpayPaymentAnomaly{},
 		&ImageTaskExecution{},
 		&TaskBillingLedger{},

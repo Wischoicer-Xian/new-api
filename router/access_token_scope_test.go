@@ -78,6 +78,10 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/internal/wischoicer/subscriptions/grants",
 	"GET /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey",
 	"POST /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey/void",
+	"PUT /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey/window",
+	"PUT /api/internal/wischoicer/usage-policies/:productCode",
+	"GET /api/internal/wischoicer/usage-policies/:productCode",
+	"GET /api/internal/wischoicer/usage-policies/:productCode/status",
 
 	// Payment callbacks.
 	"POST /api/stripe/webhook",

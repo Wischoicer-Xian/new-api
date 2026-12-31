@@ -90,3 +90,12 @@ func TestWischoicerSubscriptionGrantMySQLIntegration(t *testing.T) {
 	_, err := PreConsumeUserSubscription("it-after-void-req", user.Id, "gpt-4o", 0, 100)
 	require.Error(t, err)
 }
+
+// TestWischoicerUsagePolicyAndWindowAdjustIntegration 在真实 MySQL / PostgreSQL 上重跑 #332 的两个行为矩阵：
+// 使用策略版本只增（含旧库升级、并发首写与乱序）与发放窗口调整（含旧库升级、暂停收窄、停用、过期恢复、作废、回滚、并发）。
+// 两个矩阵与 SQLite 用例是同一份断言，见 wischoicerUsagePolicyVersionMatrix / wischoicerGrantWindowMatrix。
+func TestWischoicerUsagePolicyAndWindowAdjustIntegration(t *testing.T) {
+	setupWischoicerIntegrationDB(t)
+	wischoicerUsagePolicyVersionMatrix(t)
+	wischoicerGrantWindowMatrix(t)
+}

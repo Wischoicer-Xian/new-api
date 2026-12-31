@@ -56,6 +56,9 @@ type WischoicerSubscriptionGrant struct {
 	Reason              string `json:"reason" gorm:"type:varchar(255);default:''"`
 	CreatedAt           int64  `json:"created_at" gorm:"type:bigint;not null"`
 	VoidedAt            int64  `json:"voided_at" gorm:"type:bigint;not null;default:0"`
+	// TimelineVersion 是最近一次窗口调整所带的 user 时间轴版本；只接受更大的版本（workspace #332）。
+	// 0 表示发放后从未调整过。
+	TimelineVersion int64 `json:"timeline_version" gorm:"type:bigint;not null;default:0"`
 }
 
 func (WischoicerSubscriptionGrant) TableName() string { return "wischoicer_subscription_grants" }
@@ -84,6 +87,8 @@ type WischoicerSubscriptionGrantView struct {
 	StartTime      int64  `json:"start_time"`
 	EndTime        int64  `json:"end_time"`
 	VoidedAt       int64  `json:"voided_at"`
+	// 新增字段按 WAC-301 / WAC-503 用 camelCase；上面的 snake_case 是存量，已登记例外，只减不增。
+	TimelineVersion int64 `json:"timelineVersion"`
 }
 
 type ManagedSubscriptionBucket struct {
@@ -204,17 +209,18 @@ func buildGrantView(grant *WischoicerSubscriptionGrant, sub *UserSubscription, d
 		amountUsed = sub.AmountUsed
 	}
 	return &WischoicerSubscriptionGrantView{
-		ProductCode:    grant.ProductCode,
-		GrantKey:       grant.GrantKey,
-		SubscriptionId: grant.UserSubscriptionId,
-		Status:         grant.Status,
-		Duplicate:      duplicate,
-		AlreadyVoided:  alreadyVoided,
-		AmountTotal:    grant.AmountTotal,
-		AmountUsed:     amountUsed,
-		StartTime:      grant.StartTime,
-		EndTime:        grant.EndTime,
-		VoidedAt:       grant.VoidedAt,
+		ProductCode:     grant.ProductCode,
+		GrantKey:        grant.GrantKey,
+		SubscriptionId:  grant.UserSubscriptionId,
+		Status:          grant.Status,
+		Duplicate:       duplicate,
+		AlreadyVoided:   alreadyVoided,
+		AmountTotal:     grant.AmountTotal,
+		AmountUsed:      amountUsed,
+		StartTime:       grant.StartTime,
+		EndTime:         grant.EndTime,
+		VoidedAt:        grant.VoidedAt,
+		TimelineVersion: grant.TimelineVersion,
 	}
 }
 
@@ -458,6 +464,120 @@ func VoidWischoicerSubscriptionGrant(ctx context.Context, productCode, grantKey,
 		result = buildGrantView(&grant, &sub, false, false)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// WischoicerGrantWindowRequest 是一次窗口调整：把指定发放桶的起止时间设为调用方给出的值。
+type WischoicerGrantWindowRequest struct {
+	ProductCode     string
+	GrantKey        string
+	StartTime       int64
+	EndTime         int64
+	TimelineVersion int64
+}
+
+// WischoicerGrantWindowResult 里 Applied 为 false 时 TimelineVersion 是桶上已记录的版本，本次没有写入。
+type WischoicerGrantWindowResult struct {
+	Applied         bool
+	TimelineVersion int64
+	StartTime       int64
+	EndTime         int64
+}
+
+// AdjustWischoicerSubscriptionGrantWindow 按时间轴版本设置一个发放桶的窗口（workspace #332）。
+// 窗口永远由 user 计算，new-api 从不自行顺延；同一个事务里更新发放记录与它对应的订阅行的起止时间。
+//
+// 契约：
+//   - 只在入参版本大于桶上记录的版本时写入；相同或更旧的版本不写库，返回 applied=false 与已记录的版本。
+//     重试与乱序因此都是空操作，不会把窗口延长两次。裁决是一条带 timeline_version < ? 条件的 UPDATE。
+//   - 不要求 endTime 晚于当前时刻：暂停时把桶收窄到暂停时刻，终点已经成为过去。
+//   - endTime <= startTime 表示停用这个窗口：所有活跃判定都要求 start_time <= now < end_time，
+//     这样的窗口永不命中，余额不动，也仍可用更大的版本重新打开。
+//   - 已作废（VOIDED）的桶不调整，返回 applied=false：作废是终态，窗口调整不得让它复活。
+//   - 订阅行若因窗口曾被收窄到过去而被过期巡检置为 expired，新窗口重新覆盖当前时刻时恢复为 active；
+//     cancelled 是管理员作废的终态，不恢复。
+//   - 回查走现有的发放 GET 接口：data.startTime / endTime / timelineVersion 是最后生效的那组值。
+//
+// 与 user 的接缝（#340 / #341）：调整生效后，user 侧该桶非终态的 PENDING 占位行的起止时间必须同步成
+// 同一组值，否则占位行按原起止重试发放会被判为参数不一致（409 GRANT_CONFLICT）。同理，原发放请求按
+// 原起止重放也会得到 409，调用方重试前应先回查。本接口不校验三元组，与作废接口同一信任级。
+func AdjustWischoicerSubscriptionGrantWindow(ctx context.Context, req WischoicerGrantWindowRequest) (*WischoicerGrantWindowResult, error) {
+	req.ProductCode = strings.TrimSpace(req.ProductCode)
+	req.GrantKey = strings.TrimSpace(req.GrantKey)
+	if req.ProductCode == "" || len(req.ProductCode) > 32 || req.GrantKey == "" || len(req.GrantKey) > 128 ||
+		req.StartTime <= 0 || req.EndTime < 0 || req.TimelineVersion <= 0 {
+		return nil, ErrWischoicerGrantInvalidArgument
+	}
+
+	db := DB
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	// 先无锁读一次只为确认发放键存在：不存在时直接返回，不为它开写事务。版本与状态的裁决只做在下面那条
+	// 带 timeline_version < ? 条件的 UPDATE 里，不在这里先读后比较——无锁读到的值可能已经过期。
+	var grant WischoicerSubscriptionGrant
+	if err := db.Where("product_code = ? AND grant_key = ?", req.ProductCode, req.GrantKey).First(&grant).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrWischoicerGrantNotFound
+		}
+		return nil, err
+	}
+
+	var result *WischoicerGrantWindowResult
+	var err error
+	for range wischoicerVersionedWriteAttempts {
+		result = nil
+		// 时间戳必须在事务外取：GetDBTimestamp 走全局 DB，单连接池下在事务里再取连接会自锁。
+		now := GetDBTimestamp()
+		err = db.Transaction(func(tx *gorm.DB) error {
+			res := tx.Model(&WischoicerSubscriptionGrant{}).
+				Where("id = ? AND status = ? AND timeline_version < ?", grant.Id, WischoicerGrantStatusGranted, req.TimelineVersion).
+				Updates(map[string]any{
+					"start_time":       req.StartTime,
+					"end_time":         req.EndTime,
+					"timeline_version": req.TimelineVersion,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			var locked WischoicerSubscriptionGrant
+			if err := tx.Where("id = ?", grant.Id).First(&locked).Error; err != nil {
+				return err
+			}
+			if res.RowsAffected != 1 {
+				result = &WischoicerGrantWindowResult{Applied: false, TimelineVersion: locked.TimelineVersion}
+				return nil
+			}
+			// 锁序与作废一致：发放记录 → 订阅行。发放记录已被上面的 UPDATE 锁住，这里再锁订阅行。
+			var sub UserSubscription
+			if err := lockForUpdate(tx).Where("id = ?", locked.UserSubscriptionId).First(&sub).Error; err != nil {
+				return fmt.Errorf("%w: user subscription lookup: %v", ErrWischoicerGrantInconsistent, err)
+			}
+			updates := map[string]any{
+				"start_time": req.StartTime,
+				"end_time":   req.EndTime,
+			}
+			if sub.Status == "expired" && req.EndTime > req.StartTime && req.EndTime > now {
+				updates["status"] = "active"
+			}
+			if err := tx.Model(&UserSubscription{}).Where("id = ?", sub.Id).Updates(updates).Error; err != nil {
+				return err
+			}
+			result = &WischoicerGrantWindowResult{
+				Applied:         true,
+				TimelineVersion: req.TimelineVersion,
+				StartTime:       req.StartTime,
+				EndTime:         req.EndTime,
+			}
+			return nil
+		})
+		if !isWischoicerRetryableWriteConflict(err) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

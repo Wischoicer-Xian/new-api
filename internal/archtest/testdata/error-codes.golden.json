@@ -52,9 +52,11 @@
   "TWOFA_SETUP_INVALID",
   "UNAUTHORIZED",
   "UNAVAILABLE",
+  "USAGE_POLICY_NOT_FOUND",
+  "USAGE_POLICY_UNAVAILABLE",
   "request_body_too_large"
  ],
- "routeCount": 66,
+ "routeCount": 70,
  "byEndpoint": {
   "DELETE /api/user/token": [
    "ACCOUNT_ALREADY_BOUND",
@@ -104,6 +106,15 @@
    "GRANT_INCONSISTENT",
    "GRANT_NOT_FOUND",
    "GRANT_UNAVAILABLE",
+   "INVALID_ARGUMENT"
+  ],
+  "GET /api/internal/wischoicer/usage-policies/:productCode": [
+   "IDENTITY_MISMATCH",
+   "INVALID_ARGUMENT",
+   "USAGE_POLICY_NOT_FOUND",
+   "USAGE_POLICY_UNAVAILABLE"
+  ],
+  "GET /api/internal/wischoicer/usage-policies/:productCode/status": [
    "INVALID_ARGUMENT"
   ],
   "GET /api/token/:id/in-flight": [
@@ -314,9 +325,20 @@
   "PUT /api/internal/wischoicer/recharge-reservations/:orderNo": [
    "INVALID_ARGUMENT"
   ],
+  "PUT /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey/window": [
+   "GRANT_INCONSISTENT",
+   "GRANT_NOT_FOUND",
+   "GRANT_UNAVAILABLE",
+   "INVALID_ARGUMENT"
+  ],
+  "PUT /api/internal/wischoicer/usage-policies/:productCode": [
+   "IDENTITY_MISMATCH",
+   "INVALID_ARGUMENT",
+   "USAGE_POLICY_UNAVAILABLE"
+  ],
   "PUT /internal/wischoicer/managed-identities/:cloudId/migration": [
    "INVALID_IDENTITY"
   ]
  },
- "note": "WIS-1086 PR-B 登记：migration 双端点（PUT/GET /internal/wischoicer/managed-identities/:cloudId/migration）的完整状态码/错误码契约：400 INVALID_IDENTITY（JSON/类型/必填/取值不合法、非裸 16 位键、phase 与批准组不符）；401 UNAUTHORIZED（JSON 版鉴权中间件，带 no-store）；404 IDENTITY_NOT_FOUND（三元组查无或重绑）；409 IDENTITY_CONFLICT（Resolve 不过、已撤销、两表不一致、不同操作覆盖、同操作异参）；409 PINNED_TOKEN_GROUP（details[] 逐把列 tokenId/userGroup，不含 Key）；409 STALE_PERSONAL_TRANSITION（企业终态后的个人请求）；503 SERVICE_UNAVAILABLE（数据库/Redis 故障、提交后缓存发布未确认）。快照的 codes/byEndpoint 是提取器可静态解析的字面量子集（errors.Is 分支与中间件里的字面量不可静态求值）；全集由 router/wischoicer_identity_routes_test.go 的路由层断言钉住。"
+ "note": "WIS-1086 PR-B 登记：migration 双端点（PUT/GET /internal/wischoicer/managed-identities/:cloudId/migration）的完整状态码/错误码契约：400 INVALID_IDENTITY（JSON/类型/必填/取值不合法、非裸 16 位键、phase 与批准组不符）；401 UNAUTHORIZED（JSON 版鉴权中间件，带 no-store）；404 IDENTITY_NOT_FOUND（三元组查无或重绑）；409 IDENTITY_CONFLICT（Resolve 不过、已撤销、两表不一致、不同操作覆盖、同操作异参）；409 PINNED_TOKEN_GROUP（details[] 逐把列 tokenId/userGroup，不含 Key）；409 STALE_PERSONAL_TRANSITION（企业终态后的个人请求）；503 SERVICE_UNAVAILABLE（数据库/Redis 故障、提交后缓存发布未确认）。快照的 codes/byEndpoint 是提取器可静态解析的字面量子集（errors.Is 分支与中间件里的字面量不可静态求值）；全集由 router/wischoicer_identity_routes_test.go 的路由层断言钉住。 #332（workspace #332）新增：窗口端点 PUT /api/internal/wischoicer/subscriptions/grants/:productCode/:grantKey/window（订阅发放双槽令牌）——400 INVALID_ARGUMENT（JSON/必填/取值不合法）、404 GRANT_NOT_FOUND、503 GRANT_INCONSISTENT（发放主表与订阅子表不一致）、503 GRANT_UNAVAILABLE（数据库故障），同版本与旧版本返回 200 applied:false 不写库；使用策略端点 PUT/GET /api/internal/wischoicer/usage-policies/:productCode 与 GET …/status——400 INVALID_ARGUMENT、403 IDENTITY_MISMATCH（cloudId 不属于该产品或三元组不匹配）、404 USAGE_POLICY_NOT_FOUND、503 USAGE_POLICY_UNAVAILABLE，PUT 同版本与旧版本返回 200 applied:false 不写库。"
 }
