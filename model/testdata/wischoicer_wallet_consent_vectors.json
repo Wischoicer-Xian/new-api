@@ -3,7 +3,7 @@
     "version": "wischoicer:wallet-consent:v1",
     "token": "payloadSegment + \".\" + signatureSegment",
     "base64": "RFC 4648 URL-safe alphabet without padding; trailing pad bits must be zero",
-    "payloadJson": "compact UTF-8 JSON object with exactly six keys in this order: consentId, productCode, accountId, taskRef, maxWalletAmount, expiresAt",
+    "payloadJson": "compact UTF-8 JSON object with exactly six case-sensitive keys spelled exactly as in this order: consentId, productCode, accountId, taskRef, maxWalletAmount, expiresAt",
     "fieldTypes": "consentId / productCode / taskRef are non-empty JSON strings; accountId / maxWalletAmount / expiresAt are positive JSON integers written without fraction or exponent",
     "units": "accountId is the new-api user id of the hosted account; maxWalletAmount is new-api internal quota (common.QuotaPerUnit per USD), not cents; expiresAt and verifyAt are Unix seconds",
     "expiry": "rejected once now >= expiresAt; the ten minute lifetime is the issuer's responsibility",
@@ -267,6 +267,38 @@
       "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
       "signature": "7nBS1_iat7UspJLc2v3YJIHjj9EdDpy8Ind5VDCoRaY",
       "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.7nBS1_iat7UspJLc2v3YJIHjj9EdDpy8Ind5VDCoRaY",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-case-folded-key-conflict",
+      "signedWith": "current",
+      "payloadJson": "{\"consentId\":\"cns_01WALLET0000000000000000001\",\"CONSENTID\":\"cns_01WALLET0000000000000000021\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwiQ09OU0VOVElEIjoiY25zXzAxV0FMTEVUMDAwMDAwMDAwMDAwMDAwMDAyMSIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ",
+      "signature": "F5k985g-mS5l369nDijjKVnsii5kp_DlyAfVa_GddYQ",
+      "token": "eyJjb25zZW50SWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwiQ09OU0VOVElEIjoiY25zXzAxV0FMTEVUMDAwMDAwMDAwMDAwMDAwMDAyMSIsInByb2R1Y3RDb2RlIjoid3MiLCJhY2NvdW50SWQiOjcwMDEsInRhc2tSZWYiOiJ0YXNrXzAwMDEiLCJtYXhXYWxsZXRBbW91bnQiOjMwMDAwMCwiZXhwaXJlc0F0IjoxNzY3MjI1NjYwfQ.F5k985g-mS5l369nDijjKVnsii5kp_DlyAfVa_GddYQ",
+      "verifyAt": 1767225600,
+      "binding": {
+        "accountId": 7001,
+        "productCode": "ws",
+        "taskRef": "task_0001"
+      },
+      "expected": "INVALID",
+      "claims": null
+    },
+    {
+      "name": "payload-lowercase-key",
+      "signedWith": "current",
+      "payloadJson": "{\"consentid\":\"cns_01WALLET0000000000000000001\",\"productCode\":\"ws\",\"accountId\":7001,\"taskRef\":\"task_0001\",\"maxWalletAmount\":300000,\"expiresAt\":1767225660}",
+      "payloadSegment": "eyJjb25zZW50aWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9",
+      "signature": "B1fx3EF45nMGYZ4un2c18ulMsApHMrEvP5OUlNaf6Qw",
+      "token": "eyJjb25zZW50aWQiOiJjbnNfMDFXQUxMRVQwMDAwMDAwMDAwMDAwMDAwMDAxIiwicHJvZHVjdENvZGUiOiJ3cyIsImFjY291bnRJZCI6NzAwMSwidGFza1JlZiI6InRhc2tfMDAwMSIsIm1heFdhbGxldEFtb3VudCI6MzAwMDAwLCJleHBpcmVzQXQiOjE3NjcyMjU2NjB9.B1fx3EF45nMGYZ4un2c18ulMsApHMrEvP5OUlNaf6Qw",
       "verifyAt": 1767225600,
       "binding": {
         "accountId": 7001,

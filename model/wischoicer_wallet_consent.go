@@ -3,7 +3,9 @@ package model
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -25,7 +27,8 @@ import (
 //
 //   - 令牌：base64url(payload).base64url(signature)。base64url 用 RFC 4648 的 URL 安全字母表，
 //     不带填充，末尾填充位必须为零。
-//   - payload：紧凑 UTF-8 JSON 对象，恰好六个字段。consentId、productCode、taskRef 是非空字符串；
+//   - payload：紧凑 UTF-8 JSON 对象，恰好六个字段，键名按规范拼写且大小写敏感（不接受 CONSENTID、
+//     consentid 等变体）。consentId、productCode、taskRef 是非空字符串；
 //     accountId、maxWalletAmount、expiresAt 是正整数，不能写成字符串、小数或指数。字段顺序由签发方
 //     按技术方案的文档顺序固定（consentId、productCode、accountId、taskRef、maxWalletAmount、expiresAt）；
 //     验签不依赖顺序，因为签名覆盖的是收到的第一段本身。
@@ -150,6 +153,7 @@ func VerifyWalletConsent(token string, binding WalletConsentBinding, now time.Ti
 	}
 	var claims walletConsentPayload
 	if common.UnmarshalStrict(payload, &claims) != nil || common.AssertJSONObjectNoDuplicateKeys(payload) != nil ||
+		!walletConsentPayloadKeysValid(payload) ||
 		!walletConsentTextValid(claims.ConsentID, walletConsentIDMaxLen) ||
 		!walletConsentTextValid(claims.ProductCode, walletConsentProductMaxLen) ||
 		// taskRef 不落库，只受令牌总长约束。
@@ -177,26 +181,48 @@ func VerifyWalletConsent(token string, binding WalletConsentBinding, now time.Ti
 	}, nil
 }
 
+// walletConsentPayloadKeysValid 要求顶层键集合恰好是契约里的六个规范拼写，大小写敏感。
+// encoding/json 匹配字段名时不区分大小写，UnmarshalStrict 与 AssertJSONObjectNoDuplicateKeys
+// （按原样比较）都不会拒绝 {"consentId":"A","CONSENTID":"B"} 或全小写 consentid，而跨语言签发方
+// 按原样比较键名；不补这一步会让键写法偏差被静默接受，甚至由后面的变体覆盖规范键。
+func walletConsentPayloadKeysValid(payload []byte) bool {
+	var keys map[string]json.RawMessage
+	const payloadKeyCount = 6
+	if common.Unmarshal(payload, &keys) != nil || len(keys) != payloadKeyCount {
+		return false
+	}
+	for _, key := range []string{"consentId", "productCode", "accountId", "taskRef", "maxWalletAmount", "expiresAt"} {
+		if _, ok := keys[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // walletConsentSignatureValid 用 current、next 两个槽各自派生的密钥验签，恒时比较。
-// current 为空时不接受任何令牌；next 只在非空时参与。
+// current 为空时不接受任何令牌；next 只在非空时参与。两槽各算完 MAC 后按位或聚合，命中
+// current 也不跳过 next，与仓内双槽鉴权口径一致（middleware/wischoicer_billing_auth.go）。
 func walletConsentSignatureValid(signature []byte, payloadSegment string) bool {
 	current := common.WischoicerSubscriptionGrantToken
 	if current == "" {
 		return false
 	}
-	for _, slot := range []string{current, common.WischoicerSubscriptionGrantTokenNext} {
-		if slot == "" {
-			continue
-		}
-		derived := hmac.New(sha256.New, []byte(slot))
-		_, _ = derived.Write([]byte(walletConsentPurposeLabel))
-		mac := hmac.New(sha256.New, derived.Sum(nil))
-		_, _ = mac.Write([]byte(payloadSegment))
-		if hmac.Equal(signature, mac.Sum(nil)) {
-			return true
-		}
+	matchCur := walletConsentSlotMatches(current, signature, payloadSegment)
+	matchNext := 0
+	if next := common.WischoicerSubscriptionGrantTokenNext; next != "" {
+		matchNext = walletConsentSlotMatches(next, signature, payloadSegment)
 	}
-	return false
+	return (matchCur | matchNext) == 1
+}
+
+// walletConsentSlotMatches 用槽密钥按用途标签派生独立密钥计算 HMAC-SHA256，并与签名恒时比较；
+// 命中返回 1，否则返回 0。
+func walletConsentSlotMatches(slotSecret string, signature []byte, payloadSegment string) int {
+	derived := hmac.New(sha256.New, []byte(slotSecret))
+	_, _ = derived.Write([]byte(walletConsentPurposeLabel))
+	mac := hmac.New(sha256.New, derived.Sum(nil))
+	_, _ = mac.Write([]byte(payloadSegment))
+	return subtle.ConstantTimeCompare(signature, mac.Sum(nil))
 }
 
 // walletConsentTextValid 要求标识类字段非空、不含控制字符、不超过 maxRunes 个字符。
