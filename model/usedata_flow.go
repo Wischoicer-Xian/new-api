@@ -8,18 +8,22 @@ import (
 )
 
 type FlowQuotaData struct {
-	UserID      int    `json:"user_id,omitempty" gorm:"column:user_id"`
-	Username    string `json:"username,omitempty" gorm:"column:username"`
-	NodeName    string `json:"node_name,omitempty" gorm:"column:node_name"`
-	TokenID     int    `json:"token_id,omitempty" gorm:"column:token_id"`
-	TokenName   string `json:"token_name,omitempty" gorm:"-"`
-	UseGroup    string `json:"use_group" gorm:"column:use_group"`
-	ChannelID   int    `json:"channel_id,omitempty" gorm:"column:channel_id"`
-	ChannelName string `json:"channel_name,omitempty" gorm:"-"`
-	ModelName   string `json:"model_name" gorm:"column:model_name"`
-	TokenUsed   int    `json:"token_used" gorm:"column:token_used"`
-	Count       int    `json:"count" gorm:"column:count"`
-	Quota       int    `json:"quota" gorm:"column:quota"`
+	UserID              int    `json:"user_id,omitempty" gorm:"column:user_id"`
+	Username            string `json:"username,omitempty" gorm:"column:username"`
+	NodeName            string `json:"node_name,omitempty" gorm:"column:node_name"`
+	TokenID             int    `json:"token_id,omitempty" gorm:"column:token_id"`
+	TokenName           string `json:"token_name,omitempty" gorm:"-"`
+	UseGroup            string `json:"use_group" gorm:"column:use_group"`
+	ChannelID           int    `json:"channel_id,omitempty" gorm:"column:channel_id"`
+	ChannelName         string `json:"channel_name,omitempty" gorm:"-"`
+	ModelName           string `json:"model_name" gorm:"column:model_name"`
+	TokenUsed           int    `json:"token_used" gorm:"column:token_used"`
+	CacheReadTokens     int64  `json:"cache_read_tokens"`
+	CacheCreationTokens int64  `json:"cache_creation_tokens"`
+	InputTokens         int64  `json:"input_tokens"`
+	CacheRateReadTokens int64  `json:"cache_rate_read_tokens"`
+	Count               int    `json:"count" gorm:"column:count"`
+	Quota               int    `json:"quota" gorm:"column:quota"`
 }
 
 func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int) ([]*FlowQuotaData, error) {
@@ -47,19 +51,25 @@ func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQu
 	// their real models. eff_model_name avoids clashing with quota_data.model_name
 	// so GROUP BY resolves to the CASE expression.
 	type row struct {
-		TokenID   int    `gorm:"column:token_id"`
-		UseGroup  string `gorm:"column:use_group"`
-		ModelName string `gorm:"column:eff_model_name"`
-		Count     int    `gorm:"column:count"`
-		Quota     int    `gorm:"column:quota"`
-		TokenUsed int    `gorm:"column:token_used"`
+		TokenID             int    `gorm:"column:token_id"`
+		UseGroup            string `gorm:"column:use_group"`
+		ModelName           string `gorm:"column:eff_model_name"`
+		Count               int    `gorm:"column:count"`
+		Quota               int    `gorm:"column:quota"`
+		TokenUsed           int    `gorm:"column:token_used"`
+		CacheReadTokens     int64  `gorm:"column:cache_read_tokens"`
+		CacheCreationTokens int64  `gorm:"column:cache_creation_tokens"`
+		InputTokens         int64  `gorm:"column:input_tokens"`
+		CacheRateReadTokens int64  `gorm:"column:cache_rate_read_tokens"`
 	}
 	var rows []row
 	err := flowQuotaBaseQuery(startTime, endTime).
 		Joins("LEFT JOIN tokens ON tokens.id = quota_data.token_id AND tokens.user_id = quota_data.user_id").
 		Select("quota_data.token_id AS token_id, quota_data.use_group AS use_group, "+
 			"CASE WHEN tokens.hidden = true THEN ? ELSE quota_data.model_name END AS eff_model_name, "+
-			"SUM(quota_data.count) AS count, SUM(quota_data.quota) AS quota, SUM(quota_data.token_used) AS token_used",
+			"SUM(quota_data.count) AS count, SUM(quota_data.quota) AS quota, SUM(quota_data.token_used) AS token_used, "+
+			"SUM(quota_data.cache_read_tokens) AS cache_read_tokens, SUM(quota_data.cache_creation_tokens) AS cache_creation_tokens, "+
+			"SUM(quota_data.input_tokens) AS input_tokens, SUM(quota_data.cache_rate_read_tokens) AS cache_rate_read_tokens",
 			common.MaskedSystemModelAlias).
 		Where("quota_data.user_id = ?", userID).
 		Group("quota_data.token_id, quota_data.use_group, eff_model_name").
@@ -71,12 +81,16 @@ func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQu
 	out := make([]*FlowQuotaData, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, &FlowQuotaData{
-			TokenID:   r.TokenID,
-			UseGroup:  r.UseGroup,
-			ModelName: r.ModelName,
-			Count:     r.Count,
-			Quota:     r.Quota,
-			TokenUsed: r.TokenUsed,
+			TokenID:             r.TokenID,
+			UseGroup:            r.UseGroup,
+			ModelName:           r.ModelName,
+			Count:               r.Count,
+			Quota:               r.Quota,
+			TokenUsed:           r.TokenUsed,
+			CacheReadTokens:     r.CacheReadTokens,
+			CacheCreationTokens: r.CacheCreationTokens,
+			InputTokens:         r.InputTokens,
+			CacheRateReadTokens: r.CacheRateReadTokens,
 		})
 	}
 	return out, fillFlowTokenNames(out)
@@ -85,7 +99,7 @@ func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQu
 func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
 	query := flowQuotaBaseQuery(startTime, endTime).
-		Select("user_id, username, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
+		Select("user_id, username, use_group, model_name, channel_id, " + quotaDataTotals)
 	if username != "" {
 		query = query.Where("username = ?", username)
 	}
@@ -102,7 +116,7 @@ func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*
 func getRootFlowQuotaData(startTime int64, endTime int64, username string) ([]*FlowQuotaData, error) {
 	rows := make([]*FlowQuotaData, 0)
 	query := flowQuotaBaseQuery(startTime, endTime).
-		Select("user_id, username, node_name, token_id, use_group, model_name, channel_id, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used")
+		Select("user_id, username, node_name, token_id, use_group, model_name, channel_id, " + quotaDataTotals)
 	if username != "" {
 		query = query.Where("username = ?", username)
 	}

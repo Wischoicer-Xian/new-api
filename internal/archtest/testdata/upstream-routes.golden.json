@@ -1,7 +1,7 @@
 {
- "upstreamSha": "06d1b71dee9c73b632ad6082d982b5d2cea1b4ab",
- "extractedFrom": "QuantumNous/new-api upstream/main, merged into this fork by commit 74f59ffe6; routes dumped from the real gin engine (router.SetRouter at that tree, web/dist placeholder). WAC-504 frozen face: routes present upstream are excluded from compliance assertions; everything else is own face and fully checked.",
- "routeCount": 448,
+ "upstreamSha": "ed47b314c0779298515cd3c9d75488eb5526432b",
+ "extractedFrom": "QuantumNous/new-api upstream/main at ed47b314c, merged into this fork; routes dumped from the real gin engine (router.SetRouter at that tree, web/dist placeholder). WAC-504 frozen face: routes present upstream are excluded from compliance assertions; everything else is own face and fully checked.",
+ "routeCount": 449,
  "routes": [
   "DELETE /api/channel/:id",
   "DELETE /api/channel/disabled",
@@ -281,6 +281,7 @@
   "POST /api/oauth/telegram/bind/start",
   "POST /api/oauth/wechat/bind",
   "POST /api/option/channel_affinity_cache/clear",
+  "POST /api/option/epay/probe",
   "POST /api/option/model_pricing",
   "POST /api/option/model_pricing/convert",
   "POST /api/option/model_pricing/preview",
