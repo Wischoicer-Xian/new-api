@@ -77,6 +77,14 @@ func (id WischoicerIdentity) UsesDirectQuota() bool {
 		ValidCloudID(id.CloudID) && directQuotaProduct(code)
 }
 
+// quotaOwner 是归属核实的唯一结果对象，契约如下（wischoicer-workspace #360）：
+//   - 入口：包外只经 DirectQuotaForBilling（新支出准入：即时且未撤销）与 TaskUsesDirectQuota
+//     （任务收尾的写账方式，撤销后原单仍归即时），不暴露归属表结构。
+//   - 贯穿：单个资金操作只核实一次，结果随 quotaOwner 传给各步骤；需要事务内复验的步骤用
+//     activeQuotaScope 把复验并进同一条 SQL。跨请求、后台恢复任务不共享单次结论。
+//   - 不变：行锁顺序、缓存代次、ErrSettlementCommitUnknown 的禁止重放、报价字段与 fail-closed
+//     （映射损坏、名单冲突、归属变更、撤销一律拒绝，不按继承账户回落）不得随收敛改动。
+//
 // 只复用同一主库已经核实的不可变归属。开户和映射同时提交，已有用户
 // 不会原地改为其他产品账户。未查到实际用户或令牌、查询失败、事务内
 // 未提交的结果均不入缓存。固定槽位冲突仅导致重新查询。
