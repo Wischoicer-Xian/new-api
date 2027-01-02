@@ -10,10 +10,17 @@ import (
 
 const (
 	checkpointInterval = 800 * time.Millisecond
-	frameWait          = 800 * time.Millisecond
 	tailWait           = 100 * time.Millisecond
 	maxLaneSkew        = 3200
 )
+
+var frameWait = 800 * time.Millisecond
+
+func SetFrameWaitForTesting(wait time.Duration) (restore func()) {
+	old := frameWait
+	frameWait = wait
+	return func() { frameWait = old }
+}
 
 type permit struct {
 	seq, limit        int64
