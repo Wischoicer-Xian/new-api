@@ -1446,40 +1446,10 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		return nil
 	}
 	owner, err := resolveQuotaOwner(DB, id, 0)
-	direct := owner.direct
 	if err != nil {
 		return err
 	}
-	if direct {
-		return changeDirectUserQuota(id, quota, db)
-	}
-	if db {
-		if err := CreditUserQuota(id, quota); err != nil {
-			return err
-		}
-		// 同步更新缓存（对齐 upstream）：守卫已通过，写库成功后立即反映到缓存，
-		// 避免「库已加额、缓存仍为旧值」导致余额读到旧数据。
-		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
-			common.SysLog(common.LogText("failed to increase user quota cache: %s", cacheErr.Error()))
-		}
-		return nil
-	}
-	if common.BatchUpdateEnabled {
-		if err := owner.enqueueQuota(quota, 0); err != nil {
-			return err
-		}
-		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
-			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
-		}
-		return nil
-	}
-	if err := increaseUserQuota(DB, id, quota); err != nil {
-		return err
-	}
-	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
-		common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
-	}
-	return nil
+	return owner.changeWalletQuota(quota, db, db)
 }
 
 // IncreaseUserQuotaByAdmin 执行管理员显式加额。
@@ -1559,52 +1529,15 @@ func increaseUserQuota(tx *gorm.DB, id int, quota int) (err error) {
 	return ErrWalletQuotaLimitExceeded
 }
 
-func changeDirectUserQuota(id, delta int, credit bool) error {
-	if delta == 0 {
-		return nil
-	}
-	counter := captureDirectQuotaCache(id, nil)
-	err := settlementTransaction(func(tx *gorm.DB) error {
-		if credit {
-			return CreditUserQuotaTx(nil, tx, id, delta)
-		}
-		if delta > 0 {
-			return increaseUserQuota(tx, id, delta)
-		}
-		return applyUserQuotaDelta(tx, id, delta)
-	})
-	counter.finish(int64(delta), err)
-	return err
-}
-
 func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
 	owner, err := resolveQuotaOwner(DB, id, 0)
-	direct := owner.direct
 	if err != nil {
 		return err
 	}
-	if direct {
-		return changeDirectUserQuota(id, -quota, false)
-	}
-	if !db && common.BatchUpdateEnabled {
-		if err := owner.enqueueQuota(-quota, 0); err != nil {
-			return err
-		}
-		if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
-			common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
-		}
-		return nil
-	}
-	if err := decreaseUserQuota(id, quota); err != nil {
-		return err
-	}
-	if cacheErr := cacheDecrUserQuota(id, int64(quota)); cacheErr != nil {
-		common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
-	}
-	return nil
+	return owner.changeWalletQuota(-quota, false, db)
 }
 
 func decreaseUserQuota(id int, quota int) (err error) {
@@ -1655,13 +1588,20 @@ func RefundUserQuota(id int, quota int) (err error) {
 		return nil
 	}
 	owner, err := resolveQuotaOwner(DB, id, 0)
-	direct := owner.direct
 	if err != nil {
 		return err
 	}
-	if direct {
+	return owner.refundWalletQuota(quota)
+}
+
+// refundWalletQuota 沿用已核实的归属，直接账户提交不明禁止重放，
+// 继承账户沿用原守卫与降级直写及异步缓存增量。
+func (owner quotaOwner) refundWalletQuota(quota int) error {
+	id := owner.userID
+	if owner.direct {
 		// 软上限拒绝时尚未写入。在同一事务内检查存储硬界，提交回执丢失时禁止重放退款。
 		counter := captureDirectQuotaCache(id, nil)
+		var err error
 		err = runWischoicerTxWithCommitCheck(true, func(tx *gorm.DB) error {
 			err := CreditUserQuotaTx(nil, tx, id, quota)
 			if errors.Is(err, ErrWischoicerQuotaCapacityExceeded) {
@@ -1672,7 +1612,7 @@ func RefundUserQuota(id int, quota int) (err error) {
 		counter.finish(int64(quota), err)
 		return err
 	}
-	err = CreditUserQuota(id, quota)
+	err := CreditUserQuota(id, quota)
 	if err == nil {
 		// 守卫通过：异步更新缓存。
 	} else if errors.Is(err, ErrWischoicerQuotaCapacityExceeded) {
