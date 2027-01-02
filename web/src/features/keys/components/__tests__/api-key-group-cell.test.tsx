@@ -83,7 +83,7 @@ describe('API key group table cell', () => {
       expect(frame).toHaveClass(
         'relative',
         'overflow-visible',
-        'rounded-4xl',
+        'rounded-sm',
         'p-px'
       )
     }
@@ -95,6 +95,10 @@ describe('API key group table cell', () => {
     expect(ratio).not.toHaveTextContent('x')
     expect(container).not.toHaveTextContent('自动')
     expect(container).toHaveTextContent('Cross-group')
+    const multiplier = ratio
+      ?.querySelector('[data-slot="badge"]')
+      ?.closest<HTMLElement>('[data-slot="badge"]')
+    expect(multiplier).toHaveClass('h-5', 'min-w-12', 'rounded-sm')
 
     const crossGroupBadge = [
       ...container.querySelectorAll<HTMLElement>('[data-slot="status-badge"]'),
@@ -146,7 +150,7 @@ describe('API key group table cell', () => {
         background,
         color,
         border,
-        'rounded-full',
+        'rounded-sm',
         'tabular-nums',
         'h-5',
         'min-w-12'
@@ -163,7 +167,7 @@ describe('API key group table cell', () => {
     expect(screen.getByText('Inherited')).toBeInTheDocument()
     expect(screen.getByText('Inherited').parentElement).toHaveClass(
       'border-muted-foreground/30',
-      'rounded-full'
+      'rounded-sm'
     )
     expect(screen.queryByText('1x')).not.toBeInTheDocument()
     await userEvent.tab()

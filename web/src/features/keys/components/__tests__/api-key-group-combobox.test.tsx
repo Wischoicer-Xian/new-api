@@ -125,8 +125,12 @@ describe('API key group combobox Auto effect', () => {
     expect(triggerRatio).toHaveClass(
       'relative',
       'overflow-visible',
-      'rounded-4xl'
+      'rounded-sm',
     )
+    const triggerBadge = triggerRatio?.querySelector<HTMLElement>(
+      '[data-slot="badge"]'
+    )
+    expect(triggerBadge).toHaveClass('h-5', 'min-w-12', 'rounded-sm')
     expect(
       triggerRatio?.querySelector('[data-auto-group-flow-border]')
     ).toBeInTheDocument()
