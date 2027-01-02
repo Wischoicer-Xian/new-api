@@ -91,15 +91,30 @@ func checkQuotaOwnerContractFailClosed(t *testing.T) {
 		direct, err := DirectQuotaForBilling(directUser.Id, directToken.Id)
 		require.NoError(t, err)
 		assert.True(t, direct, "名单不再列出 lcqa，已开户的即时账户不退回继承")
+		require.NoError(t, DecreaseUserQuota(directUser.Id, 7, false))
+		assert.Equal(t, 93, getUserQuotaFromDB(t, directUser.Id))
+		for _, row := range []batchRow{{BatchUpdateTypeUserQuota, directUser.Id}, {BatchUpdateTypeTokenQuota, directToken.Id}} {
+			n, err := pendingBatchUpdateDelta(row.kind, row.id)
+			require.NoError(t, err)
+			assert.Zero(t, n)
+		}
+
+		// 在首次核实 inheritUser 之前把 lcqa 新列入运行时名单，确认存量继承账户不会被升为即时。
+		t.Setenv(directQuotaProductsEnv, "lcqa")
 		direct, err = DirectQuotaForBilling(inheritUser.Id, inheritToken.Id)
 		require.NoError(t, err)
 		assert.False(t, direct, "名单新列出 lcqa 不能把继承账户改成即时")
-		require.NoError(t, DecreaseUserQuota(directUser.Id, 7, false))
-		assert.Equal(t, 93, getUserQuotaFromDB(t, directUser.Id))
 		require.NoError(t, DecreaseUserQuota(inheritUser.Id, 13, false))
 		assert.Equal(t, 200, getUserQuotaFromDB(t, inheritUser.Id))
+		pending, err := pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, inheritUser.Id)
+		require.NoError(t, err)
+		// DecreaseUserQuota 向批量队列写入带符号增量 -13，刷批时叠加到用户余额。
+		assert.Equal(t, -13, pending)
 		require.NoError(t, batchUpdate())
 		assert.Equal(t, 187, getUserQuotaFromDB(t, inheritUser.Id))
+		pending, err = pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, inheritUser.Id)
+		require.NoError(t, err)
+		assert.Zero(t, pending)
 	})
 }
 
