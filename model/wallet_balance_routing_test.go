@@ -331,17 +331,15 @@ func checkWalletBalanceRoutingInheritNonBatchIncrease(t *testing.T) {
 
 	var lockSQLs []string
 	const hook = "wallet_inherit_nonbatch_locks"
-	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+	require.NoError(t, DB.Callback().Query().After("gorm:query").Register(hook, func(tx *gorm.DB) {
 		if tx.DryRun || tx.Statement.Table != "users" {
 			return
 		}
-		if _, ok := tx.Statement.Clauses["FOR"]; ok {
-			vars := make([]any, len(tx.Statement.Vars))
-			copy(vars, tx.Statement.Vars)
-			sqlStr := tx.Dialector.Explain(tx.Statement.SQL.String(), vars...)
-			if strings.Contains(strings.ToUpper(sqlStr), "FOR UPDATE") {
-				lockSQLs = append(lockSQLs, sqlStr)
-			}
+		vars := make([]any, len(tx.Statement.Vars))
+		copy(vars, tx.Statement.Vars)
+		sqlStr := tx.Dialector.Explain(tx.Statement.SQL.String(), vars...)
+		if strings.Contains(strings.ToUpper(sqlStr), "FOR UPDATE") {
+			lockSQLs = append(lockSQLs, sqlStr)
 		}
 	}))
 	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove(hook)) })
