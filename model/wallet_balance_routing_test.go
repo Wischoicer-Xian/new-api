@@ -1,10 +1,12 @@
 package model
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -57,6 +59,11 @@ func checkWalletBalanceRoutingDirectAndInherit(t *testing.T) {
 			pending, err = pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, inheritUser.Id)
 			require.NoError(t, err)
 			assert.Equal(t, 10, pending)
+			if redis {
+				quota, err := getUserQuotaCache(inheritUser.Id)
+				require.NoError(t, err)
+				assert.Equal(t, 110, quota)
+			}
 
 			// 退：即时账户同步原代缓存，批量账户走异步缓存增量。
 			require.NoError(t, RefundUserQuota(directUser.Id, 15))
@@ -252,12 +259,114 @@ func userCacheWithTracking(t *testing.T) func(int) (int, int) {
 	}
 }
 
+// 直接账户零额扣款在 MySQL（默认按 changed-rows 计数 RowsAffected=0）与 PostgreSQL 上均须为 no-op，
+// 既不触碰 users 表，也不抓取或改写缓存代次。
+func checkWalletBalanceRoutingDirectZeroDelta(t *testing.T) {
+	t.Helper()
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+	setWischoicerCapacity(t, 100)
+	user, _ := quotaModeFixture(t, QuotaWriteDirect, 100)
+	require.NoError(t, populateUserCache(user))
+	_, err := GetUserQuota(user.Id, false)
+	require.NoError(t, err)
+	genBefore, err := common.RDB.HGet(context.Background(), getUserCacheKey(user.Id), "QuotaGeneration").Result()
+	if err != nil {
+		require.ErrorIs(t, err, redis.Nil)
+	}
+
+	updates := 0
+	const hook = "wallet_zero_delta_updates"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "users" {
+			updates++
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Update().Remove(hook)) })
+
+	require.NoError(t, DecreaseUserQuota(user.Id, 0, false))
+	require.NoError(t, DecreaseUserQuota(user.Id, 0, true))
+	assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+	assert.Zero(t, updates, "直接账户零额扣款不得执行 users 更新")
+	genAfter, err := common.RDB.HGet(context.Background(), getUserCacheKey(user.Id), "QuotaGeneration").Result()
+	if err != nil {
+		require.ErrorIs(t, err, redis.Nil)
+	}
+	assert.Equal(t, genBefore, genAfter, "直接账户零额扣款不得触发缓存代次变更")
+
+	// 继承账户与其它 0 额入口保持原 no-op 行为。
+	inheritUser, _ := quotaModeFixture(t, QuotaWriteInherit, 100)
+	require.NoError(t, DecreaseUserQuota(inheritUser.Id, 0, false))
+	require.NoError(t, IncreaseUserQuota(inheritUser.Id, 0, false))
+	require.NoError(t, IncreaseUserQuota(inheritUser.Id, 0, true))
+	require.NoError(t, RefundUserQuota(inheritUser.Id, 0))
+	require.NoError(t, RefundUserQuota(user.Id, 0))
+	assert.Equal(t, 100, getUserQuotaFromDB(t, inheritUser.Id))
+	pending, err := pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, inheritUser.Id)
+	require.NoError(t, err)
+	assert.Zero(t, pending)
+}
+
+// 继承账户非批量加额（db=false, BatchUpdateEnabled=false）走无容量守卫、无 FOR UPDATE 行锁的
+// increaseUserQuota(DB, id, quota)，与基线行为逐字一致；db=true 仍走容量守卫 CreditUserQuota。
+func checkWalletBalanceRoutingInheritNonBatchIncrease(t *testing.T) {
+	t.Helper()
+	truncateTables(t)
+	DB.Exec("DELETE FROM wischoicer_recharge_credits")
+	t.Cleanup(func() { DB.Exec("DELETE FROM wischoicer_recharge_credits") })
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = false
+	setWischoicerCapacity(t, 100)
+	user, _ := quotaModeFixture(t, QuotaWriteInherit, 90)
+	require.NoError(t, populateUserCache(user))
+	seedWischoicerReservedCredit(t, &WischoicerRechargeCredit{
+		OrderNo:      "WALLET_INHERIT_NONBATCH_" + common.GetRandomString(8),
+		NewAPIUserId: user.Id,
+		Quota:        10,
+		Status:       WischoicerCreditStatusReserved,
+	})
+
+	var lockSQLs []string
+	const hook = "wallet_inherit_nonbatch_locks"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+		if tx.DryRun || tx.Statement.Table != "users" {
+			return
+		}
+		if _, ok := tx.Statement.Clauses["FOR"]; ok {
+			vars := make([]any, len(tx.Statement.Vars))
+			copy(vars, tx.Statement.Vars)
+			sqlStr := tx.Dialector.Explain(tx.Statement.SQL.String(), vars...)
+			if strings.Contains(strings.ToUpper(sqlStr), "FOR UPDATE") {
+				lockSQLs = append(lockSQLs, sqlStr)
+			}
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove(hook)) })
+
+	require.NoError(t, IncreaseUserQuota(user.Id, 3, false))
+	assert.Equal(t, 93, getUserQuotaFromDB(t, user.Id))
+	assert.Empty(t, lockSQLs, "继承账户非批量加额不得触发 SELECT ... FOR UPDATE 行锁")
+	quota, err := getUserQuotaCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 93, quota)
+
+	// db=true 仍受容量守卫约束，拒绝超出软上限的加额。
+	err = IncreaseUserQuota(user.Id, 3, true)
+	require.ErrorIs(t, err, ErrWischoicerQuotaCapacityExceeded)
+	assert.Equal(t, 93, getUserQuotaFromDB(t, user.Id))
+}
+
 func TestWalletBalanceRouting(t *testing.T) {
 	t.Run("DirectAndInherit", checkWalletBalanceRoutingDirectAndInherit)
 	t.Run("FailClosed", checkWalletBalanceRoutingFailClosed)
 	t.Run("CommitUnknownAndStorageCap", checkWalletBalanceRoutingCommitUnknownAndStorageCap)
 	t.Run("OwnershipPropagation", checkWalletBalanceRoutingOwnershipPropagation)
 	t.Run("OwnershipBudget", checkWalletBalanceRoutingOwnershipBudget)
+	t.Run("DirectZeroDelta", checkWalletBalanceRoutingDirectZeroDelta)
+	t.Run("InheritNonBatchIncrease", checkWalletBalanceRoutingInheritNonBatchIncrease)
 }
 
 // 直接账户事务内归属复验必须与最终写账一致；归属损坏时拒绝且不产生任何增量。

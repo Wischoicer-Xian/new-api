@@ -115,12 +115,15 @@ func resolveQuotaOwner(db *gorm.DB, userID, tokenID int) (quotaOwner, error) {
 
 // changeWalletQuota 是钱包余额「加/减」共用的统一入口：先核实一次归属，
 // 之后把已核实的 quotaOwner 贯穿到即时主库写入或继承批量队列，不再重复查归属。
-// delta 与余额变化同号，不为零；credit=true 走容量守卫，仅即时账户加额使用。
+// delta 与余额变化同号；credit=true 走容量守卫（即原 db=true），仅即时账户加额使用。
 func (owner quotaOwner) changeWalletQuota(delta int, credit, db bool) error {
 	if owner.userID <= 0 {
 		return errQuotaWriteMode
 	}
 	if owner.direct {
+		if delta == 0 {
+			return nil
+		}
 		counter := captureDirectQuotaCache(owner.userID, nil)
 		err := settlementTransaction(func(tx *gorm.DB) error {
 			if credit {
@@ -144,7 +147,11 @@ func (owner quotaOwner) changeWalletQuota(delta int, credit, db bool) error {
 		return nil
 	}
 	if delta > 0 {
-		if err := CreditUserQuota(owner.userID, delta); err != nil {
+		if credit {
+			if err := CreditUserQuota(owner.userID, delta); err != nil {
+				return err
+			}
+		} else if err := increaseUserQuota(DB, owner.userID, delta); err != nil {
 			return err
 		}
 		if cacheErr := cacheIncrUserQuota(owner.userID, int64(delta)); cacheErr != nil {
