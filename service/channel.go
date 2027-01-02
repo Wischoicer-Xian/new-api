@@ -52,11 +52,11 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 	}
 }
 
-func EnableChannel(channelId int, usingKey string, channelName string) bool {
-	success := model.RecoverAutoDisabledChannel(channelId, usingKey)
+func EnableChannel(channelID int, usingKey string, channelName string) bool {
+	success := model.RecoverAutoDisabledChannel(channelID, usingKey)
 	if success {
-		params := map[string]any{"Name": channelName, "Id": channelId}
-		NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusEnabled), func(lang string) (string, string) {
+		params := map[string]any{"Name": channelName, "Id": channelID}
+		NotifyChannelWatchers(formatNotifyType(channelID, common.ChannelStatusEnabled), func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelNotifyEnabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyEnabledContent, params)
 		})
 	}

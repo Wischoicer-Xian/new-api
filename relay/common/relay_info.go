@@ -58,24 +58,25 @@ type ResponsesUsageInfo struct {
 }
 
 type ChannelMeta struct {
-	ChannelType              int
-	ChannelId                int
-	ChannelIsMultiKey        bool
-	ChannelMultiKeyIndex     int
-	ChannelBaseUrl           string
-	ChannelRevisionID        int64
-	ApiType                  int
-	ApiVersion               string
-	ApiKey                   string
-	Organization             string
-	ChannelCreateTime        int64
-	ParamOverride            map[string]any
-	HeadersOverride          map[string]any
-	ChannelSetting           dto.ChannelSettings
-	ChannelOtherSettings     dto.ChannelOtherSettings
-	UpstreamModelName        string
-	IsModelMapped            bool
-	SupportStreamOptions     bool // 是否支持流式选项
+	ChannelType          int
+	ChannelId            int
+	ChannelIsMultiKey    bool
+	ChannelMultiKeyIndex int
+	ChannelBaseUrl       string
+	ChannelRevisionID    int64
+	ApiType              int
+	ApiVersion           string
+	ApiKey               string
+	Organization         string
+	ChannelCreateTime    int64
+	ParamOverride        map[string]any
+	HeadersOverride      map[string]any
+	ChannelSetting       dto.ChannelSettings
+	ChannelOtherSettings dto.ChannelOtherSettings
+	UpstreamModelName    string
+	IsModelMapped        bool
+	SupportStreamOptions bool // 是否支持流式选项
+
 	RouteDisablesPassThrough bool
 }
 

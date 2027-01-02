@@ -904,16 +904,16 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 	return false
 }
 
-func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) bool {
-	return updateChannelStatus(channelId, usingKey, status, reason, false)
+func UpdateChannelStatus(channelID int, usingKey string, status int, reason string) bool {
+	return updateChannelStatus(channelID, usingKey, status, reason, false)
 }
 
 // A manual disable may have arrived while the probe was in flight.
-func RecoverAutoDisabledChannel(channelId int, usingKey string) bool {
-	return updateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "", true)
+func RecoverAutoDisabledChannel(channelID int, usingKey string) bool {
+	return updateChannelStatus(channelID, usingKey, common.ChannelStatusEnabled, "", true)
 }
 
-func updateChannelStatus(channelId int, usingKey string, status int, reason string, recovery bool) (changed bool) {
+func updateChannelStatus(channelID int, usingKey string, status int, reason string, recovery bool) (changed bool) {
 	// A status set by hand names no key and is never an automatic disable; it
 	// reaches every node within seconds. An automatic change, a disable after a
 	// failure or the re-enable after a test of the key it used, is left to the
@@ -934,12 +934,12 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// ChannelInfo stores both multi-key status and the polling cursor. Hold the
 	// same per-channel lock from the first read through persistence so neither
 	// writer can save a stale JSON snapshot over the other.
-	pollingLock := GetChannelPollingLock(channelId)
+	pollingLock := GetChannelPollingLock(channelID)
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
 	if common.MemoryCacheEnabled && !recovery {
-		channelCache, _ := CacheGetChannel(channelId)
+		channelCache, _ := CacheGetChannel(channelID)
 		if channelCache == nil {
 			return false
 		}
@@ -953,7 +953,7 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 			// 如果是多Key模式，更新缓存中的状态
 			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
 			if beforeStatus != channelCache.Status {
-				CacheUpdateChannelStatus(channelId, channelCache.Status)
+				CacheUpdateChannelStatus(channelID, channelCache.Status)
 			}
 			//CacheUpdateChannel(channelCache)
 			//return true
@@ -962,22 +962,22 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 			if channelCache.Status == status {
 				return false
 			}
-			CacheUpdateChannelStatus(channelId, status)
+			CacheUpdateChannelStatus(channelID, status)
 		}
 	}
 
 	shouldUpdateAbilities := false
 	defer func() {
 		if shouldUpdateAbilities {
-			err := UpdateAbilityStatus(channelId, status == common.ChannelStatusEnabled)
+			err := UpdateAbilityStatus(channelID, status == common.ChannelStatusEnabled)
 			if err != nil {
-				common.SysLog(fmt.Sprintf("failed to update ability status: channel_id=%d, error=%v", channelId, err))
+				common.SysLog(fmt.Sprintf("failed to update ability status: channel_id=%d, error=%v", channelID, err))
 			}
 		}
 	}()
 	// The status, the key statuses and the status reason are written from the
 	// stored row, keeping what another writer stores in other_info meanwhile.
-	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
+	written, err := UpdateChannelOtherInfo(channelID, func(channel *Channel) (map[string]any, error) {
 		shouldUpdateAbilities = false
 		// Check the stored row too, since this node's cache may be stale.
 		if recovery && channel.Status != common.ChannelStatusAutoDisabled {
@@ -1023,15 +1023,15 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 	})
 	shouldUpdateAbilities = shouldUpdateAbilities && written
 	if recovery && written && common.MemoryCacheEnabled {
-		if cached, _ := CacheGetChannel(channelId); cached != nil {
+		if cached, _ := CacheGetChannel(channelID); cached != nil {
 			if cached.ChannelInfo.IsMultiKey {
 				handlerMultiKeyUpdate(cached, usingKey, status, reason)
 			}
-			CacheUpdateChannelStatus(channelId, status)
+			CacheUpdateChannelStatus(channelID, status)
 		}
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
+		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelID, status, err))
 	}
 	return written
 }

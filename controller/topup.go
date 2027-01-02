@@ -321,7 +321,7 @@ func startEpayPurchase(ctx context.Context, client *epay.Client, args *epay.Purc
 func ProbeEpaySettings(c *gin.Context) {
 	var req struct {
 		PayAddress                   string  `json:"pay_address"`
-		EpayId                       string  `json:"epay_id"`
+		EpayID                       string  `json:"epay_id"`
 		EpaySignType                 string  `json:"epay_sign_type"`
 		EpayMerchantPrivateKey       string  `json:"epay_merchant_private_key"`
 		EpayPlatformPublicKey        string  `json:"epay_platform_public_key"`
@@ -340,9 +340,9 @@ func ProbeEpaySettings(c *gin.Context) {
 		return
 	}
 	payAddress := strings.TrimRight(strings.TrimSpace(req.PayAddress), "/")
-	epayId := strings.TrimSpace(req.EpayId)
+	epayID := strings.TrimSpace(req.EpayID)
 	paymentMethod := strings.TrimSpace(req.PaymentMethod)
-	if payAddress == "" || epayId == "" || paymentMethod == "" {
+	if payAddress == "" || epayID == "" || paymentMethod == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -356,7 +356,7 @@ func ProbeEpaySettings(c *gin.Context) {
 	publicKey := strings.TrimSpace(req.EpayPlatformPublicKey)
 
 	client, err := epay.NewClient(&epay.Config{
-		PartnerID:          epayId,
+		PartnerID:          epayID,
 		SignType:           epay.SignTypeRSA,
 		MerchantPrivateKey: privateKey,
 		PlatformPublicKey:  publicKey,
@@ -377,12 +377,12 @@ func ProbeEpaySettings(c *gin.Context) {
 	if callbackBase == "" {
 		callbackBase = "https://example.com"
 	}
-	notifyUrl, err := url.Parse(common.JoinBaseURLAndRequestPath(callbackBase, "/api/user/epay/notify"))
-	if err != nil || notifyUrl.Host == "" {
+	notifyURL, err := url.Parse(common.JoinBaseURLAndRequestPath(callbackBase, "/api/user/epay/notify"))
+	if err != nil || notifyURL.Host == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	returnUrl, _ := url.Parse(common.JoinBaseURLAndRequestPath(callbackBase, "/usage-logs"))
+	returnURL, _ := url.Parse(common.JoinBaseURLAndRequestPath(callbackBase, "/usage-logs"))
 
 	probeMoney := 1.0
 	if req.MinTopUp > 0 && req.Price > 0 && !math.IsNaN(req.Price) && !math.IsInf(req.Price, 0) {
@@ -401,8 +401,8 @@ func ProbeEpaySettings(c *gin.Context) {
 		Name:           "EpayProbe",
 		Money:          strconv.FormatFloat(probeMoney, 'f', 2, 64),
 		Device:         epay.PC,
-		NotifyUrl:      notifyUrl,
-		ReturnUrl:      returnUrl,
+		NotifyUrl:      notifyURL,
+		ReturnUrl:      returnURL,
 	}, c.ClientIP(), req.EpaySkipCreateResponseVerify)
 	if err != nil {
 		if !req.EpaySkipCreateResponseVerify {
