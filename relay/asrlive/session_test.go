@@ -808,12 +808,11 @@ func TestServeWaitsForOtherSourceBeforeExceedingSkew(t *testing.T) {
 }
 
 func TestServeStalledSourceStopsBothWithActualPositions(t *testing.T) {
-	start := time.Now()
-	restoreFrameWait := SetFrameWaitForTesting(4 * time.Second)
+	restoreFrameWait := SetFrameWaitForTesting(2 * time.Second)
 	t.Cleanup(restoreFrameWait)
 	p := newProbe(t)
 	p.grant = func(_ context.Context, _ int64, _ map[string]int64) (Grant, error) {
-		return twoStreams(1, 32000, start.Add(4500*time.Millisecond)), nil
+		return twoStreams(1, 32000, time.Now().Add(5*time.Second)), nil
 	}
 	p.start()
 	p.write(frame("host", 1, 0, 3200))
