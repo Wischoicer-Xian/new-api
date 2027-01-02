@@ -24,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/asrlive"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/gorilla/websocket"
@@ -174,6 +175,8 @@ func asrMockServiceWithBatch(t *testing.T, quota int, batch bool) *asrQA {
 
 func (a *asrQA) start(t *testing.T, quota int, batch bool) {
 	t.Helper()
+	restoreFrameWait := asrlive.SetFrameWaitForTesting(5 * time.Second)
+	t.Cleanup(restoreFrameWait)
 	a.received = make(chan struct{}, 2)
 	target := httptest.NewTLSServer(http.HandlerFunc(a.provider))
 	t.Cleanup(target.Close)

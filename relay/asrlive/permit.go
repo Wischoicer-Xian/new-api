@@ -5,15 +5,31 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	checkpointInterval = 800 * time.Millisecond
-	frameWait          = 800 * time.Millisecond
 	tailWait           = 100 * time.Millisecond
 	maxLaneSkew        = 3200
 )
+
+var frameWaitNanos atomic.Int64
+
+func init() {
+	frameWaitNanos.Store(int64(800 * time.Millisecond))
+}
+
+func frameWait() time.Duration {
+	return time.Duration(frameWaitNanos.Load())
+}
+
+func SetFrameWaitForTesting(wait time.Duration) (restore func()) {
+	old := frameWaitNanos.Load()
+	frameWaitNanos.Store(int64(wait))
+	return func() { frameWaitNanos.Store(old) }
+}
 
 type permit struct {
 	seq, limit        int64
@@ -163,7 +179,7 @@ func (s *session) audioWindow(m command, now time.Time) (time.Duration, string) 
 		left, code = authorized, s.boundaryCode()
 	}
 	if left > 0 {
-		if freshness := m.at.Add(frameWait).Sub(now); freshness < left {
+		if freshness := m.at.Add(frameWait()).Sub(now); freshness < left {
 			left, code = freshness, unavailable
 		}
 	}
@@ -236,7 +252,7 @@ func (s *session) run() error {
 		blocked := tailUntil.IsZero() && len(held) > 0 && s.beyondSkew(held[0])
 		s.waitPeerUntil = tailUntil
 		if blocked {
-			s.waitPeerUntil = held[0].at.Add(frameWait)
+			s.waitPeerUntil = held[0].at.Add(frameWait())
 		}
 		now := s.now()
 		remaining, code := s.liveWindow(now)
