@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
 
@@ -110,6 +111,61 @@ func directQuotaForAccount(db *gorm.DB, userID, tokenID int) (bool, error) {
 
 func resolveQuotaOwner(db *gorm.DB, userID, tokenID int) (quotaOwner, error) {
 	return lookupQuotaOwner(db, userID, tokenID, false)
+}
+
+// changeWalletQuota 是钱包余额「加/减」共用的统一入口：先核实一次归属，
+// 之后把已核实的 quotaOwner 贯穿到即时主库写入或继承批量队列，不再重复查归属。
+// delta 与余额变化同号；credit=true 走容量守卫（即原 db=true），仅即时账户加额使用。
+func (owner quotaOwner) changeWalletQuota(delta int, credit, db bool) error {
+	if owner.userID <= 0 {
+		return errQuotaWriteMode
+	}
+	if owner.direct {
+		if delta == 0 {
+			return nil
+		}
+		counter := captureDirectQuotaCache(owner.userID, nil)
+		err := settlementTransaction(func(tx *gorm.DB) error {
+			if credit {
+				return CreditUserQuotaTx(nil, tx, owner.userID, delta)
+			}
+			if delta > 0 {
+				return increaseUserQuota(tx, owner.userID, delta)
+			}
+			return applyUserQuotaDelta(tx, owner.userID, delta)
+		})
+		counter.finish(int64(delta), err)
+		return err
+	}
+	if !db && common.BatchUpdateEnabled {
+		if err := owner.enqueueQuota(delta, 0); err != nil {
+			return err
+		}
+		if cacheErr := cacheIncrUserQuota(owner.userID, int64(delta)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to sync wallet quota cache: %s", cacheErr.Error()))
+		}
+		return nil
+	}
+	if delta > 0 {
+		if credit {
+			if err := CreditUserQuota(owner.userID, delta); err != nil {
+				return err
+			}
+		} else if err := increaseUserQuota(DB, owner.userID, delta); err != nil {
+			return err
+		}
+		if cacheErr := cacheIncrUserQuota(owner.userID, int64(delta)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to increase user quota cache: %s", cacheErr.Error()))
+		}
+		return nil
+	}
+	if err := decreaseUserQuota(owner.userID, -delta); err != nil {
+		return err
+	}
+	if cacheErr := cacheDecrUserQuota(owner.userID, int64(-delta)); cacheErr != nil {
+		common.SysLog(common.LogText("failed to decrease user quota: %s", cacheErr.Error()))
+	}
+	return nil
 }
 
 // 只有随后会在同一条 SQL 内再次核对账户的操作才能用缓存定位目标。
